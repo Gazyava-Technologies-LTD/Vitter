@@ -509,23 +509,35 @@ unsafe fn find_primary_window_and_context(api: &QtApi) -> Option<(*mut c_void, *
     (api.qguiapp_toplevel_windows)(&mut wins);
     if !wins.ptr.is_null() && wins.size > 0 {
         let slice = std::slice::from_raw_parts(wins.ptr, wins.size as usize);
-        // Iterate in reverse so the most recently created MainWindow wins over LoginWizardV2
-        for &w in slice.iter().rev() {
+        let mut fallback: Option<(*mut c_void, *mut c_void, *mut c_void)> = None;
+        for &w in slice {
             if w.is_null() {
                 continue;
             }
             let eng = (api.qml_engine_for_obj)(w);
-            let ctx = (api.qml_context_for_obj)(w);
-            if !ctx.is_null() {
+            let ctx = {
+                let c = (api.qml_context_for_obj)(w);
+                if !c.is_null() {
+                    c
+                } else if !eng.is_null() {
+                    (api.qqmlengine_root_context)(eng)
+                } else {
+                    std::ptr::null_mut()
+                }
+            };
+            if ctx.is_null() {
+                continue;
+            }
+            let cname = qobject_class_name(api, w);
+            // Always prefer MainWindow over FloatingWindow / popup overlays
+            if cname.starts_with("MainWindow") {
                 return Some((w, ctx, eng));
             }
-            if !eng.is_null() {
-                let rctx = (api.qqmlengine_root_context)(eng);
-                if !rctx.is_null() {
-                    return Some((w, rctx, eng));
-                }
+            if fallback.is_none() {
+                fallback = Some((w, ctx, eng));
             }
         }
+        return fallback;
     }
     None
 }
