@@ -338,63 +338,137 @@ class VitterController extends ChangeNotifier {
   }
 
   Future<void> _syncChatsAndMessages() async {
-    // Query Viber's live QML chat list & active chat items dynamically from the QML tree
+    if (_chats.isEmpty) {
+      await _bridge.exposeModels();
+    }
+
     final res = await _bridge.evalQmlJson(r'''
-(function() {
+(function(root) {
   var chats = [];
   var msgs = [];
   try {
-    function readModel(m, maxItems) {
-      var out = [];
-      if (!m) return out;
-      var n = (typeof m.count === "number") ? m.count : (typeof m.rowCount === "function" ? m.rowCount() : 0);
-      if (n > maxItems) n = maxItems;
+    function findModelInTree(obj, nameHint, depth, seen) {
+      if (!obj || depth > 14) return null;
+      if (obj.model && typeof obj.model === "object") {
+        var ms = String(obj.model);
+        if (ms.indexOf(nameHint) !== -1) return obj.model;
+      }
+      var lists = [obj.children, obj.data, obj.contentItem ? [obj.contentItem] : null];
+      for (var l = 0; l < lists.length; l++) {
+        var arr = lists[l];
+        if (arr && arr.length) {
+          for (var i = 0; i < arr.length; i++) {
+            var hit = findModelInTree(arr[i], nameHint, depth + 1, seen);
+            if (hit) return hit;
+          }
+        }
+      }
+      return null;
+    }
+
+    var convModel = (typeof __vitterConvModel !== "undefined" && __vitterConvModel)
+      || findModelInTree(root, "ConversationModel", 0, [])
+      || findModelInTree(root, "ChatsModel", 0, [])
+      || (Viber.Search && Viber.Search.chatsModel)
+      || null;
+
+    if (convModel && typeof convModel.rowCount === "function") {
+      var n = convModel.rowCount();
+      if (n > 150) n = 150;
       for (var i = 0; i < n; i++) {
-        var row = (typeof m.get === "function") ? m.get(i) : null;
-        if (row) out.push(row);
+        var idx = convModel.index(i, 0);
+        var item = (typeof convModel.getItem === "function")
+          ? convModel.getItem(i)
+          : ((typeof convModel.get === "function") ? convModel.get(i) : null);
+
+        var id = "";
+        var name = "";
+        var lastMsg = "";
+        var ts = "";
+        var unread = 0;
+        var avatar = "";
+        var isMuted = false;
+        var isGroup = false;
+
+        if (item && typeof item === "object") {
+          id = String(item.chatID || item.chatId || item.id || i);
+          name = String(item.name || item.displayName || item.title || "");
+          lastMsg = String(item.lastMessage || item.body || item.previewText || item.text || "");
+          ts = String(item.date || item.time || item.timestamp || "");
+          unread = Number(item.unreadCount || 0);
+          avatar = String(item.iconPath || item.avatarPath || "");
+          isMuted = !!item.isMuted;
+          isGroup = !!item.isGroup || !!item.isGrouped;
+        } else if (typeof convModel.data === "function") {
+          // Read Qt.DisplayRole (0) and standard UserRole slots (256..285)
+          var disp = convModel.data(idx, 0);
+          if (disp !== undefined && disp !== null) name = String(disp);
+          var strings = [];
+          for (var r = 256; r < 290; r++) {
+            var v = convModel.data(idx, r);
+            if (v === undefined || v === null) continue;
+            var sv = String(v);
+            if (!sv || sv === "undefined" || sv === "null") continue;
+            if (!id && (typeof v === "number" || /^\d{1,20}$/.test(sv))) {
+              id = sv;
+            } else if (typeof v === "string" && sv.length > 0 && sv.indexOf("file:") === -1 && sv.indexOf(":/") === -1) {
+              strings.push(sv);
+            } else if (!avatar && (sv.indexOf(".jpg") !== -1 || sv.indexOf(".png") !== -1)) {
+              avatar = sv;
+            }
+          }
+          if (!name && strings.length > 0) name = strings[0];
+          if (!lastMsg && strings.length > 1) lastMsg = strings[1];
+          if (!id) id = String(i);
+        }
+
+        if (name || lastMsg) {
+          chats.push({
+            id: id || String(i),
+            name: name || ("Chat #" + (i + 1)),
+            lastMessage: lastMsg,
+            timestamp: ts,
+            unreadCount: unread,
+            avatarPath: avatar,
+            isMuted: isMuted,
+            isGroup: isGroup,
+            isChannel: false,
+            isCommunity: false,
+            isBot: false,
+            isVerified: false
+          });
+        }
       }
-      return out;
     }
-    var cm = (Viber.Chats && Viber.Chats.model) || (Viber.ChatList && Viber.ChatList.model) || null;
-    if (cm) {
-      var rows = readModel(cm, 120);
-      for (var i = 0; i < rows.length; i++) {
-        var r = rows[i];
-        chats.push({
-          id: String(r.chatID || r.id || i),
-          name: String(r.name || r.displayName || r.title || "Chat"),
-          lastMessage: String(r.lastMessage || r.body || r.previewText || ""),
-          timestamp: String(r.date || r.timestamp || ""),
-          unreadCount: Number(r.unreadCount || 0),
-          avatarPath: String(r.iconPath || r.avatarPath || ""),
-          isMuted: !!r.isMuted,
-          isGroup: !!r.isGroup || !!r.isGrouped,
-          isChannel: !!r.isChannel,
-          isCommunity: !!r.isCommunity,
-          isBot: !!r.isBot,
-          isVerified: !!r.isVerified
-        });
-      }
-    }
-    var mm = (Viber.Chat && (Viber.Chat.messagesModel || Viber.Chat.model || Viber.Chat.chatItemsModel)) || null;
-    if (mm) {
-      var mrows = readModel(mm, 100);
-      for (var j = 0; j < mrows.length; j++) {
-        var m = mrows[j];
-        msgs.push({
-          id: String(m.eventID || m.id || j),
-          text: String(m.body || m.text || m.messageText || ""),
-          senderName: String(m.senderName || m.authorName || ""),
-          timestamp: String(m.timeString || m.timestamp || ""),
-          isOutgoing: !!m.isOutgoing || !!m.isOwn,
-          mediaPath: String(m.mediaPath || m.filePath || ""),
-          type: String(m.type || "text")
-        });
+
+    var chatModel = (typeof __vitterChatModel !== "undefined" && __vitterChatModel)
+      || findModelInTree(root, "ChatModel", 0, [])
+      || findModelInTree(root, "ChatItemsModel", 0, [])
+      || null;
+
+    if (chatModel && typeof chatModel.rowCount === "function") {
+      var mn = chatModel.rowCount();
+      var start = mn > 120 ? mn - 120 : 0;
+      for (var j = start; j < mn; j++) {
+        var mi = (typeof chatModel.getItem === "function") ? chatModel.getItem(j) : null;
+        if (mi && typeof mi === "object") {
+          var body = String(mi.text || mi.body || mi.formattedText || mi.messageText || mi.caption || "");
+          if (!body && mi.type !== undefined) body = "[" + String(mi.type) + "]";
+          msgs.push({
+            id: String(mi.eventID || mi.id || j),
+            text: body,
+            senderName: String(mi.senderName || mi.authorName || mi.contactName || ""),
+            timestamp: String(mi.time || mi.date || mi.timeString || ""),
+            isOutgoing: !!(mi.isOutgoing || mi.outgoing || mi.isOwn),
+            mediaPath: String(mi.mediaPath || mi.filePath || mi.localPath || ""),
+            type: String(mi.type || "text")
+          });
+        }
       }
     }
   } catch (e) {}
   return { chats: chats, msgs: msgs };
-})()
+})(this)
 ''');
     if (res == null) return;
     final rawChats = res['chats'] as List<dynamic>? ?? const [];
@@ -449,7 +523,12 @@ class VitterController extends ChangeNotifier {
     _selectedChatId = chatId;
     notifyListeners();
     final safe = jsonEncode(chatId);
-    await _bridge.evalQml('Viber.openChat && Viber.openChat($safe)');
+    await _bridge.evalQml('''
+(function() {
+  if (Viber.openChat) { Viber.openChat($safe); }
+  else if (Viber.ChatsManager && Viber.ChatsManager.setActiveChat) { Viber.ChatsManager.setActiveChat($safe); }
+})()
+''');
     await _pollOnce();
   }
 
@@ -476,7 +555,9 @@ class VitterController extends ChangeNotifier {
   }
 
   Future<void> markAllChatsRead() async {
-    await _bridge.evalQml('Viber.ChatActions && Viber.ChatActions.setAllChatsViewed()');
+    await _bridge.evalQml(
+      '(Viber.ChatsManager && Viber.ChatsManager.setAllChatsViewed && Viber.ChatsManager.setAllChatsViewed()) || (Viber.ChatActions && Viber.ChatActions.setAllChatsViewed())',
+    );
     await _pollOnce();
   }
 
@@ -493,7 +574,11 @@ class VitterController extends ChangeNotifier {
 
   Future<void> startCall({required String chatId, required bool video}) async {
     final safe = jsonEncode(chatId);
-    await _bridge.evalQml('Viber.startCall && Viber.startCall($safe, ${video ? 'true' : 'false'})');
+    if (video) {
+      await _bridge.evalQml('Viber.startVideoCall && Viber.startVideoCall($safe)');
+    } else {
+      await _bridge.evalQml('Viber.startCall && Viber.startCall($safe)');
+    }
     await _pollOnce();
   }
 

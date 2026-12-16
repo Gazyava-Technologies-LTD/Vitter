@@ -120,6 +120,19 @@ class ViberBridgeClient {
     return 0;
   }
 
+  /// Discovers C++ QAbstractItemModel instances (`ConversationModel`, `ChatModel`, etc.)
+  /// in Viber's QObject tree and attaches them to `globalThis` with `CppOwnership`.
+  Future<List<String>> exposeModels() async {
+    try {
+      final resp = await call('expose_models');
+      final res = resp['result'];
+      if (res is Map<String, dynamic> && res['models'] is List) {
+        return (res['models'] as List).map((e) => e.toString()).toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
   /// Evaluates a JavaScript expression inside Viber's live root QML context.
   Future<String?> evalQml(String code) async {
     final resp = await call('eval_qml', {'code': code});

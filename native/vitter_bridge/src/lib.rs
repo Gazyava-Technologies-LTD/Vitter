@@ -224,6 +224,7 @@ struct QSlotObjectBase {
 
 struct QtApi {
     qcoreapp_instance: unsafe extern "C" fn() -> *mut c_void,
+    qobject_children: unsafe extern "C" fn(*const c_void) -> *const QListRaw,
     qmetaobject_classname: unsafe extern "C" fn(*const c_void) -> *const c_char,
     qmetaobject_property_count: unsafe extern "C" fn(*const c_void) -> c_int,
     qmetaobject_property: unsafe extern "C" fn(*const c_void, *mut QMetaPropertyRaw, c_int) -> *mut QMetaPropertyRaw,
@@ -261,6 +262,10 @@ struct QtApi {
     ) -> *mut QJSValueRaw,
     qjsvalue_tostring: unsafe extern "C" fn(*const QJSValueRaw, *mut QStringRaw) -> *mut QStringRaw,
     qjsvalue_dtor: unsafe extern "C" fn(*mut QJSValueRaw),
+    qjsengine_global_object: unsafe extern "C" fn(*const c_void, *mut QJSValueRaw) -> *mut QJSValueRaw,
+    qjsengine_new_qobject: unsafe extern "C" fn(*mut c_void, *mut QJSValueRaw, *mut c_void) -> *mut QJSValueRaw,
+    qjsengine_set_ownership: unsafe extern "C" fn(*mut c_void, c_int),
+    qjsvalue_set_property: unsafe extern "C" fn(*mut QJSValueRaw, *const QStringRaw, *const QJSValueRaw),
 }
 
 unsafe impl Send for QtApi {}
@@ -284,6 +289,10 @@ fn qt_api() -> Option<&'static QtApi> {
                 qcoreapp_instance: std::mem::transmute(load(
                     "Qt6Core.dll",
                     "?instance@QCoreApplication@@SAPEAV1@XZ",
+                )?),
+                qobject_children: std::mem::transmute(load(
+                    "Qt6Core.dll",
+                    "?children@QObject@@QEBAAEBV?$QList@PEAVQObject@@@@XZ",
                 )?),
                 qmetaobject_classname: std::mem::transmute(load(
                     "Qt6Core.dll",
@@ -365,6 +374,22 @@ fn qt_api() -> Option<&'static QtApi> {
                     "?toString@QJSValue@@QEBA?AVQString@@XZ",
                 )?),
                 qjsvalue_dtor: std::mem::transmute(load("Qt6Qml.dll", "??1QJSValue@@QEAA@XZ")?),
+                qjsengine_global_object: std::mem::transmute(load(
+                    "Qt6Qml.dll",
+                    "?globalObject@QJSEngine@@QEBA?AVQJSValue@@XZ",
+                )?),
+                qjsengine_new_qobject: std::mem::transmute(load(
+                    "Qt6Qml.dll",
+                    "?newQObject@QJSEngine@@QEAA?AVQJSValue@@PEAVQObject@@@Z",
+                )?),
+                qjsengine_set_ownership: std::mem::transmute(load(
+                    "Qt6Qml.dll",
+                    "?setObjectOwnership@QJSEngine@@SAXPEAVQObject@@W4ObjectOwnership@1@@Z",
+                )?),
+                qjsvalue_set_property: std::mem::transmute(load(
+                    "Qt6Qml.dll",
+                    "?setProperty@QJSValue@@QEAAXAEBVQString@@AEBV1@@Z",
+                )?),
             })
         })
         .as_ref()
@@ -484,7 +509,8 @@ unsafe fn find_primary_window_and_context(api: &QtApi) -> Option<(*mut c_void, *
     (api.qguiapp_toplevel_windows)(&mut wins);
     if !wins.ptr.is_null() && wins.size > 0 {
         let slice = std::slice::from_raw_parts(wins.ptr, wins.size as usize);
-        for &w in slice {
+        // Iterate in reverse so the most recently created MainWindow wins over LoginWizardV2
+        for &w in slice.iter().rev() {
             if w.is_null() {
                 continue;
             }
@@ -502,6 +528,92 @@ unsafe fn find_primary_window_and_context(api: &QtApi) -> Option<(*mut c_void, *
         }
     }
     None
+}
+
+unsafe fn expose_models_on_gui_thread(api: &QtApi) -> Vec<String> {
+    let Some((_win, _ctx, eng)) = find_primary_window_and_context(api) else {
+        return Vec::new();
+    };
+    if eng.is_null() {
+        return Vec::new();
+    }
+
+    let mut stack: Vec<*mut c_void> = Vec::new();
+    let app = (api.qcoreapp_instance)();
+    if !app.is_null() {
+        stack.push(app);
+    }
+    stack.push(eng);
+
+    let mut wins = QListRaw {
+        d: std::ptr::null_mut(),
+        ptr: std::ptr::null_mut(),
+        size: 0,
+    };
+    (api.qguiapp_toplevel_windows)(&mut wins);
+    if !wins.ptr.is_null() && wins.size > 0 {
+        let slice = std::slice::from_raw_parts(wins.ptr, wins.size as usize);
+        for &w in slice {
+            if !w.is_null() {
+                stack.push(w);
+            }
+        }
+    }
+
+    let mut global = QJSValueRaw { d: 0, _pad: 0 };
+    (api.qjsengine_global_object)(eng, &mut global);
+
+    let mut found = Vec::new();
+    let mut visited = 0usize;
+    while let Some(obj) = stack.pop() {
+        if obj.is_null() || visited > 25000 {
+            continue;
+        }
+        visited += 1;
+        let cname = qobject_class_name(api, obj);
+        let target_prop = match cname.as_str() {
+            "ConversationModel" => Some("__vitterConvModel"),
+            "ChatModel" => Some("__vitterChatModel"),
+            "ChatItemsModel" => Some("__vitterChatItemsModel"),
+            "ChatItemsProxyModel" => Some("__vitterChatItemsProxy"),
+            "ChatsContactsSearchModel" => Some("__vitterSearchModel"),
+            _ => None,
+        };
+        if let Some(prop_name) = target_prop {
+            // CppOwnership = 0: JS must NEVER delete Viber's C++ models
+            (api.qjsengine_set_ownership)(obj, 0);
+            let mut wrapped = QJSValueRaw { d: 0, _pad: 0 };
+            (api.qjsengine_new_qobject)(eng, &mut wrapped, obj);
+
+            let mut key_qs = QStringRaw {
+                d: std::ptr::null_mut(),
+                ptr: std::ptr::null(),
+                size: 0,
+            };
+            let c_key = CString::new(prop_name).unwrap();
+            (api.qstring_from_utf8)(&mut key_qs, c_key.as_ptr(), prop_name.len() as isize);
+            (api.qjsvalue_set_property)(&mut global, &key_qs, &wrapped);
+            (api.qstring_dtor)(&mut key_qs);
+            (api.qjsvalue_dtor)(&mut wrapped);
+
+            if !found.contains(&cname) {
+                found.push(cname);
+            }
+        }
+
+        let children = (api.qobject_children)(obj);
+        if !children.is_null() && !(*children).ptr.is_null() && (*children).size > 0 {
+            let slice = std::slice::from_raw_parts((*children).ptr, (*children).size as usize);
+            for &ch in slice {
+                if !ch.is_null() {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+
+    (api.qjsvalue_dtor)(&mut global);
+    found
 }
 
 unsafe fn eval_qml_on_gui_thread(api: &QtApi, code: &str) -> Result<String, String> {
@@ -735,6 +847,11 @@ fn handle_request(req: RpcRequest) -> serde_json::Value {
         "hide_windows" => run_on_gui_thread(|api| unsafe {
             let hidden = hide_viber_windows_on_gui_thread(api);
             serde_json::json!({ "hidden": hidden }).to_string()
+        })
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())),
+        "expose_models" => run_on_gui_thread(|api| unsafe {
+            let models = expose_models_on_gui_thread(api);
+            serde_json::json!({ "models": models }).to_string()
         })
         .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())),
         "eval_qml" => {
