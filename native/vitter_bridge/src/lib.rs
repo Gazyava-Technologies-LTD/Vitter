@@ -57,6 +57,10 @@ fn is_viber_main_process() -> bool {
 pub extern "C" fn qt_plugin_instance() -> *mut c_void {
     if is_viber_main_process() && !STARTED.swap(true, Ordering::SeqCst) {
         log_line("[vitter_bridge] qt_plugin_instance() invoked in Viber main process");
+        #[cfg(windows)]
+        if std::env::var("VITTER_HEADLESS").ok().as_deref() == Some("1") {
+            win_headless::install_headless_suppressor();
+        }
         start_bridge_server();
     }
     std::ptr::null_mut()
@@ -814,4 +818,210 @@ fn start_bridge_server() {
             thread::spawn(move || handle_client(stream));
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Windows Headless Suppressor (Zero-flash window hiding + Tray icon removal)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win_headless {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    const WH_CBT: i32 = 5;
+    const HCBT_CREATEWND: i32 = 3;
+    const HCBT_ACTIVATE: i32 = 5;
+    const WS_VISIBLE: i32 = 0x1000_0000_u32 as i32;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    const SW_HIDE: i32 = 0;
+    const GWL_EXSTYLE: i32 = -20;
+    const NIM_DELETE: u32 = 2;
+    const HWND_MESSAGE: isize = -3;
+
+    #[repr(C)]
+    struct CreateStructW {
+        lp_create_params: *mut c_void,
+        h_instance: *mut c_void,
+        h_menu: *mut c_void,
+        hwnd_parent: *mut c_void,
+        cy: i32,
+        cx: i32,
+        y: i32,
+        x: i32,
+        style: i32,
+        lpsz_name: *const u16,
+        lpsz_class: *const u16,
+        dw_ex_style: u32,
+    }
+
+    #[repr(C)]
+    struct CbtCreateWndW {
+        lpcs: *mut CreateStructW,
+        hwnd_insert_after: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        _pad0: u32,
+        hwnd: *mut c_void,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        _pad1: u32,
+        h_icon: *mut c_void,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+            hmod: *mut c_void,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn FindWindowExW(
+            hwnd_parent: *mut c_void,
+            hwnd_child_after: *mut c_void,
+            lpsz_class: *const u16,
+            lpsz_window: *const u16,
+        ) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NotifyIconDataW) -> i32;
+    }
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn cbt_hook_proc(
+        n_code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if n_code == HCBT_CREATEWND && l_param != 0 {
+            let cbt = &mut *(l_param as *mut CbtCreateWndW);
+            if !cbt.lpcs.is_null() {
+                let cs = &mut *cbt.lpcs;
+                // Only suppress top-level windows (no parent)
+                if cs.hwnd_parent.is_null() {
+                    cs.style &= !WS_VISIBLE;
+                    cs.dw_ex_style = (cs.dw_ex_style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+                    cs.x = -32000;
+                    cs.y = -32000;
+                }
+            }
+        } else if n_code == HCBT_ACTIVATE && w_param != 0 {
+            ShowWindow(w_param as *mut c_void, SW_HIDE);
+            return 1; // Block window activation
+        }
+        CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param)
+    }
+
+    unsafe fn delete_tray_icons_for_hwnd(hwnd: *mut c_void) {
+        let mut nid: NotifyIconDataW = std::mem::zeroed();
+        nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = hwnd;
+        for uid in 0..=4 {
+            nid.u_id = uid;
+            Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        }
+    }
+
+    unsafe fn check_and_suppress_hwnd(hwnd: *mut c_void, my_pid: u32) {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != my_pid {
+            return;
+        }
+
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls.contains("TrayIconMessageWindow") || cls.contains("QTrayIcon") {
+                delete_tray_icons_for_hwnd(hwnd);
+            }
+        }
+
+        if IsWindowVisible(hwnd) != 0 {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let new_ex = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+            if new_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            }
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, l_param: isize) -> i32 {
+        check_and_suppress_hwnd(hwnd, l_param as u32);
+        1
+    }
+
+    unsafe fn sweep_process_windows(my_pid: u32) {
+        EnumWindows(enum_windows_proc, my_pid as isize);
+
+        // Also scan message-only windows (HWND_MESSAGE) where Qt places QTrayIconMessageWindow
+        let mut child = std::ptr::null_mut();
+        loop {
+            child = FindWindowExW(
+                HWND_MESSAGE as *mut c_void,
+                child,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if child.is_null() {
+                break;
+            }
+            check_and_suppress_hwnd(child, my_pid);
+        }
+    }
+
+    pub fn install_headless_suppressor() {
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let tid = GetCurrentThreadId();
+            SetWindowsHookExW(WH_CBT, cbt_hook_proc, std::ptr::null_mut(), tid);
+            let my_pid = GetCurrentProcessId();
+            sweep_process_windows(my_pid);
+            thread::spawn(move || loop {
+                sweep_process_windows(my_pid);
+                thread::sleep(Duration::from_millis(120));
+            });
+        }
+    }
 }

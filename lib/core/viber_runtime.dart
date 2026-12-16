@@ -41,8 +41,9 @@ class ViberRuntime {
       p.join(supportDir.path, 'viber_engine', 'LocalApp', 'Viber'),
       p.join(supportDir.path, 'viber_engine'),
       p.join(exeDir, 'viber_engine'),
-      // Development workspace fallback
+      // Development workspace fallback (both cwd and relative to build/windows/x64/runner/Release)
       p.join(Directory.current.path, '_viber_ref', 'extracted', 'LocalApp', 'Viber'),
+      p.normalize(p.join(exeDir, '..', '..', '..', '..', '..', '_viber_ref', 'extracted', 'LocalApp', 'Viber')),
       if (Platform.isWindows) ...[
         if (Platform.environment['LOCALAPPDATA'] != null)
           p.join(Platform.environment['LOCALAPPDATA']!, 'Viber'),
@@ -179,6 +180,7 @@ class ViberRuntime {
       workingDirectory: engineDir,
       environment: {
         'VITTER_BRIDGE_PORT': '$bridgePort',
+        'VITTER_HEADLESS': '1',
       },
       mode: ProcessStartMode.normal,
     );
