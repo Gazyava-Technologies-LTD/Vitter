@@ -374,8 +374,8 @@ class VitterController extends ChangeNotifier {
       if (n > 150) n = 150;
       for (var i = 0; i < n; i++) {
         var idx = convModel.index(i, 0);
-        var chatId = cleanStr(convModel.data(idx, 256));
-        var unread = Number(convModel.data(idx, 257) || 0);
+        var chatId = cleanStr(convModel.data(idx, 259));
+        var unread = Number(convModel.data(idx, 260) || 0);
         var phone = cleanStr(convModel.data(idx, 262));
         var name = cleanStr(convModel.data(idx, 263)) || phone || ("Chat #" + (i + 1));
         var avatar = cleanStr(convModel.data(idx, 264));
@@ -403,22 +403,32 @@ class VitterController extends ChangeNotifier {
 
     if (chatModel && typeof chatModel.rowCount === "function") {
       var mn = chatModel.rowCount();
-      var start = mn > 120 ? mn - 120 : 0;
-      for (var j = start; j < mn; j++) {
+      // ChatModel is ordered newest-first (0 = newest), so walk backwards to render oldest -> newest
+      var limit = mn > 120 ? 120 : mn;
+      for (var j = limit - 1; j >= 0; j--) {
         var mi = (typeof chatModel.getItem === "function") ? chatModel.getItem(j) : null;
-        if (mi && typeof mi === "object") {
-          var body = cleanStr(mi.text || mi.body || mi.formattedText || mi.messageText || mi.caption);
-          if (!body && mi.type !== undefined) body = "[" + String(mi.type) + "]";
-          msgs.push({
-            id: cleanStr(mi.eventID || mi.id) || String(j),
-            text: body,
-            senderName: cleanStr(mi.senderName || mi.authorName || mi.contactName),
-            timestamp: cleanStr(mi.time || mi.date || mi.timeString),
-            isOutgoing: !!(mi.isOutgoing || mi.outgoing || mi.isOwn),
-            mediaPath: cleanStr(mi.mediaPath || mi.filePath || mi.localPath),
-            type: cleanStr(mi.type) || "text"
-          });
+        if (!mi || typeof mi !== "object") continue;
+        var cls = String(mi);
+        if (cls.indexOf("LoadMoreMessages") !== -1 || cls.indexOf("Section") !== -1 || cls.indexOf("LoadingIndicator") !== -1) {
+          continue;
         }
+        if (cls.indexOf("QmlChat::Date") !== -1) {
+          continue;
+        }
+        var body = cleanStr(mi.text || mi.clipboardText || mi.body || mi.formattedText || mi.messageText || mi.caption);
+        if (!body) {
+          var shortCls = cls.replace(/^QmlChat::/, "").replace(/\(0x[0-9a-fA-F]+\)$/, "");
+          body = "[" + (shortCls || ("Type " + String(mi.type))) + "]";
+        }
+        msgs.push({
+          id: cleanStr(mi.eventID || mi.pgMessageID) || String(j),
+          text: body,
+          senderName: cleanStr(mi.sharedContactName || mi.senderName || mi.authorName || mi.contactName),
+          timestamp: cleanStr(mi.time || mi.date),
+          isOutgoing: (mi.isIncoming !== undefined) ? !mi.isIncoming : !!(mi.isOutgoing || mi.outgoing || mi.isOwn),
+          mediaPath: cleanStr(mi.mediaPath || mi.filePath || mi.localPath),
+          type: cleanStr(mi.type) || "text"
+        });
       }
     }
   } catch (e) {}
@@ -476,14 +486,12 @@ class VitterController extends ChangeNotifier {
 
   Future<void> openChat(String chatId) async {
     _selectedChatId = chatId;
+    _messages = const [];
     notifyListeners();
-    final safe = jsonEncode(chatId);
-    await _bridge.evalQml('''
-(function() {
-  if (Viber.openChat) { Viber.openChat($safe); }
-  else if (Viber.ChatsManager && Viber.ChatsManager.setActiveChat) { Viber.ChatsManager.setActiveChat($safe); }
-})()
-''');
+    final numId = int.tryParse(chatId);
+    final arg = numId != null ? '$numId' : jsonEncode(chatId);
+    await _bridge.evalQml('Viber.openChat && Viber.openChat($arg, 0)');
+    await Future<void>.delayed(const Duration(milliseconds: 180));
     await _pollOnce();
   }
 
@@ -493,19 +501,43 @@ class VitterController extends ChangeNotifier {
     final safe = jsonEncode(trimmed);
     await _bridge.evalQml('''
 (function() {
-  if (!Viber.Chat) return;
-  if (typeof Viber.Chat.sendMessage === "function") {
-    Viber.Chat.sendMessage($safe);
-  } else if (Viber.Chat.inputBox && typeof Viber.Chat.inputBox.sendText === "function") {
-    Viber.Chat.inputBox.sendText($safe);
+  if (!Viber.Chat || !Viber.Chat.inputBox) return;
+  if (typeof Viber.Chat.inputBox.setPlainText === "function") {
+    Viber.Chat.inputBox.setPlainText($safe);
+  }
+  if (typeof Viber.Chat.inputBox.accept === "function") {
+    Viber.Chat.inputBox.accept();
   }
 })()
 ''');
+    await Future<void>.delayed(const Duration(milliseconds: 200));
     await _pollOnce();
   }
 
   Future<void> loadMoreMessages() async {
-    await _bridge.evalQml('Viber.Chat && Viber.Chat.loadMoreMessages && Viber.Chat.loadMoreMessages()');
+    await _bridge.evalQml(r'''
+(function(root) {
+  if (Viber.Chat && typeof Viber.Chat.loadMoreMessages === "function") {
+    Viber.Chat.loadMoreMessages();
+  }
+  var q = [root.contentItem || root];
+  var visited = 0;
+  while (q.length > 0 && visited < 1200) {
+    var obj = q.shift();
+    if (!obj) continue;
+    visited++;
+    if (obj.model && String(obj.model).indexOf("ChatModel") !== -1) {
+      if (typeof obj.model.checkIfNeedMoreMessages === "function") {
+        obj.model.checkIfNeedMoreMessages();
+      }
+      break;
+    }
+    var ch = obj.children;
+    if (ch && ch.length) for (var i = 0; i < ch.length; i++) q.push(ch[i]);
+  }
+})(this)
+''');
+    await Future<void>.delayed(const Duration(milliseconds: 250));
     await _pollOnce();
   }
 
