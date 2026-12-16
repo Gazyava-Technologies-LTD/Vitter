@@ -32,6 +32,7 @@ class VitterController extends ChangeNotifier {
   List<ViberMessage> _messages = const [];
   ViberCallState _callState = const ViberCallState();
   ViberSettingsData _settings = const ViberSettingsData();
+  ViberSyncState _syncState = const ViberSyncState();
   String _searchQuery = '';
   String? _statusError;
   double _downloadProgress = 0;
@@ -51,6 +52,7 @@ class VitterController extends ChangeNotifier {
   List<ViberMessage> get messages => _messages;
   ViberCallState get callState => _callState;
   ViberSettingsData get settings => _settings;
+  ViberSyncState get syncState => _syncState;
   String get searchQuery => _searchQuery;
   String? get statusError => _statusError;
   double get downloadProgress => _downloadProgress;
@@ -211,8 +213,14 @@ class VitterController extends ChangeNotifier {
   var call = (Viber.Call && Viber.Call.activeCall) || {};
   var st = Viber.Settings || {};
   var curChat = Viber.Chat || {};
+  var rh = Viber.RestoreHistoryManager || null;
   return {
     mode: "main",
+    sync: {
+      available: !!rh,
+      active: !!(rh && rh.active),
+      progress: Number((rh && rh.progress) || 0)
+    },
     account: {
       contactId: String(acc.contactID || ""),
       phone: String(acc.number || ""),
@@ -309,6 +317,14 @@ class VitterController extends ChangeNotifier {
           activeAudioOutput: st['activeAudioOutput'] as String? ?? '',
           audioInputCount: (st['audioInputCount'] as num?)?.toInt() ?? 0,
           videoInputCount: (st['videoInputCount'] as num?)?.toInt() ?? 0,
+        );
+
+        final sy = probe['sync'] as Map<String, dynamic>? ?? const {};
+        final rawProg = (sy['progress'] as num?)?.toDouble() ?? 0.0;
+        _syncState = ViberSyncState(
+          available: sy['available'] == true,
+          active: sy['active'] == true,
+          progress: rawProg > 1.0 ? (rawProg / 100.0).clamp(0.0, 1.0) : rawProg.clamp(0.0, 1.0),
         );
 
         await _syncChatsAndMessages();
@@ -500,6 +516,25 @@ class VitterController extends ChangeNotifier {
 
   Future<void> setAutoPlayVideos(bool value) async {
     await _bridge.evalQml('if (Viber.Settings) Viber.Settings.autoPlayVideos = ${value ? 'true' : 'false'}');
+    await _pollOnce();
+  }
+
+  Future<void> startHistorySync() async {
+    await _bridge.evalQml('''
+(function() {
+  var rh = Viber && Viber.RestoreHistoryManager;
+  if (!rh) return;
+  if (typeof rh.restoreFromPrimary === "function") rh.restoreFromPrimary();
+  if (typeof rh.startSync === "function") rh.startSync();
+})()
+''');
+    await _pollOnce();
+  }
+
+  Future<void> cancelHistorySync() async {
+    await _bridge.evalQml(
+      'Viber && Viber.RestoreHistoryManager && Viber.RestoreHistoryManager.cancelSync()',
+    );
     await _pollOnce();
   }
 

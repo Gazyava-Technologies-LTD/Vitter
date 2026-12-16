@@ -55,11 +55,13 @@ class _MessengerPageState extends State<MessengerPage> {
     final tr = AppStrings.of(context);
     final ctrl = widget.controller;
     final call = ctrl.callState;
+    final sync = ctrl.syncState;
 
     return Scaffold(
       body: Column(
         children: [
           if (call.isActive) _buildCallBanner(theme, cs, tr, call),
+          if (sync.active) _buildSyncBanner(theme, cs, tr, sync),
           Expanded(
             child: Row(
               children: [
@@ -107,6 +109,53 @@ class _MessengerPageState extends State<MessengerPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildSyncBanner(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    ViberSyncState sync,
+  ) {
+    final pct = (sync.progress * 100).round();
+    return Material(
+      color: cs.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            Icon(Icons.sync_rounded, color: cs.onSecondaryContainer, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${tr.syncHistoryInProgress}${pct > 0 ? ' · $pct%' : ''}',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      color: cs.onSecondaryContainer,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      minHeight: 4,
+                      value: sync.progress > 0 ? sync.progress : null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            TextButton(
+              onPressed: widget.controller.cancelHistorySync,
+              child: Text(tr.syncHistoryCancel),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -202,10 +251,29 @@ class _MessengerPageState extends State<MessengerPage> {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
-          child: Text(
-            tr.noChatsYet,
-            style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-            textAlign: TextAlign.center,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.sync_rounded, size: 40, color: cs.primary),
+              const SizedBox(height: 12),
+              Text(
+                tr.syncHistoryTitle,
+                style: theme.textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                tr.syncHistoryDesc,
+                style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: widget.controller.startHistorySync,
+                icon: const Icon(Icons.sync_rounded, size: 18),
+                label: Text(tr.syncHistoryStart),
+              ),
+            ],
           ),
         ),
       );

@@ -92,6 +92,15 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                       ListTile(
+                        leading: const Icon(Icons.sync_rounded),
+                        title: Text(tr.syncHistoryTitle),
+                        subtitle: Text(tr.syncHistoryDesc),
+                        trailing: FilledButton.tonal(
+                          onPressed: ctrl.startHistorySync,
+                          child: Text(tr.syncHistoryStart),
+                        ),
+                      ),
+                      ListTile(
                         leading: Icon(Icons.logout_rounded, color: cs.error),
                         title: Text(
                           tr.deactivateViber,

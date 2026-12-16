@@ -94,6 +94,18 @@ class AppStrings {
   String get deactivateViber =>
       isRu ? 'Деактивировать Viber на этом ПК' : 'Deactivate Viber on this PC';
 
+  // History Sync (Viber.RestoreHistoryManager)
+  String get syncHistoryTitle =>
+      isRu ? 'Синхронизация истории чатов' : 'Sync chat history';
+  String get syncHistoryDesc => isRu
+      ? 'Перенести историю сообщений и чатов с вашего телефона в Vitter. Подтвердите запрос в Viber на телефоне.'
+      : 'Transfer your messages and chats from your phone to Vitter. Approve the prompt in Viber on your phone.';
+  String get syncHistoryStart =>
+      isRu ? 'Синхронизировать с телефона' : 'Sync from phone';
+  String get syncHistoryCancel => isRu ? 'Отменить' : 'Cancel';
+  String get syncHistoryInProgress =>
+      isRu ? 'Синхронизация истории…' : 'Syncing chat history…';
+
   // Updates (1:1 with Material Share)
   String get updateAvailableTitle =>
       isRu ? 'Доступно обновление' : 'Update available';

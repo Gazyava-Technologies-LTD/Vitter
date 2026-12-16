@@ -135,3 +135,15 @@ class ViberSettingsData {
   final int audioInputCount;
   final int videoInputCount;
 }
+
+class ViberSyncState {
+  const ViberSyncState({
+    this.available = false,
+    this.active = false,
+    this.progress = 0.0,
+  });
+
+  final bool available;
+  final bool active;
+  final double progress;
+}
