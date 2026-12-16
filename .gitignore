@@ -1,0 +1,20 @@
+# Референсные бинарники Viber (не коммитить)
+ViberSetup.exe
+_viber_ref/
+
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+
+# Rust
+target/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
