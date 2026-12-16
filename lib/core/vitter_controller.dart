@@ -338,113 +338,70 @@ class VitterController extends ChangeNotifier {
   }
 
   Future<void> _syncChatsAndMessages() async {
-    if (_chats.isEmpty) {
-      await _bridge.exposeModels();
-    }
-
     final res = await _bridge.evalQmlJson(r'''
 (function(root) {
   var chats = [];
   var msgs = [];
   try {
-    function findModelInTree(obj, nameHint, depth, seen) {
-      if (!obj || depth > 14) return null;
-      if (obj.model && typeof obj.model === "object") {
-        var ms = String(obj.model);
-        if (ms.indexOf(nameHint) !== -1) return obj.model;
-      }
-      var lists = [obj.children, obj.data, obj.contentItem ? [obj.contentItem] : null];
-      for (var l = 0; l < lists.length; l++) {
-        var arr = lists[l];
-        if (arr && arr.length) {
-          for (var i = 0; i < arr.length; i++) {
-            var hit = findModelInTree(arr[i], nameHint, depth + 1, seen);
-            if (hit) return hit;
-          }
+    function cleanStr(v) {
+      if (v === undefined || v === null) return "";
+      return String(v).replace(/[\u2066-\u2069]/g, "").trim();
+    }
+
+    function findModelBFS(start, nameHint) {
+      var q = [start.contentItem || start];
+      var visited = 0;
+      while (q.length > 0 && visited < 1200) {
+        var obj = q.shift();
+        if (!obj) continue;
+        visited++;
+        if (obj.model && typeof obj.model === "object") {
+          var ms = String(obj.model);
+          if (ms.indexOf(nameHint) !== -1) return obj.model;
+        }
+        var ch = obj.children;
+        if (ch && ch.length) {
+          for (var i = 0; i < ch.length; i++) q.push(ch[i]);
         }
       }
       return null;
     }
 
-    var convModel = (typeof __vitterConvModel !== "undefined" && __vitterConvModel)
-      || findModelInTree(root, "ConversationModel", 0, [])
-      || findModelInTree(root, "ChatsModel", 0, [])
-      || (Viber.Search && Viber.Search.chatsModel)
-      || null;
+    var convModel = root.__vitterConvProxy || findModelBFS(root, "ConversationProxyModel") || findModelBFS(root, "ConversationModel");
+    if (convModel) root.__vitterConvProxy = convModel;
 
     if (convModel && typeof convModel.rowCount === "function") {
       var n = convModel.rowCount();
       if (n > 150) n = 150;
       for (var i = 0; i < n; i++) {
         var idx = convModel.index(i, 0);
-        var item = (typeof convModel.getItem === "function")
-          ? convModel.getItem(i)
-          : ((typeof convModel.get === "function") ? convModel.get(i) : null);
-
-        var id = "";
-        var name = "";
-        var lastMsg = "";
-        var ts = "";
-        var unread = 0;
-        var avatar = "";
-        var isMuted = false;
-        var isGroup = false;
-
-        if (item && typeof item === "object") {
-          id = String(item.chatID || item.chatId || item.id || i);
-          name = String(item.name || item.displayName || item.title || "");
-          lastMsg = String(item.lastMessage || item.body || item.previewText || item.text || "");
-          ts = String(item.date || item.time || item.timestamp || "");
-          unread = Number(item.unreadCount || 0);
-          avatar = String(item.iconPath || item.avatarPath || "");
-          isMuted = !!item.isMuted;
-          isGroup = !!item.isGroup || !!item.isGrouped;
-        } else if (typeof convModel.data === "function") {
-          // Read Qt.DisplayRole (0) and standard UserRole slots (256..285)
-          var disp = convModel.data(idx, 0);
-          if (disp !== undefined && disp !== null) name = String(disp);
-          var strings = [];
-          for (var r = 256; r < 290; r++) {
-            var v = convModel.data(idx, r);
-            if (v === undefined || v === null) continue;
-            var sv = String(v);
-            if (!sv || sv === "undefined" || sv === "null") continue;
-            if (!id && (typeof v === "number" || /^\d{1,20}$/.test(sv))) {
-              id = sv;
-            } else if (typeof v === "string" && sv.length > 0 && sv.indexOf("file:") === -1 && sv.indexOf(":/") === -1) {
-              strings.push(sv);
-            } else if (!avatar && (sv.indexOf(".jpg") !== -1 || sv.indexOf(".png") !== -1)) {
-              avatar = sv;
-            }
-          }
-          if (!name && strings.length > 0) name = strings[0];
-          if (!lastMsg && strings.length > 1) lastMsg = strings[1];
-          if (!id) id = String(i);
-        }
-
-        if (name || lastMsg) {
-          chats.push({
-            id: id || String(i),
-            name: name || ("Chat #" + (i + 1)),
-            lastMessage: lastMsg,
-            timestamp: ts,
-            unreadCount: unread,
-            avatarPath: avatar,
-            isMuted: isMuted,
-            isGroup: isGroup,
-            isChannel: false,
-            isCommunity: false,
-            isBot: false,
-            isVerified: false
-          });
-        }
+        var chatId = cleanStr(convModel.data(idx, 256));
+        var unread = Number(convModel.data(idx, 257) || 0);
+        var phone = cleanStr(convModel.data(idx, 262));
+        var name = cleanStr(convModel.data(idx, 263)) || phone || ("Chat #" + (i + 1));
+        var avatar = cleanStr(convModel.data(idx, 264));
+        var lastMsg = cleanStr(convModel.data(idx, 265)) || cleanStr(convModel.data(idx, 268)) || phone;
+        var isMuted = !!convModel.data(idx, 266);
+        var isGroup = !!convModel.data(idx, 267);
+        chats.push({
+          id: chatId || String(i),
+          name: name,
+          lastMessage: lastMsg,
+          timestamp: "",
+          unreadCount: isNaN(unread) ? 0 : unread,
+          avatarPath: avatar,
+          isMuted: isMuted,
+          isGroup: isGroup,
+          isChannel: false,
+          isCommunity: false,
+          isBot: false,
+          isVerified: false
+        });
       }
     }
 
-    var chatModel = (typeof __vitterChatModel !== "undefined" && __vitterChatModel)
-      || findModelInTree(root, "ChatModel", 0, [])
-      || findModelInTree(root, "ChatItemsModel", 0, [])
-      || null;
+    var chatModel = root.__vitterChatModelRef || findModelBFS(root, "ChatModel") || findModelBFS(root, "ChatItemsModel");
+    if (chatModel) root.__vitterChatModelRef = chatModel;
 
     if (chatModel && typeof chatModel.rowCount === "function") {
       var mn = chatModel.rowCount();
@@ -452,16 +409,16 @@ class VitterController extends ChangeNotifier {
       for (var j = start; j < mn; j++) {
         var mi = (typeof chatModel.getItem === "function") ? chatModel.getItem(j) : null;
         if (mi && typeof mi === "object") {
-          var body = String(mi.text || mi.body || mi.formattedText || mi.messageText || mi.caption || "");
+          var body = cleanStr(mi.text || mi.body || mi.formattedText || mi.messageText || mi.caption);
           if (!body && mi.type !== undefined) body = "[" + String(mi.type) + "]";
           msgs.push({
-            id: String(mi.eventID || mi.id || j),
+            id: cleanStr(mi.eventID || mi.id) || String(j),
             text: body,
-            senderName: String(mi.senderName || mi.authorName || mi.contactName || ""),
-            timestamp: String(mi.time || mi.date || mi.timeString || ""),
+            senderName: cleanStr(mi.senderName || mi.authorName || mi.contactName),
+            timestamp: cleanStr(mi.time || mi.date || mi.timeString),
             isOutgoing: !!(mi.isOutgoing || mi.outgoing || mi.isOwn),
-            mediaPath: String(mi.mediaPath || mi.filePath || mi.localPath || ""),
-            type: String(mi.type || "text")
+            mediaPath: cleanStr(mi.mediaPath || mi.filePath || mi.localPath),
+            type: cleanStr(mi.type) || "text"
           });
         }
       }
