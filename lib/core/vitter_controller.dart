@@ -367,8 +367,7 @@ class VitterController extends ChangeNotifier {
       return null;
     }
 
-    var convModel = root.__vitterConvProxy || findModelBFS(root, "ConversationProxyModel") || findModelBFS(root, "ConversationModel");
-    if (convModel) root.__vitterConvProxy = convModel;
+    var convModel = findModelBFS(root, "ConversationProxyModel") || findModelBFS(root, "ConversationModel");
 
     if (convModel && typeof convModel.rowCount === "function") {
       var n = convModel.rowCount();
@@ -400,8 +399,7 @@ class VitterController extends ChangeNotifier {
       }
     }
 
-    var chatModel = root.__vitterChatModelRef || findModelBFS(root, "ChatModel") || findModelBFS(root, "ChatItemsModel");
-    if (chatModel) root.__vitterChatModelRef = chatModel;
+    var chatModel = findModelBFS(root, "ChatModel") || findModelBFS(root, "ChatItemsModel");
 
     if (chatModel && typeof chatModel.rowCount === "function") {
       var mn = chatModel.rowCount();
