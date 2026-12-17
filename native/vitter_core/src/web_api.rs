@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub const WEBAPI_BASE: &str = "https://activations-dtp.viber.com/viber/viber.php";
 pub const VIBER_DESKTOP_VERSION: &str = "29.9.2";
+pub const VIBER_MEDIA_XUAV: &str = "29.9.2.0-bbc3342";
 pub const PROTOCOL_VERSION: u16 = 51;
 
 #[derive(Debug, Error)]
@@ -189,9 +190,16 @@ impl WebApiClient {
     }
 
     /// Downloads an encrypted SyncHistory archive (`Viber-History-*.zip`) by `download_id`.
+    ///
+    /// Exact URL format verified against `Viber.exe` 29.9.2 (`0x1407f1ebb`, `0x1407f6ac0`):
+    /// `https://media.cdn.viber.com/media/generic_file?dlid=<id>&ispg=false&rqvr=1&sdcc=<idd>&styp=<sys>&udid=<udid>&vcpv=51&xuat=<hex>&xuav=29.9.2.0-bbc3342`
     pub async fn download_history_archive(
         &self,
         download_id: &str,
+        udid_hex: &str,
+        phone_number: &str,
+        system_type: u16,
+        seq: u32,
         download_url_template: Option<&str>,
         bucket: Option<&str>,
     ) -> Result<Vec<u8>, WebApiError> {
@@ -199,6 +207,14 @@ impl WebApiClient {
         if download_id.starts_with("http://") || download_id.starts_with("https://") {
             urls.push(download_id.to_string());
         } else {
+            let trace_seq = seq.max(1) as u64;
+            let xuat = format!("{:x}", 0x8000_0000_0000_0000u64 | (trace_seq << 32) | trace_seq);
+            let sdcc = infer_numeric_country_code(phone_number);
+            if !udid_hex.is_empty() {
+                urls.push(format!(
+                    "https://media.cdn.viber.com/media/generic_file?dlid={download_id}&ispg=false&rqvr=1&sdcc={sdcc}&styp={system_type}&udid={udid_hex}&vcpv={PROTOCOL_VERSION}&xuat={xuat}&xuav={VIBER_MEDIA_XUAV}"
+                ));
+            }
             if let Some(tpl) = download_url_template.filter(|s| !s.is_empty()) {
                 if tpl.contains("%s") {
                     urls.push(tpl.replace("%s", download_id));
@@ -233,6 +249,24 @@ impl WebApiClient {
             }
         }
         Err(last_err.unwrap_or_else(|| WebApiError::Xml("empty download response".into())))
+    }
+}
+
+/// Extracts numeric IDD country code for Viber's `sdcc` query param (`0x1404a6750`).
+pub fn infer_numeric_country_code(phone: &str) -> String {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.starts_with('1') || digits.starts_with('7') {
+        return digits[..1].to_string();
+    }
+    for prefix3 in ["375", "380", "995", "994", "998", "996", "992", "993", "374", "373", "372", "371", "370", "972", "971"] {
+        if digits.starts_with(prefix3) {
+            return prefix3.to_string();
+        }
+    }
+    if digits.len() >= 2 {
+        digits[..2].to_string()
+    } else {
+        "1".to_string()
     }
 }
 

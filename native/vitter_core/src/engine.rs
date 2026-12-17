@@ -2032,10 +2032,10 @@ async fn handle_incoming_packet(
                             .and_then(|v| v.get("DownloadEP").and_then(|x| x.as_str()))
                             .unwrap_or("")
                             .to_string();
-                        let dl_url_tpl = shared
+                        let (dl_url_tpl, my_phone_dl) = shared
                             .lock()
                             .ok()
-                            .map(|s| s.download_url.clone())
+                            .map(|s| (s.download_url.clone(), s.status.phone_number.clone()))
                             .unwrap_or_default();
                         trace_log(
                             shared,
@@ -2058,7 +2058,19 @@ async fn handle_incoming_packet(
                             } else {
                                 Some(dl_url_tpl.as_str())
                             };
-                            match web.download_history_archive(&dl_id, tpl_opt, None).await {
+                            let dl_seq = sn.alloc_seq();
+                            match web
+                                .download_history_archive(
+                                    &dl_id,
+                                    &udid_hex_local,
+                                    &my_phone_dl,
+                                    current_system_type(),
+                                    dl_seq,
+                                    tpl_opt,
+                                    None,
+                                )
+                                .await
+                            {
                                 Ok(raw_bytes) => {
                                     trace_log(
                                         shared,
