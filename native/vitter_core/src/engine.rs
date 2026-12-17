@@ -18,9 +18,7 @@ use crate::crypto::{
     decode_device_key_hex, decode_udid_hex, generate_udid, QrKeyPair, SecureChannel,
     PREREG_USER_KEY,
 };
-use crate::e2ee::{
-    decrypt_secret_sync_291, decrypt_viber_file, encrypt_viber_file, parse_download_ep, E2eeState,
-};
+use crate::e2ee::{decrypt_secret_sync_291, decrypt_viber_file, parse_download_ep, E2eeState};
 use crate::history_import::import_history_zip;
 use crate::messages::*;
 use crate::storage::{
@@ -1266,7 +1264,8 @@ async fn handle_command(
                 .get("media_type")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u8;
-            let mut download_id = payload
+            let mut object_id: u64 = 0;
+            let download_id = payload
                 .get("download_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -1276,8 +1275,9 @@ async fn handle_command(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let mut enc_params_hex = String::new();
+            let enc_params_hex = String::new();
             let mut local_path = String::new();
+            let mut inline_thumb: Vec<u8> = Vec::new();
             let lat = payload.get("lat").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let lon = payload.get("lon").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let duration = payload
@@ -1331,8 +1331,6 @@ async fn handle_command(
                                 _ => 10,
                             };
                         }
-                        let (ciphertext, _key, _tag, ep_hex) = encrypt_viber_file(&raw_bytes);
-                        enc_params_hex = ep_hex;
                         let (media_dir, udid_hex_local, my_phone) = shared
                             .lock()
                             .ok()
@@ -1347,7 +1345,7 @@ async fn handle_command(
                         let up_seq = sn.alloc_seq();
                         match web
                             .upload_viber_media(
-                                &ciphertext,
+                                &raw_bytes,
                                 &udid_hex_local,
                                 &my_phone,
                                 current_system_type(),
@@ -1357,9 +1355,13 @@ async fn handle_command(
                             )
                             .await
                         {
-                            Ok(dlid) => {
-                                download_id = dlid;
-                                bucket = "media".to_string();
+                            Ok((obj_id, bkt)) => {
+                                object_id = obj_id;
+                                bucket = bkt;
+                                trace_log(
+                                    shared,
+                                    &format!("MEDIA_UPLOAD_OK: obj={obj_id} mt={media_type} bytes={}", raw_bytes.len()),
+                                );
                             }
                             Err(e) => {
                                 trace_log(shared, &format!("MEDIA_UPLOAD_ERR: {e}"));
@@ -1368,22 +1370,17 @@ async fn handle_command(
                                         message: format!("Media upload failed: {e}"),
                                     });
                                 }
+                                // Do NOT send a broken media message with empty ObjectID
+                                return false;
                             }
+                        }
+                        if media_type == 1 && raw_bytes.len() <= 24 * 1024 {
+                            inline_thumb = raw_bytes.clone();
                         }
                         // Persist local copy in media cache so our own bubble shows it immediately
                         let _ = std::fs::create_dir_all(&media_dir);
-                        let local_name = if !download_id.is_empty() {
-                            format!(
-                                "{}.{ext}",
-                                download_id
-                                    .chars()
-                                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                        c
-                                    } else {
-                                        '_'
-                                    })
-                                    .collect::<String>()
-                            )
+                        let local_name = if object_id > 0 {
+                            format!("{object_id}.{ext}")
                         } else {
                             format!("out_{}.{ext}", now_unix_millis())
                         };
@@ -1397,6 +1394,7 @@ async fn handle_command(
                                 serde_json::json!({
                                     "FileName": file_name,
                                     "FileSize": raw_bytes.len(),
+                                    "FileExt": ext,
                                     "ContentType": ext,
                                 }),
                             );
@@ -1481,12 +1479,14 @@ async fn handle_command(
             let is_group = chat_id.starts_with("group:");
             let opts = SendMessageOptions {
                 media_type,
+                object_id,
                 download_id: &download_id,
                 bucket: &bucket,
                 msg_info: &msg_info_str,
                 lat,
                 lon,
                 duration,
+                thumbnail: &inline_thumb,
                 flags: 0,
                 ex_flags: ex_flags as u64,
                 ..Default::default()
@@ -1539,7 +1539,13 @@ async fn handle_command(
                     sender_name: my_name,
                     body: text,
                     media_type,
-                    download_id,
+                    download_id: if !download_id.is_empty() {
+                        download_id
+                    } else if object_id > 0 {
+                        object_id.to_string()
+                    } else {
+                        String::new()
+                    },
                     bucket,
                     local_path,
                     timestamp: now_ms,
@@ -1613,9 +1619,12 @@ async fn handle_command(
                     } else {
                         (resolve_outgoing_peer(shared, &chat_id), 0)
                     };
-                    let body = encode_delete_message(active_udid, seq, &peer, token, gid, 0, false);
+                    let body = encode_delete_message(active_udid, seq, &peer, gid, token, 0, false);
                     let res = sn.send_packet(OP_DELETE_MESSAGE, seq, 0, &body).await;
-                    trace_log(shared, &format!("TX_DELETE_360: tok={token} ok={}", res.is_ok()));
+                    trace_log(
+                        shared,
+                        &format!("TX_DELETE_360: gid={gid} tok={token} ok={}", res.is_ok()),
+                    );
                 }
             }
             if let Ok(mut s) = shared.lock() {

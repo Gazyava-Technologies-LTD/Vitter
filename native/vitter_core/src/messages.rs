@@ -397,6 +397,7 @@ pub fn encode_activation_code_ack(token: u64) -> Vec<u8> {
 #[derive(Debug, Clone, Default)]
 pub struct SendMessageOptions<'a> {
     pub media_type: u8,
+    pub object_id: u64,
     pub download_id: &'a str,
     pub bucket: &'a str,
     pub msg_info: &'a str,
@@ -429,7 +430,7 @@ pub fn encode_send_message_with_options(
     w.write_i32(opts.lon);
     w.write_i32(opts.lat);
     w.write_u8(opts.media_type);
-    w.write_u64(0); // ObjectID
+    w.write_u64(opts.object_id); // ObjectID
     w.write_bytes_u16(opts.thumbnail);
     w.write_u8(opts.flags);
     w.write_bytes_u16(&[]); // LargeThumbnail
@@ -488,7 +489,7 @@ pub fn encode_send_group_message_with_options(
     w.write_i32(opts.lon);
     w.write_i32(opts.lat);
     w.write_u8(opts.media_type);
-    w.write_u64(0); // ObjectID
+    w.write_u64(opts.object_id); // ObjectID
     w.write_bytes_u16(opts.thumbnail);
     w.write_u8(opts.flags);
     w.write_bytes_u16(&[]); // LargeThumbnail
@@ -2449,5 +2450,22 @@ mod tests {
         assert_eq!(dm.len(), 123);
         let gm = encode_send_group_message(&udid, 12345, 8, "hi", 0, "", "");
         assert_eq!(gm.len(), 129);
+    }
+
+    #[test]
+    fn delete_message_places_group_id_before_message_token() {
+        let udid = [0x22u8; 20];
+        let gid = 0x1122_3344_5566_7788u64;
+        let tok = 0x8877_6655_4433_2211u64;
+        let buf = encode_delete_message(&udid, 99, "", gid, tok, 0, false);
+        let mut r = Reader::new(&buf);
+        assert_eq!(r.read_fixed::<20>().unwrap(), udid);
+        assert_eq!(r.read_u32().unwrap(), 99);
+        assert_eq!(r.read_string_or_default(), "");
+        assert_eq!(r.read_u64().unwrap(), gid);
+        assert_eq!(r.read_u64().unwrap(), tok);
+        assert_eq!(r.read_u16().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert!(r.is_eof());
     }
 }
