@@ -353,7 +353,22 @@ pub async fn perform_sn_handshake(
         1,
         &challenge.challenge,
     );
-    let resp_body = encode_login_response(udid, sys_type, &mac);
+    // Derive stable E2EE identity & signed prekey public keys for authenticated sessions
+    let (e2ee_id_pub, e2ee_spk_pair) = if user_key != &PREREG_USER_KEY {
+        let id_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-identity-v1");
+        let spk1_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-spk1-v1");
+        let spk2_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-spk2-v1");
+        let id_pub = QrKeyPair::from_secret_bytes(id_sec).public_bytes();
+        let spk1_pub = QrKeyPair::from_secret_bytes(spk1_sec).public_bytes();
+        let spk2_pub = QrKeyPair::from_secret_bytes(spk2_sec).public_bytes();
+        let mut pair = [0u8; 64];
+        pair[..32].copy_from_slice(&spk1_pub);
+        pair[32..].copy_from_slice(&spk2_pub);
+        (id_pub, pair)
+    } else {
+        ([0u8; 32], [0u8; 64])
+    };
+    let resp_body = encode_login_response(udid, sys_type, &mac, &e2ee_id_pub, &e2ee_spk_pair);
     let seq2 = conn.alloc_seq();
     conn.send_packet(OP_LOGIN_RESPONSE, seq2, 0, &resp_body).await?;
     conn.channel.derive_session_keys(&challenge.challenge);
@@ -829,15 +844,6 @@ async fn handle_command(
                 let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
                 let seq3 = sn.alloc_seq();
                 let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
-                let seq4 = sn.alloc_seq();
-                let r4 = sn
-                    .send_packet(
-                        OP_END2END_INITIATE_SECONDARY_SYNC,
-                        seq4,
-                        0,
-                        &encode_initiate_secondary_sync(seq4),
-                    )
-                    .await;
                 let seq5 = sn.alloc_seq();
                 let r5 = sn
                     .send_packet(
@@ -850,11 +856,10 @@ async fn handle_command(
                 trace_log(
                     shared,
                     &format!(
-                        "TX_SYNC: 184={} 449={} 451={} 350={} 483={}",
+                        "TX_SYNC: 184={} 449={} 451={} 483={}",
                         r1.is_ok(),
                         r2.is_ok(),
                         r3.is_ok(),
-                        r4.is_ok(),
                         r5.is_ok()
                     ),
                 );
@@ -1500,6 +1505,35 @@ async fn handle_incoming_packet(
             None
         }
 
+        // ShareSecureMessagePrekeysRequest (319) — server asks desktop to upload E2EE prekeys (301)
+        OP_SHARE_PREKEYS_REQUEST => {
+            let mut r = crate::codec::Reader::new(body);
+            let token = r.read_u64_or_default();
+            let req_count = r.read_u32_or_default();
+            let count = (req_count as usize).clamp(1, 50);
+            let mut prekeys = Vec::with_capacity(count);
+            for _ in 0..count {
+                let k1 = QrKeyPair::generate().public_bytes();
+                let k2 = QrKeyPair::generate().public_bytes();
+                let mut pair = [0u8; 64];
+                pair[..32].copy_from_slice(&k1);
+                pair[32..].copy_from_slice(&k2);
+                prekeys.push(pair);
+            }
+            let seq = sn.alloc_seq();
+            let tx_res = sn
+                .send_packet(OP_SHARE_PREKEYS, seq, 0, &encode_share_prekeys(token, &prekeys))
+                .await;
+            trace_log(
+                shared,
+                &format!(
+                    "DECODE 319: req_count={req_count} -> TX 301 count={count} ok={}",
+                    tx_res.is_ok()
+                ),
+            );
+            None
+        }
+
         // GetRecentMessagesReply (134) — signals end of offline queue
         OP_GET_RECENT_MESSAGES_REPLY => {
             let status = body.get(20).copied().unwrap_or(0);
@@ -1511,15 +1545,6 @@ async fn handle_incoming_packet(
             let seq_g1 = sn.alloc_seq();
             let r_g1 = sn
                 .send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(active_udid))
-                .await;
-            let seq_e2e = sn.alloc_seq();
-            let r_e2e = sn
-                .send_packet(
-                    OP_END2END_INITIATE_SECONDARY_SYNC,
-                    seq_e2e,
-                    0,
-                    &encode_initiate_secondary_sync(seq_e2e),
-                )
                 .await;
             let seq_hs = sn.alloc_seq();
             let r_hs = sn
@@ -1533,10 +1558,9 @@ async fn handle_incoming_packet(
             trace_log(
                 shared,
                 &format!(
-                    "TX_POST134: 449={} 184={} 350={} 483={}",
+                    "TX_POST134: 449={} 184={} 483={}",
                     r_g2.is_ok(),
                     r_g1.is_ok(),
-                    r_e2e.is_ok(),
                     r_hs.is_ok()
                 ),
             );

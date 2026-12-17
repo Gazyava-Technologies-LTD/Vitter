@@ -40,6 +40,7 @@ pub const OP_GET_PUBLIC_GROUP_INFO: u16 = 226;
 pub const OP_GET_PUBLIC_GROUP_INFO_REPLY: u16 = 227;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
+pub const OP_SHARE_PREKEYS: u16 = 301;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
@@ -172,6 +173,8 @@ pub fn encode_login_response(
     udid: &[u8; 20],
     system_type: u16,
     mac: &[u8; 32],
+    e2ee_identity_pub: &[u8; 32],
+    e2ee_prekey_pair: &[u8; 64],
 ) -> Vec<u8> {
     let mut w = Writer::new();
     // Prefix (`sub_14115F9E0` -> `sub_141164170`):
@@ -209,10 +212,10 @@ pub fn encode_login_response(
     w.write_u16(0);
     w.write_string("");
 
-    // `sub_141168C50`:
-    w.write_raw(&[0u8; 32]); // key/token 32B
-    w.write_u32(0);
-    w.write_raw(&[0u8; 64]); // `sub_14116BA50` 32B + 32B
+    // `sub_141168C50`: E2EE identity public key (32B) + flags/ver (u32) + prekey pair (64B)
+    w.write_raw(e2ee_identity_pub);
+    w.write_u32(if e2ee_identity_pub.iter().any(|&b| b != 0) { 1 } else { 0 });
+    w.write_raw(e2ee_prekey_pair);
     w.write_u16(0); // `sub_14109E960` string array count = 0
 
     // `sub_141164D90`:
@@ -705,6 +708,18 @@ pub fn encode_get_public_group_info(udid: &[u8; 20], group_id: u64, seq: u32) ->
     w.write_raw(udid);
     w.write_u64(group_id);
     w.write_u32(seq);
+    w.into_bytes()
+}
+
+/// `CShareSecureMessagePrekeysMsg` (opcode 301 / `0x12d`, `sub_14131BE60` -> `sub_14116BA50`):
+/// `token(u64) + count(u32) + count * (pub_key1[32] || pub_key2[32])`.
+pub fn encode_share_prekeys(token: u64, prekeys: &[[u8; 64]]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(token);
+    w.write_u32(prekeys.len() as u32);
+    for pk in prekeys {
+        w.write_raw(pk);
+    }
     w.into_bytes()
 }
 
@@ -1386,7 +1401,13 @@ mod tests {
     fn login_response_places_sys_features_after_last_token() {
         let udid = [0x11u8; 20];
         let mac = [0x22u8; 32];
-        let buf = encode_login_response(&udid, SYSTEM_TYPE_WINDOWS_DESKTOP, &mac);
+        let buf = encode_login_response(
+            &udid,
+            SYSTEM_TYPE_WINDOWS_DESKTOP,
+            &mac,
+            &[0u8; 32],
+            &[0u8; 64],
+        );
         let needle = DEFAULT_SYS_FEATURES.to_le_bytes();
         let pos = buf
             .windows(4)
