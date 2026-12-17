@@ -29,13 +29,16 @@ pub const OP_SEND_GROUP_USER_IS_TYPING: u16 = 102;
 pub const OP_GROUP_USER_IS_TYPING: u16 = 103;
 pub const OP_GET_GROUP_INFO: u16 = 104;
 pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
-pub const OP_SYNC_CONVERSATION: u16 = 163;
 pub const OP_SYNC_GROUP: u16 = 129;
+pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
+pub const OP_SYNC_CONVERSATION: u16 = 163;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
 pub const OP_RECOVER_GROUPS: u16 = 184;
 pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
+pub const OP_UPDATE_PUBLIC_GROUPS: u16 = 217;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
+pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
 pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
 pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
@@ -117,7 +120,7 @@ pub fn encode_secure_login(cid: u32, udid: &[u8; 20], system_type: u16) -> Vec<u
     w.write_u32(0); // reconnect_counter
     w.write_raw(&[0u8; 32]); // reconnect_mac
     w.write_u16(system_type);
-    w.write_u64(DEFAULT_CLIENT_FLAGS);
+    w.write_u64(0); // last_received_message_token (`sub_14132E9D0`, 0 on initial sync)
     w.write_u16(PROTOCOL_VERSION);
     w.write_u8(1); // network_type = WiFi/Ethernet
     w.write_u16(0); // mcc
@@ -184,10 +187,10 @@ pub fn encode_login_response(
     w.write_string("en-US"); // str5 (language)
     w.write_string(""); // str6
     w.write_string(""); // str7
-    w.write_u32(DEFAULT_SYS_FEATURES);
-    w.write_u64(DEFAULT_CLIENT_FLAGS);
-    w.write_u32(0); // extra u32
-    w.write_u16(0); // mcc
+    w.write_u32(0); // device_info tail u32 (`sub_14116FB50` +0x130)
+    w.write_u64(0); // last_received_message_token (`sub_14116F770` +0x138, `sub_14132E9D0`)
+    w.write_u32(DEFAULT_SYS_FEATURES); // sys_features (`sub_14116F770` +0x140 <- `[rdi+0x8d0]`)
+    w.write_u16(0); // mcc (`sub_14116F770` +0x144)
 
     // `sub_14116F370`:
     w.write_u8(0);
@@ -1175,5 +1178,199 @@ impl GetUsersDetailsV2ReplyMsg {
             });
         }
         Ok(Self { status, seq, users })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PublicGroupUpdateItem {
+    pub group_id: u64,
+    pub group_name: String,
+    pub icon_or_uri: String,
+    pub flags: u8,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdatePublicGroupsMsg {
+    pub most_recent_token: u64,
+    pub groups: Vec<PublicGroupUpdateItem>,
+}
+
+impl UpdatePublicGroupsMsg {
+    /// Decodes `CUpdatePublicGroupsMsg` (opcode 217, `sub_14134AD70` -> `sub_1413598C0` ->
+    /// `sub_1413599D0` -> `sub_14029E1F0` -> `sub_1402023C0`).
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let mut groups = Vec::new();
+
+        // 1. Filler: ArrayU16<sub_14029DCD0>
+        let filler_count = r.read_u16_or_default() as usize;
+        for _ in 0..filler_count.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let group_id = r.read_u64_or_default();
+            let _v1 = r.read_u32_or_default();
+            let _v2 = r.read_u32_or_default();
+            let _v3 = r.read_u32_or_default();
+            let flags = r.read_u8_or_default();
+            let group_name = r.read_string_or_default();
+            let icon_or_uri = r.read_string_or_default();
+            if group_id > 0 {
+                groups.push(PublicGroupUpdateItem {
+                    group_id,
+                    group_name,
+                    icon_or_uri,
+                    flags,
+                    timestamp_ms: 0,
+                });
+            }
+        }
+
+        // 2. UpdatedGroups: ArrayU16<sub_14029E1F0 + timestamp_sec: u64>
+        if !r.is_eof() {
+            let ug_count = r.read_u16_or_default() as usize;
+            for _ in 0..ug_count.min(2048) {
+                if r.is_eof() {
+                    break;
+                }
+                let group_id = r.read_u64_or_default();
+                let _v1 = r.read_u32_or_default();
+                let _v2 = r.read_u32_or_default();
+                let _v3 = r.read_u32_or_default();
+                let flags = r.read_u8_or_default();
+                let group_name = r.read_string_or_default();
+                let icon_or_uri = r.read_string_or_default();
+                let _extra_u64 = r.read_u64_or_default();
+                let ts_sec = r.read_u64_or_default();
+                if group_id > 0 {
+                    groups.push(PublicGroupUpdateItem {
+                        group_id,
+                        group_name,
+                        icon_or_uri,
+                        flags,
+                        timestamp_ms: (ts_sec.saturating_mul(1000)) as i64,
+                    });
+                }
+            }
+        }
+
+        // 3. MostRecentToken: u64 (`sub_1413598C0`)
+        let most_recent_token = if !r.is_eof() { r.read_u64_or_default() } else { 0 };
+
+        // 4. ExtraFlags: ArrayU16<(u16, u8)> (`sub_14135C180`)
+        if !r.is_eof() {
+            let ef_count = r.read_u16_or_default() as usize;
+            for _ in 0..ef_count.min(4096) {
+                if r.remaining() < 3 {
+                    break;
+                }
+                let _k = r.read_u16_or_default();
+                let _v = r.read_u8_or_default();
+            }
+        }
+
+        // 5. Group2Info: ArrayU16<sub_14029E1F0 + ts: u64 + u16 + String + Map<u32, String>> (`sub_1413599D0`)
+        if !r.is_eof() {
+            let g2_count = r.read_u16_or_default() as usize;
+            for _ in 0..g2_count.min(2048) {
+                if r.is_eof() {
+                    break;
+                }
+                let group_id = r.read_u64_or_default();
+                let _v1 = r.read_u32_or_default();
+                let _v2 = r.read_u32_or_default();
+                let _v3 = r.read_u32_or_default();
+                let flags = r.read_u8_or_default();
+                let group_name = r.read_string_or_default();
+                let icon_or_uri = r.read_string_or_default();
+                let _extra_u64 = r.read_u64_or_default();
+                let ts_sec = r.read_u64_or_default();
+                let _sub_type = r.read_u16_or_default();
+                let _extra_str = r.read_string_or_default();
+                let map_count = r.read_u16_or_default() as usize;
+                for _ in 0..map_count.min(256) {
+                    if r.is_eof() {
+                        break;
+                    }
+                    let _mk = r.read_u32_or_default();
+                    let _mv = r.read_string_or_default();
+                }
+                if group_id > 0 {
+                    groups.push(PublicGroupUpdateItem {
+                        group_id,
+                        group_name,
+                        icon_or_uri,
+                        flags,
+                        timestamp_ms: (ts_sec.saturating_mul(1000)) as i64,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            most_recent_token,
+            groups,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_response_places_sys_features_after_last_token() {
+        let udid = [0x11u8; 20];
+        let mac = [0x22u8; 32];
+        let buf = encode_login_response(&udid, SYSTEM_TYPE_WINDOWS_DESKTOP, &mac);
+        let needle = DEFAULT_SYS_FEATURES.to_le_bytes();
+        let pos = buf
+            .windows(4)
+            .position(|w| w == needle)
+            .expect("DEFAULT_SYS_FEATURES must appear in CLoginResponseMsg");
+        // Immediately preceded by 8-byte zero last_received_message_token and 4-byte zero tail
+        assert!(pos >= 12);
+        assert_eq!(&buf[pos - 12..pos], &[0u8; 12]);
+    }
+
+    #[test]
+    fn update_public_groups_decodes_group2_and_updated() {
+        let mut w = Writer::new();
+        w.write_raw(&[0xAAu8; 20]); // udid
+        w.write_u16(0); // filler count
+        w.write_u16(1); // updated groups count
+        w.write_u64(12345); // group_id
+        w.write_u32(1);
+        w.write_u32(2);
+        w.write_u32(3);
+        w.write_u8(7);
+        w.write_string("Test Channel");
+        w.write_string("icon-1");
+        w.write_u64(0);
+        w.write_u64(1_700_000_000);
+        w.write_u64(99999); // most_recent_token
+        w.write_u16(0); // extra_flags
+        w.write_u16(1); // group2_info count
+        w.write_u64(67890);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u32(0);
+        w.write_u8(2);
+        w.write_string("Community 2");
+        w.write_string("icon-2");
+        w.write_u64(0);
+        w.write_u64(1_700_000_100);
+        w.write_u16(1); // sub_type
+        w.write_string("");
+        w.write_u16(0); // map_count
+        let decoded = UpdatePublicGroupsMsg::decode(&w.into_bytes()).expect("decode 217");
+        assert_eq!(decoded.most_recent_token, 99999);
+        assert_eq!(decoded.groups.len(), 2);
+        assert_eq!(decoded.groups[0].group_id, 12345);
+        assert_eq!(decoded.groups[0].group_name, "Test Channel");
+        assert_eq!(decoded.groups[1].group_id, 67890);
+        assert_eq!(decoded.groups[1].group_name, "Community 2");
     }
 }

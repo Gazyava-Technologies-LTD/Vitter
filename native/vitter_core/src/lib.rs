@@ -20,7 +20,7 @@ mod live_tests {
     /// 2. Connects TCP to `aloha46.viber.com:443` with Fake-TLS
     /// 3. Completes full `CSecureLoginMsg(89) -> CLoginChallengeMsg(90) -> CLoginResponseMsg(91) -> CLoginDoneMsg(92) -> CLoginReplyMsg(2)`
     /// 4. Switches to AES-256-CTR + HMAC-SHA256 `CSecureEncoder2`/`Decoder2`
-    /// 5. Sends an encrypted `KeepAlive(6)` and verifies encrypted `KeepAliveReply(7)`!
+    /// 5. Sends two encrypted `KeepAlive(6)` packets and verifies both encrypted `KeepAliveReply(7)` replies.
     #[tokio::test]
     #[ignore]
     async fn live_viber_sn_handshake_and_encrypted_keepalive() {
@@ -48,7 +48,6 @@ mod live_tests {
         );
         assert!(reply.cid > 0, "expected non-zero CID");
 
-        // Send TWO encrypted KeepAlive (opcode 6) packets in a row and verify BOTH get KeepAliveReply (7)!
         for round in 1..=2 {
             let seq = sn.alloc_seq();
             sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive())

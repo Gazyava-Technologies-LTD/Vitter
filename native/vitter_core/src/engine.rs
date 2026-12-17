@@ -601,6 +601,18 @@ async fn connect_authenticated(
         s.set_state("connecting", false, "");
     }
     let (mut sn, reply) = perform_sn_handshake(DEFAULT_SN_HOST, DEFAULT_SN_PORT, udid, user_key).await?;
+    trace_log(
+        shared,
+        &format!(
+            "LOGIN_REPLY: cid={} status={} ka={} enc={} flags={} has_mid={}",
+            reply.cid,
+            reply.login_status,
+            reply.keep_alive_interval,
+            reply.encode_type,
+            reply.flags,
+            !reply.member_id.is_empty()
+        ),
+    );
 
     if let Ok(mut s) = shared.lock() {
         if !reply.member_id.is_empty() {
@@ -626,13 +638,23 @@ async fn connect_authenticated(
 
     // Request groups & personal details immediately after login
     let seq_g1 = sn.alloc_seq();
-    let _ = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
+    let r1 = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
     let seq_g2 = sn.alloc_seq();
-    let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(udid)).await;
+    let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(udid)).await;
     let seq_g3 = sn.alloc_seq();
-    let _ = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq_g3, 0, &encode_recover_public_accounts(udid)).await;
+    let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq_g3, 0, &encode_recover_public_accounts(udid)).await;
     let seq_p = sn.alloc_seq();
-    let _ = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
+    let r4 = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
+    trace_log(
+        shared,
+        &format!(
+            "TX_INIT: 184={} 449={} 451={} 728={}",
+            r1.is_ok(),
+            r2.is_ok(),
+            r3.is_ok(),
+            r4.is_ok()
+        ),
+    );
 
     let ka = if reply.keep_alive_interval > 0 {
         reply.keep_alive_interval as u64
@@ -799,11 +821,15 @@ async fn handle_command(
                     });
                 }
                 let seq1 = sn.alloc_seq();
-                let _ = sn.send_packet(OP_RECOVER_GROUPS, seq1, 0, &encode_recover_groups(active_udid)).await;
+                let r1 = sn.send_packet(OP_RECOVER_GROUPS, seq1, 0, &encode_recover_groups(active_udid)).await;
                 let seq2 = sn.alloc_seq();
-                let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
+                let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
                 let seq3 = sn.alloc_seq();
-                let _ = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
+                let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
+                trace_log(
+                    shared,
+                    &format!("TX_SYNC: 184={} 449={} 451={}", r1.is_ok(), r2.is_ok(), r3.is_ok()),
+                );
                 // Request detailed member info for all known groups
                 let group_ids: Vec<u64> = shared
                     .lock()
@@ -898,9 +924,7 @@ async fn handle_incoming_packet(
     opcode: u16,
     body: &[u8],
 ) -> Option<([u8; 20], [u8; 32])> {
-    if opcode != OP_KEEP_ALIVE_REPLY {
-        trace_log(shared, &format!("RX opcode={opcode} len={}", body.len()));
-    }
+    trace_log(shared, &format!("RX opcode={opcode} len={}", body.len()));
     match opcode {
         OP_KEEP_ALIVE_REPLY => None,
 
@@ -1448,11 +1472,109 @@ async fn handle_incoming_packet(
             None
         }
 
+        // GetRecentMessagesReply (134) — signals end of offline queue
+        OP_GET_RECENT_MESSAGES_REPLY => {
+            let status = body.get(20).copied().unwrap_or(0);
+            trace_log(shared, &format!("DECODE 134: status={status}"));
+            let seq_g2 = sn.alloc_seq();
+            let r_g2 = sn
+                .send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(active_udid))
+                .await;
+            let seq_g1 = sn.alloc_seq();
+            let r_g1 = sn
+                .send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(active_udid))
+                .await;
+            trace_log(
+                shared,
+                &format!("TX_POST134: 449={} 184={}", r_g2.is_ok(), r_g1.is_ok()),
+            );
+            None
+        }
+
+        // UpdatePublicGroups (217) — communities & channels pushed by SN
+        OP_UPDATE_PUBLIC_GROUPS => {
+            if let Ok(upd) = UpdatePublicGroupsMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 217: groups={} token={}",
+                        upd.groups.len(),
+                        upd.most_recent_token
+                    ),
+                );
+                let mut gids = Vec::new();
+                if let Ok(mut s) = shared.lock() {
+                    for g in &upd.groups {
+                        let chat_id = format!("group:{}", g.group_id);
+                        gids.push(g.group_id);
+                        let gname = if !g.group_name.is_empty() {
+                            g.group_name.clone()
+                        } else {
+                            format!("Community #{}", g.group_id)
+                        };
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: chat_id,
+                            is_group: true,
+                            group_id: g.group_id,
+                            peer_number: String::new(),
+                            name: gname,
+                            avatar_download_id: g.icon_or_uri.clone(),
+                            avatar_local_path: String::new(),
+                            last_message_text: String::new(),
+                            last_message_sender: String::new(),
+                            last_message_time: g.timestamp_ms,
+                            unread_count: 0,
+                            is_muted: false,
+                            is_pinned: false,
+                            member_count: 0,
+                        });
+                    }
+                    if !upd.groups.is_empty() {
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+                for gid in gids {
+                    let seq = sn.alloc_seq();
+                    let _ = sn
+                        .send_packet(
+                            OP_GET_GROUP_INFO,
+                            seq,
+                            0,
+                            &encode_get_group_info(active_udid, gid, seq),
+                        )
+                        .await;
+                }
+            } else {
+                trace_log(shared, "DECODE 217: err");
+            }
+            None
+        }
+
+        // GetPersonalDetailsReply (729)
+        OP_GET_PERSONAL_DETAILS_REPLY => {
+            let mut r = crate::codec::Reader::new(body);
+            let seq = r.read_u32_or_default();
+            let status = r.read_u16_or_default();
+            trace_log(shared, &format!("DECODE 729: seq={seq} status={status}"));
+            None
+        }
+
         // AddressBookForSecondaryV2 (410)
         OP_ADDRESS_BOOK_FOR_SECONDARY_V2 => {
             if let Ok(ab) = AddressBookForSecondaryV2Msg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 410: contacts={} gen={} last={} clear={} seq={}",
+                        ab.contacts.len(),
+                        ab.gen_num,
+                        ab.last_msg,
+                        ab.clear_all,
+                        ab.seq
+                    ),
+                );
                 let ack_seq = sn.alloc_seq();
-                let _ = sn
+                let ack_res = sn
                     .send_packet(
                         OP_ADDRESS_BOOK_FOR_SECONDARY_ACK,
                         ack_seq,
@@ -1465,6 +1587,7 @@ async fn handle_incoming_packet(
                         ),
                     )
                     .await;
+                trace_log(shared, &format!("TX 171: ok={}", ack_res.is_ok()));
                 if let Ok(mut s) = shared.lock() {
                     for c in &ab.contacts {
                         let _ = s.storage.upsert_contact(&ContactRecord {
