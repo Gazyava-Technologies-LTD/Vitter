@@ -1,0 +1,623 @@
+//! Viber E2EE Double Ratchet, Secret Sync (`291`), SyncData (`483`/`485`) payload crypto,
+//! and encrypted media/history archive (`DownloadEP`) decryption.
+//!
+//! Verified 1:1 against `Viber.exe` 29.9.2:
+//! - `CSecureSecretSyncIndMsg (291)` decrypt: `0x141119ff0` -> `0x141178a50` (`hTWZKT3E` Salsa20)
+//! - `CEnd2EndRecvStartSessionMsg (305)` same-account init: `0x1410c0870` -> `0x141318270`
+//! - Double Ratchet encrypt/decrypt/step: `0x1413185d0`, `0x141318840`, `0x141318af0`, `0x141318c60`
+//! - SyncData payload encrypt/decrypt (`0x64617461` = `"data"`): `0x1410e4910`, `0x1410e6a80`, `0x1410ec2e0`
+//! - Encrypted file/history archive decrypt (`0x627566666572` = `"buffer"`): `0x1413215c0`, `0x14040cbb0`
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use rand::RngCore;
+use salsa20::cipher::{KeyIvInit, StreamCipher};
+use salsa20::Salsa20;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::crypto::{hmac_sha256, sha256, CryptoError, QrKeyPair};
+
+/// Nonce for `CSyncDataToMyDevicesMsg (483)` / `CSyncDataFromMyOtherDeviceMsg (485)` (`0x1410c853f`).
+pub const SYNC_DATA_NONCE: u64 = 0x6461_7461; // "data"
+/// Nonce for encrypted media & history archive files (`0x141321889`).
+pub const FILE_CRYPTO_NONCE: u64 = 0x0000_6275_6666_6572; // "buffer"
+
+#[derive(Debug, Error)]
+pub enum E2eeError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("missing account identity key")]
+    NoIdentityKey,
+    #[error("unknown prekey for incoming start session")]
+    UnknownPrekey,
+    #[error("identity public key mismatch in same-account session")]
+    IdentityMismatch,
+    #[error("invalid ratchet counter (got {got}, expected {expected})")]
+    InvalidRatchetNum { got: u32, expected: u32 },
+    #[error("no ratchet session for peer cid {0}")]
+    NoSession(u32),
+    #[error("invalid DownloadEP encoding")]
+    InvalidDownloadEp,
+    #[error("payload MAC mismatch")]
+    InvalidTag,
+}
+
+pub fn clamp_x25519(mut raw: [u8; 32]) -> [u8; 32] {
+    raw[0] &= 0xF8;
+    raw[31] = (raw[31] & 0x3F) | 0x40;
+    raw
+}
+
+pub fn x25519_pub(priv_raw: &[u8; 32]) -> [u8; 32] {
+    let secret = StaticSecret::from(clamp_x25519(*priv_raw));
+    *PublicKey::from(&secret).as_bytes()
+}
+
+pub fn x25519_dh(priv_raw: &[u8; 32], peer_pub: &[u8; 32]) -> [u8; 32] {
+    let secret = StaticSecret::from(clamp_x25519(*priv_raw));
+    let pub_key = PublicKey::from(*peer_pub);
+    *secret.diffie_hellman(&pub_key).as_bytes()
+}
+
+/// Decrypts the 32-byte Account Identity Private Key from `CSecureSecretSyncIndMsg (291)` (`0x141178a50`).
+/// Accepts either the raw 96-byte blob `[eph_pub(32) || ct(32) || hmac(32)]` or a `u16`/`u32`
+/// length-prefixed wrapper (e.g. 98 bytes = `u16(96) + 96B`).
+pub fn decrypt_secret_sync_291(qr_priv: &[u8; 32], raw_blob: &[u8]) -> Result<[u8; 32], E2eeError> {
+    let qr = QrKeyPair::from_secret_bytes(*qr_priv);
+    let candidates: [&[u8]; 3] = [
+        raw_blob,
+        if raw_blob.len() >= 2 { &raw_blob[2..] } else { &[] },
+        if raw_blob.len() >= 4 { &raw_blob[4..] } else { &[] },
+    ];
+    for cand in candidates {
+        if cand.len() >= 65 {
+            if let Ok(plain) = qr.decrypt_activation_blob(cand) {
+                if plain.len() >= 32 {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&plain[..32]);
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Err(E2eeError::Crypto(CryptoError::InvalidMac))
+}
+
+/// Encrypts a Viber E2EE payload (`0x1410e4910` -> `0x1410ec2e0`):
+/// `h = SHA256(key[16])`, `ct = Salsa20(HMAC(h, "key"), nonce_u64_le) ^ pt`,
+/// `tag = HMAC(HMAC(h, "sig"), ct)[0..16]`.
+pub fn encrypt_viber_payload(key: &[u8; 16], plaintext: &[u8], nonce_u64: u64) -> (Vec<u8>, [u8; 16]) {
+    let h = sha256(key);
+    let enc_key = hmac_sha256(&h, b"key");
+    let mac_key = hmac_sha256(&h, b"sig");
+
+    let mut ct = plaintext.to_vec();
+    let nonce = nonce_u64.to_le_bytes();
+    let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+    cipher.apply_keystream(&mut ct);
+
+    let full_mac = hmac_sha256(&mac_key, &ct);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&full_mac[..16]);
+    (ct, tag)
+}
+
+/// Decrypts a Viber E2EE payload (`0x1410e6a80` -> `0x1410ec2e0`) and verifies the 16-byte MAC tag.
+pub fn decrypt_viber_payload(
+    key: &[u8; 16],
+    ciphertext: &[u8],
+    expected_tag: &[u8; 16],
+    nonce_u64: u64,
+) -> Result<Vec<u8>, E2eeError> {
+    let h = sha256(key);
+    let mac_key = hmac_sha256(&h, b"sig");
+    let full_mac = hmac_sha256(&mac_key, ciphertext);
+    let mut diff = 0u8;
+    for (a, b) in expected_tag.iter().zip(full_mac[..16].iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(E2eeError::InvalidTag);
+    }
+
+    let enc_key = hmac_sha256(&h, b"key");
+    let mut pt = ciphertext.to_vec();
+    let nonce = nonce_u64.to_le_bytes();
+    let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+    cipher.apply_keystream(&mut pt);
+    Ok(pt)
+}
+
+/// Parses `DownloadEP` Base64 string (`0x14040cbb0`): `flags(u32 LE) || key(16B) || tag(16B)`.
+/// Also supports JSON `{"EncryptionKey": ..., "EncryptionTag": ..., "EncryptionFlags": ...}` fallback.
+pub fn parse_download_ep(ep: &str) -> Result<(u32, [u8; 16], [u8; 16]), E2eeError> {
+    let trimmed = ep.trim();
+    if trimmed.is_empty() {
+        return Err(E2eeError::InvalidDownloadEp);
+    }
+    if trimmed.starts_with('{') {
+        let v: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|_| E2eeError::InvalidDownloadEp)?;
+        let flags = v.get("EncryptionFlags").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let key_b64 = v
+            .get("EncryptionKey")
+            .and_then(|x| x.as_str())
+            .ok_or(E2eeError::InvalidDownloadEp)?;
+        let tag_b64 = v
+            .get("EncryptionTag")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let kb = B64_STD.decode(key_b64).map_err(|_| E2eeError::InvalidDownloadEp)?;
+        if kb.len() < 16 {
+            return Err(E2eeError::InvalidDownloadEp);
+        }
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&kb[..16]);
+        let mut tag = [0u8; 16];
+        if let Ok(tb) = B64_STD.decode(tag_b64) {
+            if tb.len() >= 16 {
+                tag.copy_from_slice(&tb[..16]);
+            }
+        }
+        return Ok((flags, key, tag));
+    }
+
+    let raw = B64_STD
+        .decode(trimmed)
+        .or_else(|_| {
+            // Handle Viber custom base64 alphabet (- _ .) just in case
+            let std = trimmed.replace('-', "+").replace('_', "/").replace('.', "=");
+            B64_STD.decode(std)
+        })
+        .map_err(|_| E2eeError::InvalidDownloadEp)?;
+    if raw.len() < 36 {
+        return Err(E2eeError::InvalidDownloadEp);
+    }
+    let flags = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&raw[4..20]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&raw[20..36]);
+    Ok((flags, key, tag))
+}
+
+/// Decrypts an encrypted Viber media or history backup archive (`0x1413215c0`).
+/// If `tag` is all-zero, skips tag verification.
+pub fn decrypt_viber_file(
+    key: &[u8; 16],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, E2eeError> {
+    if tag.iter().all(|&b| b == 0) {
+        let h = sha256(key);
+        let enc_key = hmac_sha256(&h, b"key");
+        let mut pt = ciphertext.to_vec();
+        let nonce = FILE_CRYPTO_NONCE.to_le_bytes();
+        let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+        cipher.apply_keystream(&mut pt);
+        return Ok(pt);
+    }
+    decrypt_viber_payload(key, ciphertext, tag, FILE_CRYPTO_NONCE)
+}
+
+/// Per-device Double Ratchet session (`Viber.exe` `0x141318270` / `0x1413185d0` / `0x141318840`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RatchetSession {
+    pub peer_cid: u32,
+    pub is_initiator: bool,
+    pub root_key: [u8; 32],
+    pub chain_key: [u8; 32],
+    pub prev_chain_key: [u8; 32],
+    pub my_ratchet_priv: [u8; 32],
+    pub peer_ratchet_pub: [u8; 32],
+    pub ratchet_num: u32,
+    pub msg_num: u32,
+    pub token: u64,
+}
+
+impl RatchetSession {
+    /// Initializes a responder session from `CEnd2EndRecvStartSessionMsg (305)` (`0x141318270`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_from_305(
+        peer_cid: u32,
+        token: u64,
+        my_id_priv: &[u8; 32],
+        peer_id_pub: &[u8; 32],
+        prekey_priv1: &[u8; 32],
+        prekey_priv2: &[u8; 32],
+        peer_eph1: &[u8; 32],
+        peer_eph2: &[u8; 32],
+    ) -> Self {
+        let dh1 = x25519_dh(prekey_priv1, peer_id_pub);
+        let dh2 = x25519_dh(my_id_priv, peer_eph1);
+        let dh3 = x25519_dh(prekey_priv1, peer_eph1);
+
+        let mut hasher = Sha256::new();
+        hasher.update(dh1);
+        hasher.update(dh2);
+        hasher.update(dh3);
+        let res = hasher.finalize();
+        let mut root_key = [0u8; 32];
+        root_key.copy_from_slice(&res);
+
+        let mut sess = Self {
+            peer_cid,
+            is_initiator: false,
+            root_key,
+            chain_key: [0u8; 32],
+            prev_chain_key: [0u8; 32],
+            my_ratchet_priv: *prekey_priv2,
+            peer_ratchet_pub: [0u8; 32],
+            ratchet_num: 0,
+            msg_num: 0,
+            token,
+        };
+        let _ = sess.step_recv(peer_eph2);
+        sess
+    }
+
+    fn step_send(&mut self) {
+        let parity_inv = (!self.ratchet_num) & 1;
+        if (parity_inv != 0) != self.is_initiator {
+            return;
+        }
+        let mut new_priv = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut new_priv);
+        self.my_ratchet_priv = new_priv;
+        self.prev_chain_key = self.chain_key;
+
+        let dh = x25519_dh(&self.my_ratchet_priv, &self.peer_ratchet_pub);
+        let tmp = hmac_sha256(&self.root_key, &dh);
+        self.root_key = hmac_sha256(&tmp, b"root");
+        self.chain_key = hmac_sha256(&tmp, b"mesg");
+        self.ratchet_num = self.ratchet_num.wrapping_add(1);
+        self.msg_num = 0;
+    }
+
+    fn step_recv(&mut self, new_peer_pub: &[u8; 32]) -> Result<(), E2eeError> {
+        let parity_inv = (!self.ratchet_num) & 1;
+        if (parity_inv != 0) == self.is_initiator {
+            return Err(E2eeError::InvalidRatchetNum {
+                got: self.ratchet_num.wrapping_add(1),
+                expected: self.ratchet_num,
+            });
+        }
+        self.prev_chain_key = self.chain_key;
+        let dh = x25519_dh(&self.my_ratchet_priv, new_peer_pub);
+        let tmp = hmac_sha256(&self.root_key, &dh);
+        self.root_key = hmac_sha256(&tmp, b"root");
+        self.chain_key = hmac_sha256(&tmp, b"mesg");
+        self.ratchet_num = self.ratchet_num.wrapping_add(1);
+        self.peer_ratchet_pub = *new_peer_pub;
+        Ok(())
+    }
+
+    /// Encrypts a 16-byte per-message key into the 56-byte wire `Ratchet` struct (`0x1413185d0`).
+    pub fn encrypt_msg_key(&mut self, msg_key: &[u8; 16]) -> [u8; 56] {
+        self.step_send();
+        let label = if self.is_initiator { b"encA" } else { b"encB" };
+        let enc_key = hmac_sha256(&self.chain_key, label);
+
+        let cur_r = self.ratchet_num;
+        let cur_m = self.msg_num;
+        self.msg_num = self.msg_num.wrapping_add(1);
+
+        let pub_bytes = x25519_pub(&self.my_ratchet_priv);
+        let mut ct = *msg_key;
+        let nonce = (cur_m as u64).to_le_bytes();
+        let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+        cipher.apply_keystream(&mut ct);
+
+        let mut out = [0u8; 56];
+        out[0..4].copy_from_slice(&cur_r.to_le_bytes());
+        out[4..8].copy_from_slice(&cur_m.to_le_bytes());
+        out[8..40].copy_from_slice(&pub_bytes);
+        out[40..56].copy_from_slice(&ct);
+        out
+    }
+
+    /// Decrypts a 56-byte wire `Ratchet` struct into the 16-byte per-message key (`0x141318840`).
+    pub fn decrypt_msg_key(&mut self, ratchet: &[u8; 56]) -> Result<[u8; 16], E2eeError> {
+        let r_num = u32::from_le_bytes([ratchet[0], ratchet[1], ratchet[2], ratchet[3]]);
+        let m_num = u32::from_le_bytes([ratchet[4], ratchet[5], ratchet[6], ratchet[7]]);
+        let mut peer_pub = [0u8; 32];
+        peer_pub.copy_from_slice(&ratchet[8..40]);
+
+        let ck = if r_num == self.ratchet_num {
+            self.chain_key
+        } else if r_num.wrapping_add(1) == self.ratchet_num {
+            self.prev_chain_key
+        } else if r_num == self.ratchet_num.wrapping_add(1) {
+            self.step_recv(&peer_pub)?;
+            self.chain_key
+        } else {
+            return Err(E2eeError::InvalidRatchetNum {
+                got: r_num,
+                expected: self.ratchet_num,
+            });
+        };
+
+        // Receiver uses opposite suffix of sender (0x1413188e4: cmp [rdi+0x8c], 0; setne bl; add bl, 'A')
+        let label = if self.is_initiator { b"encB" } else { b"encA" };
+        let enc_key = hmac_sha256(&ck, label);
+
+        let mut pt = [0u8; 16];
+        pt.copy_from_slice(&ratchet[40..56]);
+        let nonce = (m_num as u64).to_le_bytes();
+        let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+        cipher.apply_keystream(&mut pt);
+        Ok(pt)
+    }
+}
+
+/// Persisted E2EE keyring & device ratchet sessions (`e2ee_state.json`, never logged).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct E2eeState {
+    pub pending_qr_priv_hex: Option<String>,
+    pub account_id_priv_hex: Option<String>,
+    /// `hex(pub1)` -> `(hex(priv1), hex(priv2))`
+    pub prekeys: HashMap<String, (String, String)>,
+    /// `peer_cid` -> active Double Ratchet session (for same-account devices)
+    pub own_device_sessions: HashMap<u32, RatchetSession>,
+}
+
+impl E2eeState {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn account_id_priv(&self) -> Option<[u8; 32]> {
+        let hex_s = self.account_id_priv_hex.as_deref()?;
+        let bytes = hex::decode(hex_s).ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Some(out)
+    }
+
+    pub fn account_id_pub(&self) -> Option<[u8; 32]> {
+        self.account_id_priv().map(|p| x25519_pub(&p))
+    }
+
+    pub fn pending_qr_priv(&self) -> Option<[u8; 32]> {
+        let hex_s = self.pending_qr_priv_hex.as_deref()?;
+        let bytes = hex::decode(hex_s).ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Some(out)
+    }
+
+    /// Generates and stores `count` X25519 prekey pairs `(pub1 || pub2)` for `TX 301`.
+    pub fn generate_prekeys(&mut self, count: usize) -> Vec<[u8; 64]> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut priv1 = [0u8; 32];
+            let mut priv2 = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut priv1);
+            rand::thread_rng().fill_bytes(&mut priv2);
+            let pub1 = x25519_pub(&priv1);
+            let pub2 = x25519_pub(&priv2);
+            self.prekeys
+                .insert(hex::encode(pub1), (hex::encode(priv1), hex::encode(priv2)));
+            let mut item = [0u8; 64];
+            item[0..32].copy_from_slice(&pub1);
+            item[32..64].copy_from_slice(&pub2);
+            out.push(item);
+        }
+        // Keep map bounded to latest ~200 prekeys
+        if self.prekeys.len() > 256 {
+            let excess = self.prekeys.len() - 200;
+            let keys: Vec<String> = self.prekeys.keys().take(excess).cloned().collect();
+            for k in keys {
+                self.prekeys.remove(&k);
+            }
+        }
+        out
+    }
+
+    pub fn take_prekey(&mut self, pub1: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+        let (h1, h2) = self.prekeys.remove(&hex::encode(pub1))?;
+        let b1 = hex::decode(h1).ok()?;
+        let b2 = hex::decode(h2).ok()?;
+        if b1.len() != 32 || b2.len() != 32 {
+            return None;
+        }
+        let mut p1 = [0u8; 32];
+        let mut p2 = [0u8; 32];
+        p1.copy_from_slice(&b1);
+        p2.copy_from_slice(&b2);
+        Some((p1, p2))
+    }
+
+    /// Handles `CEnd2EndRecvStartSessionMsg (305)` from our own primary phone (`0x1410c0870`).
+    pub fn handle_same_account_305(
+        &mut self,
+        peer_cid: u32,
+        token: u64,
+        peer_id_pub: &[u8; 32],
+        our_prekey_pub1: &[u8; 32],
+        peer_eph1: &[u8; 32],
+        peer_eph2: &[u8; 32],
+    ) -> Result<(), E2eeError> {
+        let my_id_priv = self.account_id_priv().ok_or(E2eeError::NoIdentityKey)?;
+        let my_id_pub = x25519_pub(&my_id_priv);
+        if my_id_pub != *peer_id_pub {
+            return Err(E2eeError::IdentityMismatch);
+        }
+        let (priv1, priv2) = self
+            .take_prekey(our_prekey_pub1)
+            .ok_or(E2eeError::UnknownPrekey)?;
+        let sess = RatchetSession::init_from_305(
+            peer_cid,
+            token,
+            &my_id_priv,
+            peer_id_pub,
+            &priv1,
+            &priv2,
+            peer_eph1,
+            peer_eph2,
+        );
+        self.own_device_sessions.insert(peer_cid, sess);
+        Ok(())
+    }
+
+    /// Encrypts a `CSyncDataToMyDevicesMsg (483)` JSON payload for all active own-device sessions.
+    /// Returns `None` if no own-device ratchet session is established yet.
+    pub fn encrypt_sync_data(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Option<(Vec<u8>, [u8; 16], Vec<(u32, [u8; 56])>)> {
+        if self.own_device_sessions.is_empty() {
+            return None;
+        }
+        let mut msg_key = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut msg_key);
+        let (ct, tag) = encrypt_viber_payload(&msg_key, plaintext, SYNC_DATA_NONCE);
+        let mut rmap = Vec::with_capacity(self.own_device_sessions.len());
+        for (&cid, sess) in self.own_device_sessions.iter_mut() {
+            rmap.push((cid, sess.encrypt_msg_key(&msg_key)));
+        }
+        Some((ct, tag, rmap))
+    }
+
+    /// Decrypts a `CSyncDataFromMyOtherDeviceMsg (485)` payload using the sender's ratchet session.
+    pub fn decrypt_sync_data(
+        &mut self,
+        from_cid: u32,
+        ratchet: &[u8; 56],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<Vec<u8>, E2eeError> {
+        let sess = self
+            .own_device_sessions
+            .get_mut(&from_cid)
+            .ok_or(E2eeError::NoSession(from_cid))?;
+        let msg_key = sess.decrypt_msg_key(ratchet)?;
+        decrypt_viber_payload(&msg_key, ciphertext, tag, SYNC_DATA_NONCE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viber_payload_and_file_roundtrip() {
+        let key = [0x42u8; 16];
+        let msg = br#"{"Action":"Handshake","Type":"SyncHistory"}"#;
+        let (ct, tag) = encrypt_viber_payload(&key, msg, SYNC_DATA_NONCE);
+        assert_ne!(ct, msg);
+        let pt = decrypt_viber_payload(&key, &ct, &tag, SYNC_DATA_NONCE).unwrap();
+        assert_eq!(pt, msg);
+
+        let file_plain = b"PK\x03\x04dummy zip content";
+        let (fct, ftag) = encrypt_viber_payload(&key, file_plain, FILE_CRYPTO_NONCE);
+        let fpt = decrypt_viber_file(&key, &fct, &ftag).unwrap();
+        assert_eq!(fpt, file_plain);
+    }
+
+    #[test]
+    fn download_ep_base64_parses_flags_key_tag() {
+        let mut raw = Vec::with_capacity(36);
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&[0xAAu8; 16]);
+        raw.extend_from_slice(&[0xBBu8; 16]);
+        let b64 = B64_STD.encode(&raw);
+        let (flags, key, tag) = parse_download_ep(&b64).unwrap();
+        assert_eq!(flags, 3);
+        assert_eq!(key, [0xAAu8; 16]);
+        assert_eq!(tag, [0xBBu8; 16]);
+    }
+
+    #[test]
+    fn double_ratchet_initiator_responder_roundtrip() {
+        // Shared account identity key
+        let id_priv = [0x11u8; 32];
+        let id_pub = x25519_pub(&id_priv);
+        // Responder (desktop) prekeys
+        let pk1_priv = [0x22u8; 32];
+        let pk2_priv = [0x33u8; 32];
+        let pk1_pub = x25519_pub(&pk1_priv);
+        let pk2_pub = x25519_pub(&pk2_priv);
+        // Initiator (phone) ephemerals
+        let eph1_priv = [0x44u8; 32];
+        let eph2_priv = [0x55u8; 32];
+        let eph1_pub = x25519_pub(&eph1_priv);
+        let eph2_pub = x25519_pub(&eph2_priv);
+
+        // Responder initializes from 305
+        let mut desktop = RatchetSession::init_from_305(
+            999,
+            12345,
+            &id_priv,
+            &id_pub,
+            &pk1_priv,
+            &pk2_priv,
+            &eph1_pub,
+            &eph2_pub,
+        );
+
+        // Initiator computes identical 3DH root_key + initial step_send with eph2_priv -> pk2_pub
+        let dh1 = x25519_dh(&id_priv, &pk1_pub);
+        let dh2 = x25519_dh(&eph1_priv, &id_pub);
+        let dh3 = x25519_dh(&eph1_priv, &pk1_pub);
+        let mut h = Sha256::new();
+        h.update(dh1);
+        h.update(dh2);
+        h.update(dh3);
+        let mut rk = [0u8; 32];
+        rk.copy_from_slice(&h.finalize());
+        let dh_step = x25519_dh(&eph2_priv, &pk2_pub);
+        let tmp = hmac_sha256(&rk, &dh_step);
+        let mut phone = RatchetSession {
+            peer_cid: 111,
+            is_initiator: true,
+            root_key: hmac_sha256(&tmp, b"root"),
+            chain_key: hmac_sha256(&tmp, b"mesg"),
+            prev_chain_key: [0u8; 32],
+            my_ratchet_priv: eph2_priv,
+            peer_ratchet_pub: pk2_pub,
+            ratchet_num: 1,
+            msg_num: 0,
+            token: 12345,
+        };
+
+        // 1. Phone -> Desktop (ratchet 1, msg 0)
+        let k1 = [0x77u8; 16];
+        let r1 = phone.encrypt_msg_key(&k1);
+        assert_eq!(desktop.decrypt_msg_key(&r1).unwrap(), k1);
+
+        // 2. Desktop -> Phone (advances to ratchet 2, msg 0)
+        let k2 = [0x88u8; 16];
+        let r2 = desktop.encrypt_msg_key(&k2);
+        assert_eq!(phone.decrypt_msg_key(&r2).unwrap(), k2);
+
+        // 3. Phone -> Desktop (advances to ratchet 3, msg 0)
+        let k3 = [0x99u8; 16];
+        let r3 = phone.encrypt_msg_key(&k3);
+        assert_eq!(desktop.decrypt_msg_key(&r3).unwrap(), k3);
+    }
+}

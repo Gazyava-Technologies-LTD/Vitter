@@ -29,6 +29,8 @@ pub const OP_SEND_GROUP_USER_IS_TYPING: u16 = 102;
 pub const OP_GROUP_USER_IS_TYPING: u16 = 103;
 pub const OP_GET_GROUP_INFO: u16 = 104;
 pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
+pub const OP_GROUP_CHANGED: u16 = 114;
+pub const OP_GROUP_CHANGED_ACK: u16 = 115;
 pub const OP_SYNC_GROUP: u16 = 129;
 pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
 pub const OP_GROUP_SYNCHED: u16 = 138;
@@ -45,7 +47,9 @@ pub const OP_SECURE_SECRET_SYNC_ACK: u16 = 292;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS: u16 = 301;
+pub const OP_END2END_RECV_START_SESSION: u16 = 305;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
+pub const OP_END2END_RECV_START_SESSION_ACK: u16 = 324;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
@@ -856,12 +860,87 @@ pub fn encode_sync_data_to_my_devices(
 
 /// Builds the exact `RestoreHistoryManager::restoreFromPrimary` JSON handshake payload
 /// (`sub_1404FEB9C` -> `sub_1404FCE50`, `sync_flags = 1 | 4` for plaintext when no E2EE ratchet exists, `0x1410c84c9`).
-pub fn encode_sync_history_handshake(udid: &[u8; 20], seq: u32) -> Vec<u8> {
+pub fn sync_history_handshake_json(udid: &[u8; 20]) -> String {
     let udid_hex = hex::encode(udid);
-    let json = format!(
-        r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
-    );
+    format!(r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#)
+}
+
+pub fn encode_sync_history_handshake(udid: &[u8; 20], seq: u32) -> Vec<u8> {
+    let json = sync_history_handshake_json(udid);
     encode_sync_data_to_my_devices(udid, json.as_bytes(), 0, 1 | 4, seq, 0)
+}
+
+/// Encrypted `CSyncDataToMyDevicesMsg` (opcode 483, `0x1410c84f7` -> `0x1410f4db0`):
+/// `SyncFlags = 1` (bit 2 cleared), `DataTag(16B)`, `RatchetMap: ArrayU16<(cid: u32, ratchet: 56B)>`.
+pub fn encode_sync_data_to_my_devices_encrypted(
+    udid: &[u8; 20],
+    encrypted_payload: &[u8],
+    data_tag: &[u8; 16],
+    ratchet_map: &[(u32, [u8; 56])],
+    op_code: u16,
+    sync_flags: u64,
+    seq: u32,
+    object_id: u64,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u32(encrypted_payload.len() as u32);
+    w.write_raw(encrypted_payload);
+    w.write_raw(data_tag);
+    w.write_u16(ratchet_map.len() as u16);
+    for (cid, ratchet) in ratchet_map {
+        w.write_u32(*cid);
+        w.write_raw(ratchet);
+    }
+    w.write_u16(op_code);
+    w.write_u64(sync_flags & !4);
+    w.write_u32(seq);
+    w.write_u64(object_id);
+    w.into_bytes()
+}
+
+/// Decoded `CSyncDataFromMyOtherDeviceMsg` (opcode 485).
+#[derive(Debug, Clone)]
+pub struct SyncDataFromMyOtherDeviceMsg {
+    pub udid: [u8; 20],
+    pub encrypted_data: Vec<u8>,
+    pub data_tag: [u8; 16],
+    pub ratchet: [u8; 56],
+    pub from_cid: u32,
+    pub op_code: u16,
+    pub token: u64,
+    pub sync_flags: u64,
+    pub download_id: String,
+}
+
+impl SyncDataFromMyOtherDeviceMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let udid = r.read_fixed::<20>()?;
+        let enc_len = r.read_u32_or_default() as usize;
+        let encrypted_data = r
+            .read_exact(enc_len.min(r.remaining()))
+            .unwrap_or(&[])
+            .to_vec();
+        let data_tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+        let ratchet = r.read_fixed::<56>().unwrap_or([0u8; 56]);
+        let from_cid = r.read_u32_or_default();
+        let op_code = r.read_u16_or_default();
+        let token = r.read_u64_or_default();
+        let sync_flags = r.read_u64_or_default();
+        let download_id = r.read_string_or_default();
+        Ok(Self {
+            udid,
+            encrypted_data,
+            data_tag,
+            ratchet,
+            from_cid,
+            op_code,
+            token,
+            sync_flags,
+            download_id,
+        })
+    }
 }
 
 /// `CSyncDataFromMyOtherDeviceAckMsg` (opcode 486, `struct 0x1458cb1f4`: `UDID(20B) + Token(u64)`).
@@ -869,6 +948,84 @@ pub fn encode_sync_data_from_other_device_ack(udid: &[u8; 20], token: u64) -> Ve
     let mut w = Writer::new();
     w.write_raw(udid);
     w.write_u64(token);
+    w.into_bytes()
+}
+
+/// `CEnd2EndRecvStartSessionMsg` (opcode 305 / `0x131`, `0x1413536d0` -> `0x14135bbb0`).
+#[derive(Debug, Clone)]
+pub struct End2EndRecvStartSessionMsg {
+    pub token: u64,
+    pub sender_mid: String,
+    pub sender_cid: u32,
+    pub sender_identity_pub: [u8; 32],
+    pub our_prekey_pub1: [u8; 32],
+    pub sender_eph1: [u8; 32],
+    pub sender_eph2: [u8; 32],
+}
+
+impl End2EndRecvStartSessionMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let token = r.read_u64()?;
+        let sender_mid = r.read_string()?;
+        let sender_cid = r.read_u32()?;
+        let sender_identity_pub = r.read_fixed::<32>()?;
+        let our_prekey_pub1 = r.read_fixed::<32>()?;
+        let sender_eph1 = r.read_fixed::<32>()?;
+        let sender_eph2 = r.read_fixed::<32>()?;
+        Ok(Self {
+            token,
+            sender_mid,
+            sender_cid,
+            sender_identity_pub,
+            our_prekey_pub1,
+            sender_eph1,
+            sender_eph2,
+        })
+    }
+}
+
+/// `CEnd2EndRecvStartSessionAckMsg` (opcode 324 / `0x144`, `0x14112d444`): `token(u64) + status(u32)`.
+pub fn encode_end2end_start_session_ack(token: u64, status: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(token);
+    w.write_u32(status);
+    w.into_bytes()
+}
+
+/// Leading header of `CGroupChangedMsg` (opcode 114, `0x141316c00`):
+/// `ToUDID(20B) + GroupID(u64) + MessageToken(u64) + TimeChanged(u64) + Flags(u32)`.
+#[derive(Debug, Clone)]
+pub struct GroupChangedHeader {
+    pub group_id: u64,
+    pub message_token: u64,
+    pub time_changed: u64,
+    pub flags: u32,
+}
+
+impl GroupChangedHeader {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64()?;
+        let message_token = r.read_u64()?;
+        let time_changed = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
+        Ok(Self {
+            group_id,
+            message_token,
+            time_changed,
+            flags,
+        })
+    }
+}
+
+/// `CGroupChangedAckMsg` (opcode 115, `0x1411dffb0`): `GroupID(u64) + MessageToken(u64) + Flags(u32)`.
+pub fn encode_group_changed_ack(group_id: u64, message_token: u64, flags: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(group_id);
+    w.write_u64(message_token);
+    w.write_u32(flags);
     w.into_bytes()
 }
 

@@ -312,6 +312,10 @@ impl QrKeyPair {
         *self.public.as_bytes()
     }
 
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.secret.to_bytes()
+    }
+
     /// Decrypts `CSecureActivationCodeReceiveMsg.encrypted_blob` (opcode 296, `sub_141178900`):
     /// `blob = [ephemeral_pub: 32][ciphertext: N][mac: 32]`
     pub fn decrypt_activation_blob(&self, blob: &[u8]) -> Result<Vec<u8>, CryptoError> {

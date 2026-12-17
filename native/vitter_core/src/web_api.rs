@@ -187,6 +187,41 @@ impl WebApiClient {
         let bytes = self.http.get(&url).send().await?.error_for_status()?.bytes().await?;
         Ok(bytes.to_vec())
     }
+
+    /// Downloads an encrypted SyncHistory archive (`Viber-History-*.zip`) by `download_id`.
+    pub async fn download_history_archive(
+        &self,
+        download_id: &str,
+        bucket: Option<&str>,
+    ) -> Result<Vec<u8>, WebApiError> {
+        let mut urls = Vec::new();
+        if download_id.starts_with("http://") || download_id.starts_with("https://") {
+            urls.push(download_id.to_string());
+        } else {
+            if let Some(b) = bucket.filter(|s| !s.is_empty()) {
+                urls.push(format!(
+                    "https://share.cdn.viber.com/group_download?type={b}&id={download_id}&filetype=zip"
+                ));
+            }
+            urls.push(format!("https://share.viber.com/download.php?dlid={download_id}"));
+            urls.push(format!("https://media.viber.com/share/download?dlid={download_id}"));
+        }
+        let mut last_err = None;
+        for url in urls {
+            match self.http.get(&url).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => match ok_resp.bytes().await {
+                        Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
+                        Ok(_) => {}
+                        Err(e) => last_err = Some(WebApiError::Http(e)),
+                    },
+                    Err(e) => last_err = Some(WebApiError::Http(e)),
+                },
+                Err(e) => last_err = Some(WebApiError::Http(e)),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| WebApiError::Xml("empty download response".into())))
+    }
 }
 
 pub fn current_os_name() -> &'static str {

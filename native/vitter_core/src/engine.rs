@@ -18,6 +18,8 @@ use crate::crypto::{
     decode_device_key_hex, decode_udid_hex, generate_udid, QrKeyPair, SecureChannel,
     PREREG_USER_KEY,
 };
+use crate::e2ee::{decrypt_secret_sync_291, decrypt_viber_file, parse_download_ep, E2eeState};
+use crate::history_import::import_history_zip;
 use crate::messages::*;
 use crate::storage::{
     AccountState, ChatRecord, ContactRecord, MessageRecord, ParticipantRecord, Storage,
@@ -127,6 +129,8 @@ struct SharedState {
     events: VecDeque<CoreEvent>,
     storage: Storage,
     media_dir: PathBuf,
+    e2ee_path: PathBuf,
+    e2ee: E2eeState,
 }
 
 impl SharedState {
@@ -162,8 +166,10 @@ impl VitterEngine {
     pub fn start(data_dir: PathBuf) -> Result<Self, EngineError> {
         let db_path = data_dir.join("vitter.db");
         let media_dir = data_dir.join("media");
+        let e2ee_path = data_dir.join("e2ee_state.json");
         std::fs::create_dir_all(&media_dir).ok();
         let storage = Storage::open(&db_path)?;
+        let e2ee = E2eeState::load(&e2ee_path);
         let saved_acc = storage.load_account()?.unwrap_or_default();
 
         let status = EngineStatus {
@@ -186,6 +192,8 @@ impl VitterEngine {
             events: VecDeque::new(),
             storage,
             media_dir,
+            e2ee_path,
+            e2ee,
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -316,6 +324,17 @@ pub async fn perform_sn_handshake(
     udid: &[u8; 20],
     user_key: &[u8; 32],
 ) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
+    perform_sn_handshake_with_e2ee(host, port, udid, user_key, &[0u8; 32], &[0u8; 64]).await
+}
+
+pub async fn perform_sn_handshake_with_e2ee(
+    host: &str,
+    port: u16,
+    udid: &[u8; 20],
+    user_key: &[u8; 32],
+    e2ee_id_pub: &[u8; 32],
+    e2ee_spk_pair: &[u8; 64],
+) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
     let channel = SecureChannel::new(udid, user_key);
     let mut conn = match SnConnection::connect(host, port, channel.clone()).await {
         Ok(c) => c,
@@ -353,22 +372,7 @@ pub async fn perform_sn_handshake(
         1,
         &challenge.challenge,
     );
-    // Derive stable E2EE identity & signed prekey public keys for authenticated sessions
-    let (e2ee_id_pub, e2ee_spk_pair) = if user_key != &PREREG_USER_KEY {
-        let id_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-identity-v1");
-        let spk1_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-spk1-v1");
-        let spk2_sec = crate::crypto::hmac_sha256(user_key, b"vitter-e2ee-spk2-v1");
-        let id_pub = QrKeyPair::from_secret_bytes(id_sec).public_bytes();
-        let spk1_pub = QrKeyPair::from_secret_bytes(spk1_sec).public_bytes();
-        let spk2_pub = QrKeyPair::from_secret_bytes(spk2_sec).public_bytes();
-        let mut pair = [0u8; 64];
-        pair[..32].copy_from_slice(&spk1_pub);
-        pair[32..].copy_from_slice(&spk2_pub);
-        (id_pub, pair)
-    } else {
-        ([0u8; 32], [0u8; 64])
-    };
-    let resp_body = encode_login_response(udid, sys_type, &mac, &e2ee_id_pub, &e2ee_spk_pair);
+    let resp_body = encode_login_response(udid, sys_type, &mac, e2ee_id_pub, e2ee_spk_pair);
     let seq2 = conn.alloc_seq();
     conn.send_packet(OP_LOGIN_RESPONSE, seq2, 0, &resp_body).await?;
     conn.channel.derive_session_keys(&challenge.challenge);
@@ -607,15 +611,74 @@ async fn run_engine_loop(
     }
 }
 
+async fn send_sync_history_handshake(
+    shared: &Arc<Mutex<SharedState>>,
+    sn: &mut SnConnection,
+    active_udid: &[u8; 20],
+) -> (bool, bool) {
+    let seq = sn.alloc_seq();
+    let json = sync_history_handshake_json(active_udid);
+    let encrypted_opt = shared.lock().ok().and_then(|mut s| {
+        let res = s.e2ee.encrypt_sync_data(json.as_bytes());
+        if res.is_some() {
+            let path = s.e2ee_path.clone();
+            s.e2ee.save(&path);
+        }
+        res
+    });
+    if let Some((ct, tag, rmap)) = encrypted_opt {
+        let body = encode_sync_data_to_my_devices_encrypted(
+            active_udid,
+            &ct,
+            &tag,
+            &rmap,
+            0,
+            1,
+            seq,
+            0,
+        );
+        let ok = sn
+            .send_packet(OP_SYNC_DATA_TO_MY_DEVICES, seq, 0, &body)
+            .await
+            .is_ok();
+        (ok, true)
+    } else {
+        let body = encode_sync_history_handshake(active_udid, seq);
+        let ok = sn
+            .send_packet(OP_SYNC_DATA_TO_MY_DEVICES, seq, 0, &body)
+            .await
+            .is_ok();
+        (ok, false)
+    }
+}
+
 async fn connect_authenticated(
     shared: &Arc<Mutex<SharedState>>,
     udid: &[u8; 20],
     user_key: &[u8; 32],
 ) -> Result<(SnConnection, u64), EngineError> {
-    if let Ok(mut s) = shared.lock() {
+    let (id_pub, spk_pair) = if let Ok(mut s) = shared.lock() {
         s.set_state("connecting", false, "");
-    }
-    let (mut sn, reply) = perform_sn_handshake(DEFAULT_SN_HOST, DEFAULT_SN_PORT, udid, user_key).await?;
+        if let Some(id_pub) = s.e2ee.account_id_pub() {
+            let spk = s.e2ee.generate_prekeys(1)[0];
+            let path = s.e2ee_path.clone();
+            s.e2ee.save(&path);
+            (id_pub, spk)
+        } else {
+            ([0u8; 32], [0u8; 64])
+        }
+    } else {
+        ([0u8; 32], [0u8; 64])
+    };
+    let (mut sn, reply) = perform_sn_handshake_with_e2ee(
+        DEFAULT_SN_HOST,
+        DEFAULT_SN_PORT,
+        udid,
+        user_key,
+        &id_pub,
+        &spk_pair,
+    )
+    .await?;
     trace_log(
         shared,
         &format!(
@@ -840,23 +903,16 @@ async fn handle_command(
                 let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
                 let seq3 = sn.alloc_seq();
                 let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
-                let seq5 = sn.alloc_seq();
-                let r5 = sn
-                    .send_packet(
-                        OP_SYNC_DATA_TO_MY_DEVICES,
-                        seq5,
-                        0,
-                        &encode_sync_history_handshake(active_udid, seq5),
-                    )
-                    .await;
+                let (r5, enc5) = send_sync_history_handshake(shared, sn, active_udid).await;
                 trace_log(
                     shared,
                     &format!(
-                        "TX_SYNC: 184={} 449={} 451={} 483={}",
+                        "TX_SYNC: 184={} 449={} 451={} 483={} enc={}",
                         r1.is_ok(),
                         r2.is_ok(),
                         r3.is_ok(),
-                        r5.is_ok()
+                        r5,
+                        enc5
                     ),
                 );
                 // Request detailed member info for all known groups
@@ -929,6 +985,9 @@ async fn handle_command(
             *pending_qr = None;
             if let Ok(mut s) = shared.lock() {
                 let _ = s.storage.clear_account();
+                s.e2ee = E2eeState::default();
+                let path = s.e2ee_path.clone();
+                s.e2ee.save(&path);
                 s.status.activated = false;
                 s.status.phone_number.clear();
                 s.status.member_id.clear();
@@ -1072,6 +1131,11 @@ async fn handle_incoming_packet(
                             };
                             if let Ok(mut s) = shared.lock() {
                                 let _ = s.storage.save_account(&acc);
+                                // Persist QR private key so RX 291 (CSecureSecretSyncIndMsg) can decrypt
+                                // the account's 32-byte E2EE identity private key on authenticated reconnect.
+                                s.e2ee.pending_qr_priv_hex = Some(hex::encode(qr_keys.secret_bytes()));
+                                let path = s.e2ee_path.clone();
+                                s.e2ee.save(&path);
                                 s.status.phone_number = phone;
                                 s.status.member_id = act.member_id;
                                 s.status.activated = true;
@@ -1538,16 +1602,51 @@ async fn handle_incoming_packet(
             None
         }
 
-        // SecureSecretSyncInd (291) -> persist raw blob locally (never logged) & ACK with 292 (`0x124`)
+        // GroupChanged (114) -> ACK with CGroupChangedAckMsg (115) so SN stops redelivering
+        OP_GROUP_CHANGED => {
+            if let Ok(gc) = GroupChangedHeader::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_GROUP_CHANGED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_group_changed_ack(gc.group_id, gc.message_token, gc.flags),
+                    )
+                    .await;
+            }
+            None
+        }
+
+        // SecureSecretSyncInd (291) -> decrypt account E2EE identity key using pending QR key & ACK 292
         OP_SECURE_SECRET_SYNC_IND => {
             if body.len() >= 28 {
                 let mut r = crate::codec::Reader::new(body);
                 let udid = r.read_fixed::<20>().unwrap_or([0u8; 20]);
                 let token = r.read_u64_or_default();
                 let blob = &body[28..];
-                if let Ok(s) = shared.lock() {
+                let mut decrypted_ok = false;
+                let mut reconnect_creds: Option<([u8; 20], [u8; 32])> = None;
+                if let Ok(mut s) = shared.lock() {
                     if let Some(dir) = s.media_dir.parent() {
                         let _ = std::fs::write(dir.join("secret_sync_291.bin"), blob);
+                    }
+                    if let Some(qr_priv) = s.e2ee.pending_qr_priv() {
+                        if let Ok(acc_priv) = decrypt_secret_sync_291(&qr_priv, blob) {
+                            s.e2ee.account_id_priv_hex = Some(hex::encode(acc_priv));
+                            s.e2ee.pending_qr_priv_hex = None;
+                            let path = s.e2ee_path.clone();
+                            s.e2ee.save(&path);
+                            decrypted_ok = true;
+                            if let Ok(Some(acc)) = s.storage.load_account() {
+                                if let (Ok(u), Ok(k)) = (
+                                    decode_udid_hex(&acc.udid_hex),
+                                    decode_device_key_hex(&acc.device_key_hex),
+                                ) {
+                                    reconnect_creds = Some((u, k));
+                                }
+                            }
+                        }
                     }
                 }
                 let mut ack = Vec::with_capacity(9);
@@ -1558,24 +1657,105 @@ async fn handle_incoming_packet(
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 291: token={token} blob_len={} udid_match={} -> TX 292 ok={}",
+                        "DECODE 291: token={token} blob_len={} udid_match={} decrypted={} reconnect={} -> TX 292 ok={}",
                         blob.len(),
                         udid == *active_udid,
+                        decrypted_ok,
+                        reconnect_creds.is_some(),
                         res.is_ok()
                     ),
                 );
+                if decrypted_ok {
+                    return reconnect_creds;
+                }
             }
             None
         }
 
-        // ShareSecureMessagePrekeysRequest (319) — diagnostic: pause TX 301 to isolate IM2 replies
+        // End2EndRecvStartSession (305) -> initialize Double Ratchet session & ACK 324 (`0x144`)
+        OP_END2END_RECV_START_SESSION => {
+            if let Ok(msg) = End2EndRecvStartSessionMsg::decode(body) {
+                let (status, is_own_device) = if let Ok(mut s) = shared.lock() {
+                    let my_mid = s.status.member_id.clone();
+                    let own = my_mid.is_empty() || msg.sender_mid == my_mid;
+                    if own {
+                        match s.e2ee.handle_same_account_305(
+                            msg.sender_cid,
+                            msg.token,
+                            &msg.sender_identity_pub,
+                            &msg.our_prekey_pub1,
+                            &msg.sender_eph1,
+                            &msg.sender_eph2,
+                        ) {
+                            Ok(()) => {
+                                let path = s.e2ee_path.clone();
+                                s.e2ee.save(&path);
+                                (0u32, true)
+                            }
+                            Err(_) => (1u32, true),
+                        }
+                    } else {
+                        (1u32, false)
+                    }
+                } else {
+                    (1u32, false)
+                };
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_END2END_RECV_START_SESSION_ACK,
+                        ack_seq,
+                        0,
+                        &encode_end2end_start_session_ack(msg.token, status),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 305: cid={} own={} status={} -> TX 324 ok={}",
+                        msg.sender_cid, is_own_device, status, ack_ok
+                    ),
+                );
+                if status == 0 && is_own_device {
+                    let (hs_ok, hs_enc) = send_sync_history_handshake(shared, sn, active_udid).await;
+                    trace_log(
+                        shared,
+                        &format!("TX_POST305_483: ok={hs_ok} enc={hs_enc}"),
+                    );
+                }
+            }
+            None
+        }
+
+        // ShareSecureMessagePrekeysRequest (319) -> upload persisted X25519 prekeys (301) if E2EE key exists
         OP_SHARE_PREKEYS_REQUEST => {
             let mut r = crate::codec::Reader::new(body);
-            let _token = r.read_u64_or_default();
-            let req_count = r.read_u32_or_default();
+            let token = r.read_u64_or_default();
+            let req_count = (r.read_u32_or_default() as usize).clamp(1, 50);
+            let prekeys: Vec<[u8; 64]> = if let Ok(mut s) = shared.lock() {
+                if s.e2ee.account_id_priv().is_some() {
+                    let pks = s.e2ee.generate_prekeys(req_count);
+                    let path = s.e2ee_path.clone();
+                    s.e2ee.save(&path);
+                    pks
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let seq = sn.alloc_seq();
+            let ok = sn
+                .send_packet(OP_SHARE_PREKEYS, seq, 0, &encode_share_prekeys(token, &prekeys))
+                .await
+                .is_ok();
             trace_log(
                 shared,
-                &format!("DECODE 319: req_count={req_count} (TX 301 paused for isolation)"),
+                &format!(
+                    "DECODE 319: req_count={req_count} -> TX 301 count={} ok={ok}",
+                    prekeys.len()
+                ),
             );
             None
         }
@@ -1593,44 +1773,211 @@ async fn handle_incoming_packet(
             None
         }
 
-        // SyncDataFromMyOtherDevice (485)
+        // SyncDataFromMyOtherDevice (485) -> ACK 486, decrypt if E2EE, handle SyncHistory flow
         OP_SYNC_DATA_TO_MY_DEVICES_REPLY_2 => {
-            let mut r = crate::codec::Reader::new(body);
-            let _udid = r.read_fixed::<20>().unwrap_or([0u8; 20]);
-            let enc_len = r.read_u32_or_default() as usize;
-            let enc_bytes = r.read_exact(enc_len.min(r.remaining())).unwrap_or(&[]);
-            let _tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
-            // Ratchet: 4+4+32+16 = 56 bytes
-            let _ = r.skip(56.min(r.remaining()));
-            let from_cid = r.read_u32_or_default();
-            let op_code = r.read_u16_or_default();
-            let token = r.read_u64_or_default();
-            let sync_flags = r.read_u64_or_default();
-            let dl_id = r.read_string_or_default();
-            let action = if (sync_flags & 4) != 0 || enc_bytes.starts_with(b"{") {
-                serde_json::from_slice::<serde_json::Value>(enc_bytes)
-                    .ok()
-                    .and_then(|v| v.get("Action").and_then(|a| a.as_str()).map(str::to_string))
-                    .unwrap_or_default()
-            } else {
-                String::new()
+            let Ok(msg) = SyncDataFromMyOtherDeviceMsg::decode(body) else {
+                trace_log(shared, "DECODE 485: err");
+                return None;
             };
-            trace_log(
-                shared,
-                &format!(
-                    "DECODE 485: enc_len={enc_len} from_cid={from_cid} op={op_code} token={token} flags={sync_flags} has_dl={} action={action}",
-                    !dl_id.is_empty()
-                ),
-            );
             let ack_seq = sn.alloc_seq();
             let _ = sn
                 .send_packet(
                     OP_SYNC_DATA_TO_MY_DEVICES_REPLY_3,
                     ack_seq,
                     0,
-                    &encode_sync_data_from_other_device_ack(active_udid, token),
+                    &encode_sync_data_from_other_device_ack(active_udid, msg.token),
                 )
                 .await;
+
+            let plain_bytes: Option<Vec<u8>> =
+                if (msg.sync_flags & 4) != 0 || msg.encrypted_data.starts_with(b"{") {
+                    Some(msg.encrypted_data.clone())
+                } else {
+                    shared.lock().ok().and_then(|mut s| {
+                        let res = s
+                            .e2ee
+                            .decrypt_sync_data(
+                                msg.from_cid,
+                                &msg.ratchet,
+                                &msg.encrypted_data,
+                                &msg.data_tag,
+                            )
+                            .ok();
+                        if res.is_some() {
+                            let path = s.e2ee_path.clone();
+                            s.e2ee.save(&path);
+                        }
+                        res
+                    })
+                };
+
+            let json_val = plain_bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+            let msg_type = json_val
+                .as_ref()
+                .and_then(|v| v.get("Type").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let action = json_val
+                .as_ref()
+                .and_then(|v| v.get("Action").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            trace_log(
+                shared,
+                &format!(
+                    "DECODE 485: enc_len={} from_cid={} op={} flags={} decrypted={} type={msg_type} action={action} has_dl={}",
+                    msg.encrypted_data.len(),
+                    msg.from_cid,
+                    msg.op_code,
+                    msg.sync_flags,
+                    plain_bytes.is_some(),
+                    !msg.download_id.is_empty()
+                ),
+            );
+
+            if msg_type == "SyncHistory" {
+                match action {
+                    "Accepted" => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "Phone accepted sync, preparing history...".into(),
+                                percent: 45,
+                            });
+                        }
+                    }
+                    "Progress" | "Progress changed" => {
+                        let p = json_val
+                            .as_ref()
+                            .and_then(|v| v.get("Progress").and_then(|x| x.as_u64()))
+                            .unwrap_or(50)
+                            .clamp(45, 70) as u8;
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "Preparing chat history on phone...".into(),
+                                percent: p,
+                            });
+                        }
+                    }
+                    "Paused" => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "History sync paused on phone".into(),
+                                percent: 50,
+                            });
+                        }
+                    }
+                    "Resumed" => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "Resuming chat history sync...".into(),
+                                percent: 60,
+                            });
+                        }
+                    }
+                    "Canceled" => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "History sync canceled on phone".into(),
+                                percent: 100,
+                            });
+                        }
+                    }
+                    "Completed" => {
+                        let dl_id = json_val
+                            .as_ref()
+                            .and_then(|v| v.get("DownloadID").and_then(|x| x.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| msg.download_id.clone());
+                        let dl_ep = json_val
+                            .as_ref()
+                            .and_then(|v| v.get("DownloadEP").and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        if !dl_id.is_empty() {
+                            if let Ok(mut s) = shared.lock() {
+                                s.push_event(CoreEvent::SyncProgress {
+                                    stage: "Downloading chat history archive...".into(),
+                                    percent: 75,
+                                });
+                            }
+                            match web.download_history_archive(&dl_id, None).await {
+                                Ok(raw_bytes) => {
+                                    let zip_bytes = if raw_bytes.starts_with(b"PK\x03\x04") {
+                                        Ok(raw_bytes)
+                                    } else if !dl_ep.is_empty() {
+                                        parse_download_ep(&dl_ep).and_then(|(_fl, key, tag)| {
+                                            decrypt_viber_file(&key, &raw_bytes, &tag)
+                                        })
+                                    } else {
+                                        Ok(raw_bytes)
+                                    };
+                                    match zip_bytes {
+                                        Ok(zb) => {
+                                            if let Ok(mut s) = shared.lock() {
+                                                s.push_event(CoreEvent::SyncProgress {
+                                                    stage: "Importing chat history...".into(),
+                                                    percent: 90,
+                                                });
+                                                let my_phone = s.status.phone_number.clone();
+                                                let my_mid = s.status.member_id.clone();
+                                                match import_history_zip(
+                                                    &s.storage,
+                                                    &zb,
+                                                    &my_phone,
+                                                    &my_mid,
+                                                ) {
+                                                    Ok(stats) => {
+                                                        trace_log(
+                                                            shared,
+                                                            &format!(
+                                                                "HISTORY_IMPORT: files={} direct={} group={} chats={}",
+                                                                stats.files_processed,
+                                                                stats.direct_messages,
+                                                                stats.group_messages,
+                                                                stats.chats_touched
+                                                            ),
+                                                        );
+                                                        s.push_event(CoreEvent::ChatsUpdated);
+                                                        s.push_event(CoreEvent::SyncProgress {
+                                                            stage: format!(
+                                                                "Imported {} messages",
+                                                                stats.direct_messages
+                                                                    + stats.group_messages
+                                                            ),
+                                                            percent: 100,
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        trace_log(
+                                                            shared,
+                                                            &format!("HISTORY_IMPORT_ERR: {e}"),
+                                                        );
+                                                        s.push_event(CoreEvent::SyncProgress {
+                                                            stage: "History import failed".into(),
+                                                            percent: 100,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            trace_log(
+                                                shared,
+                                                &format!("HISTORY_DECRYPT_ERR: {e}"),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    trace_log(shared, &format!("HISTORY_DL_ERR: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             None
         }
 
@@ -1638,41 +1985,33 @@ async fn handle_incoming_packet(
         OP_GET_RECENT_MESSAGES_REPLY => {
             let status = body.get(20).copied().unwrap_or(0);
             trace_log(shared, &format!("DECODE 134: status={status} sn_cid={}", sn.cid));
-            let seq_ct = sn.alloc_seq();
-            let r_ct = sn
-                .send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes())
-                .await;
-            let seq_bt = sn.alloc_seq();
-            let r_bt = sn.send_packet(175, seq_bt, 0, active_udid).await;
-            let seq_bm = sn.alloc_seq();
-            let r_bm = sn.send_packet(544, seq_bm, 0, active_udid).await;
             let seq_g2 = sn.alloc_seq();
             let r_g2 = sn
-                .send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(active_udid))
+                .send_packet(
+                    OP_RECOVER_GROUP_CHATS,
+                    seq_g2,
+                    0,
+                    &encode_recover_group_chats(active_udid),
+                )
                 .await;
             let seq_g1 = sn.alloc_seq();
             let r_g1 = sn
-                .send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(active_udid))
-                .await;
-            let seq_hs = sn.alloc_seq();
-            let r_hs = sn
                 .send_packet(
-                    OP_SYNC_DATA_TO_MY_DEVICES,
-                    seq_hs,
+                    OP_RECOVER_GROUPS,
+                    seq_g1,
                     0,
-                    &encode_sync_history_handshake(active_udid, seq_hs),
+                    &encode_recover_groups(active_udid),
                 )
                 .await;
+            let (r_hs, enc_hs) = send_sync_history_handshake(shared, sn, active_udid).await;
             trace_log(
                 shared,
                 &format!(
-                    "TX_POST134: 834={} 175={} 544={} 449={} 184={} 483={}",
-                    r_ct.is_ok(),
-                    r_bt.is_ok(),
-                    r_bm.is_ok(),
+                    "TX_POST134: 449={} 184={} 483={} enc={}",
                     r_g2.is_ok(),
                     r_g1.is_ok(),
-                    r_hs.is_ok()
+                    r_hs,
+                    enc_hs
                 ),
             );
             None
