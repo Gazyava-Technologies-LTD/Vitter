@@ -59,6 +59,8 @@ class ViberChat {
     this.isGroup = false,
     this.memberCount = 0,
     this.chatType = 0,
+    this.pinnedMessageToken = 0,
+    this.isArchived = false,
   });
 
   final String id;
@@ -79,6 +81,8 @@ class ViberChat {
 
   /// 0 = direct, 1 = group, 2 = community/channel, 3 = business/public account, 4 = my notes
   final int chatType;
+  final int pinnedMessageToken;
+  final bool isArchived;
 
   bool get isCommunity => chatType == 2;
   bool get isBusiness => chatType == 3;
@@ -89,6 +93,7 @@ class ViberMessage {
   const ViberMessage({
     required this.id,
     required this.text,
+    this.chatId = '',
     this.senderId = '',
     this.senderName = '',
     this.rawTimestamp = 0,
@@ -104,9 +109,14 @@ class ViberMessage {
     this.lon = 0,
     this.duration = 0,
     this.status = 0,
+    this.isEdited = false,
+    this.isPinned = false,
+    this.reactions = const {},
+    this.noteChecked = false,
   });
 
   final String id;
+  final String chatId;
   final String text;
   final String senderId;
   final String senderName;
@@ -123,6 +133,12 @@ class ViberMessage {
   final int lon;
   final int duration;
   final int status;
+  final bool isEdited;
+  final bool isPinned;
+  final Map<String, List<String>> reactions;
+  final bool noteChecked;
+
+  int get tokenInt => int.tryParse(id) ?? 0;
 }
 
 class ViberContact {
@@ -133,6 +149,7 @@ class ViberContact {
     this.name = '',
     this.avatarDownloadId = '',
     this.avatarPath = '',
+    this.isBlocked = false,
   });
 
   final String id;
@@ -141,6 +158,17 @@ class ViberContact {
   final String name;
   final String avatarDownloadId;
   final String avatarPath;
+  final bool isBlocked;
+}
+
+class ViberOnlineStatus {
+  const ViberOnlineStatus({
+    this.isOnline = false,
+    this.lastOnlineMs = 0,
+  });
+
+  final bool isOnline;
+  final int lastOnlineMs;
 }
 
 class ViberSyncState {

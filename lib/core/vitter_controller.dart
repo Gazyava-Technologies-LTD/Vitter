@@ -52,6 +52,17 @@ class VitterController extends ChangeNotifier {
   Locale? _localeOverride;
   bool _hideOwnPhone = false;
   bool _hideOthersPhones = false;
+  bool _autoDownloadPhotos = true;
+  bool _autoDownloadVideos = false;
+  bool _notificationsEnabled = true;
+  bool _notificationSound = true;
+  bool _minimizeToTray = true;
+  bool _unreadOnly = false;
+  bool _showArchived = false;
+  final Map<String, String> _draftsByChat = {};
+  final Map<String, ViberOnlineStatus> _onlineByPhone = {};
+  void Function(String chatId, String senderName, String preview)?
+      onIncomingNotification;
 
   ViberSessionPhase get phase => _phase;
   ViberQrState get qrState => _qrState;
@@ -76,15 +87,40 @@ class VitterController extends ChangeNotifier {
   Locale? get localeOverride => _localeOverride;
   bool get hideOwnPhone => _hideOwnPhone;
   bool get hideOthersPhones => _hideOthersPhones;
+  bool get autoDownloadPhotos => _autoDownloadPhotos;
+  bool get autoDownloadVideos => _autoDownloadVideos;
+  bool get notificationsEnabled => _notificationsEnabled;
+  bool get notificationSound => _notificationSound;
+  bool get minimizeToTray => _minimizeToTray;
+  bool get unreadOnly => _unreadOnly;
+  bool get showArchived => _showArchived;
+
+  int get archivedCount => _chats.where((c) => c.isArchived).length;
 
   List<ViberChat> get filteredChats => _filterChatList(
-        _chats.where((c) => !c.isBusiness).toList(),
+        _chats
+            .where((c) => !c.isBusiness && (c.isArchived == _showArchived))
+            .toList(),
       );
 
   List<ViberChat> get businessChats =>
-      _chats.where((c) => c.isBusiness).toList();
+      _chats.where((c) => c.isBusiness && !c.isArchived).toList();
 
   List<ViberChat> get filteredBusinessChats => _filterChatList(businessChats);
+
+  ViberOnlineStatus? onlineStatusFor(String phone) {
+    if (phone.isEmpty) return null;
+    final clean = phone.startsWith('+') ? phone.substring(1) : phone;
+    return _onlineByPhone[phone] ??
+        _onlineByPhone['+$clean'] ??
+        _onlineByPhone[clean];
+  }
+
+  void setShowArchived(bool value) {
+    if (_showArchived == value) return;
+    _showArchived = value;
+    notifyListeners();
+  }
 
   ViberChat? get myNotesChat {
     for (final c in _chats) {
@@ -95,8 +131,9 @@ class VitterController extends ChangeNotifier {
 
   List<ViberChat> _filterChatList(List<ViberChat> source) {
     final q = _searchQuery.trim().toLowerCase();
-    if (q.isEmpty) return source;
     return source.where((c) {
+      if (_unreadOnly && c.unreadCount <= 0) return false;
+      if (q.isEmpty) return true;
       return c.name.toLowerCase().contains(q) ||
           c.peerNumber.toLowerCase().contains(q) ||
           c.lastMessage.toLowerCase().contains(q);
@@ -133,17 +170,23 @@ class VitterController extends ChangeNotifier {
   String? typingSenderFor(String chatId) => _typingByChat[chatId];
 
   void setThemeMode(ThemeMode mode) {
+    if (_themeMode == mode) return;
     _themeMode = mode;
+    _saveUiPrefs();
     notifyListeners();
   }
 
   void setUseDynamicColor(bool value) {
+    if (_useDynamicColor == value) return;
     _useDynamicColor = value;
+    _saveUiPrefs();
     notifyListeners();
   }
 
   void setLocaleOverride(Locale? locale) {
+    if (_localeOverride?.languageCode == locale?.languageCode) return;
     _localeOverride = locale;
+    _saveUiPrefs();
     notifyListeners();
   }
 
@@ -161,16 +204,143 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setAutoDownloadPhotos(bool value) {
+    if (_autoDownloadPhotos == value) return;
+    _autoDownloadPhotos = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setAutoDownloadVideos(bool value) {
+    if (_autoDownloadVideos == value) return;
+    _autoDownloadVideos = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setNotificationsEnabled(bool value) {
+    if (_notificationsEnabled == value) return;
+    _notificationsEnabled = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setNotificationSound(bool value) {
+    if (_notificationSound == value) return;
+    _notificationSound = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setMinimizeToTray(bool value) {
+    if (_minimizeToTray == value) return;
+    _minimizeToTray = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setUnreadOnly(bool value) {
+    if (_unreadOnly == value) return;
+    _unreadOnly = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  String draftFor(String chatId) => _draftsByChat[chatId] ?? '';
+
+  void setDraft(String chatId, String text) {
+    final trimmed = text;
+    if (trimmed.trim().isEmpty) {
+      if (_draftsByChat.remove(chatId) != null) {
+        _saveDrafts();
+      }
+    } else if (_draftsByChat[chatId] != trimmed) {
+      _draftsByChat[chatId] = trimmed;
+      _saveDrafts();
+    }
+  }
+
+  Future<int> getMediaCacheSizeBytes() async {
+    final dirPath = _dataDirPath;
+    if (dirPath == null || dirPath.isEmpty) return 0;
+    final mediaDir = Directory(p.join(dirPath, 'media'));
+    if (!mediaDir.existsSync()) return 0;
+    var total = 0;
+    try {
+      await for (final ent in mediaDir.list(recursive: true, followLinks: false)) {
+        if (ent is File) {
+          total += await ent.length();
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  Future<void> clearMediaCache() async {
+    final dirPath = _dataDirPath;
+    if (dirPath == null || dirPath.isEmpty) return;
+    final mediaDir = Directory(p.join(dirPath, 'media'));
+    if (!mediaDir.existsSync()) return;
+    try {
+      await for (final ent in mediaDir.list(followLinks: false)) {
+        if (ent is File) {
+          await ent.delete();
+        }
+      }
+    } catch (_) {}
+    _requestedMediaDownloads.clear();
+    _failedMediaDownloads.clear();
+    if (_selectedChatId != null) {
+      _reloadMessages(_selectedChatId!);
+    }
+    _reloadChats();
+    notifyListeners();
+  }
+
   void _loadUiPrefs() {
     final dir = _dataDirPath;
     if (dir == null || dir.isEmpty) return;
     try {
       final file = File(p.join(dir, 'ui_prefs.json'));
-      if (!file.existsSync()) return;
-      final decoded = jsonDecode(file.readAsStringSync());
-      if (decoded is Map<String, dynamic>) {
-        _hideOwnPhone = decoded['hide_own_phone'] == true;
-        _hideOthersPhones = decoded['hide_others_phones'] == true;
+      if (file.existsSync()) {
+        final decoded = jsonDecode(file.readAsStringSync());
+        if (decoded is Map<String, dynamic>) {
+          _hideOwnPhone = decoded['hide_own_phone'] == true;
+          _hideOthersPhones = decoded['hide_others_phones'] == true;
+          _autoDownloadPhotos = decoded['auto_download_photos'] != false;
+          _autoDownloadVideos = decoded['auto_download_videos'] == true;
+          _notificationsEnabled = decoded['notifications_enabled'] != false;
+          _notificationSound = decoded['notification_sound'] != false;
+          _minimizeToTray = decoded['minimize_to_tray'] != false;
+          _unreadOnly = decoded['unread_only'] == true;
+          _useDynamicColor = decoded['use_dynamic_color'] == true;
+          final tm = decoded['theme_mode'] as String?;
+          if (tm == 'light') {
+            _themeMode = ThemeMode.light;
+          } else if (tm == 'dark') {
+            _themeMode = ThemeMode.dark;
+          } else {
+            _themeMode = ThemeMode.system;
+          }
+          final loc = decoded['locale_code'] as String?;
+          if (loc != null && loc.isNotEmpty) {
+            _localeOverride = Locale(loc);
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      final dfile = File(p.join(dir, 'drafts.json'));
+      if (dfile.existsSync()) {
+        final decoded = jsonDecode(dfile.readAsStringSync());
+        if (decoded is Map<String, dynamic>) {
+          _draftsByChat.clear();
+          decoded.forEach((k, v) {
+            if (v is String && v.trim().isNotEmpty) {
+              _draftsByChat[k] = v;
+            }
+          });
+        }
       }
     } catch (_) {}
   }
@@ -184,8 +354,26 @@ class VitterController extends ChangeNotifier {
         jsonEncode({
           'hide_own_phone': _hideOwnPhone,
           'hide_others_phones': _hideOthersPhones,
+          'auto_download_photos': _autoDownloadPhotos,
+          'auto_download_videos': _autoDownloadVideos,
+          'notifications_enabled': _notificationsEnabled,
+          'notification_sound': _notificationSound,
+          'minimize_to_tray': _minimizeToTray,
+          'unread_only': _unreadOnly,
+          'use_dynamic_color': _useDynamicColor,
+          'theme_mode': _themeMode.name,
+          'locale_code': _localeOverride?.languageCode ?? '',
         }),
       );
+    } catch (_) {}
+  }
+
+  void _saveDrafts() {
+    final dir = _dataDirPath;
+    if (dir == null || dir.isEmpty) return;
+    try {
+      final file = File(p.join(dir, 'drafts.json'));
+      file.writeAsStringSync(jsonEncode(_draftsByChat));
     } catch (_) {}
   }
 
@@ -387,6 +575,34 @@ class VitterController extends ChangeNotifier {
           }
           break;
 
+        case 'last_online_updated':
+          final phone = ev['phone'] as String? ?? '';
+          final isOnline = ev['is_online'] == true;
+          final lastMs = (ev['last_online_ms'] as num?)?.toInt() ?? 0;
+          if (phone.isNotEmpty) {
+            final clean = phone.startsWith('+') ? phone.substring(1) : phone;
+            final st = ViberOnlineStatus(
+              isOnline: isOnline,
+              lastOnlineMs: lastMs,
+            );
+            _onlineByPhone[phone] = st;
+            _onlineByPhone[clean] = st;
+            _onlineByPhone['+$clean'] = st;
+          }
+          break;
+
+        case 'incoming_message_notification':
+          final cid = ev['chat_id'] as String? ?? '';
+          final sender = ev['sender_name'] as String? ?? '';
+          final preview = ev['preview'] as String? ?? '';
+          if (_notificationsEnabled && cid.isNotEmpty) {
+            final chatMuted = _chats.any((c) => c.id == cid && c.isMuted);
+            if (!chatMuted) {
+              onIncomingNotification?.call(cid, sender, preview);
+            }
+          }
+          break;
+
         case 'error':
           _statusError = ev['message'] as String? ?? '';
           break;
@@ -499,6 +715,7 @@ class VitterController extends ChangeNotifier {
         name: (c['name'] as String? ?? '').trim(),
         avatarDownloadId: c['avatar_download_id'] as String? ?? '',
         avatarPath: c['avatar_local_path'] as String? ?? '',
+        isBlocked: c['is_blocked'] == true,
       );
       if (contact.id.isNotEmpty) _contactsByKey[contact.id] = contact;
       if (contact.phoneNumber.isNotEmpty) {
@@ -621,6 +838,8 @@ class VitterController extends ChangeNotifier {
         isGroup: isGroup,
         memberCount: (c['member_count'] as num?)?.toInt() ?? 0,
         chatType: chatType,
+        pinnedMessageToken: (c['pinned_message_token'] as num?)?.toInt() ?? 0,
+        isArchived: c['is_archived'] == true,
       );
     }).toList();
 
@@ -712,8 +931,11 @@ class VitterController extends ChangeNotifier {
         }
       }
 
-      // Auto-download photos when a chat is opened; skip already-failed/expired downloads so UI never blinks.
-      if (mediaType == 1 &&
+      // Auto-download photos (and optionally videos) when a chat is opened; skip already-failed downloads so UI never blinks.
+      final shouldAutoDl =
+          (mediaType == 1 && _autoDownloadPhotos) ||
+          ((mediaType == 3 || mediaType == 14) && _autoDownloadVideos);
+      if (shouldAutoDl &&
           downloadId.isNotEmpty &&
           localPath.isEmpty &&
           !_requestedMediaDownloads.contains(downloadId) &&
@@ -722,7 +944,7 @@ class VitterController extends ChangeNotifier {
         _ffi?.downloadMedia(
           downloadId,
           bucket: bucket,
-          isPhoto: true,
+          isPhoto: mediaType == 1,
         );
       }
 
@@ -731,8 +953,24 @@ class VitterController extends ChangeNotifier {
         body = mediaType == 1 ? '[Photo]' : '[Media]';
       }
 
+      final reactionsRaw = m['reactions'] as String? ?? '';
+      final reactions = <String, List<String>>{};
+      if (reactionsRaw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(reactionsRaw);
+          if (decoded is Map<String, dynamic>) {
+            decoded.forEach((k, v) {
+              if (v is List) {
+                reactions[k] = v.map((e) => '$e').toList();
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
       return ViberMessage(
         id: token != 0 ? '$token' : 'seq_$seq',
+        chatId: m['chat_id'] as String? ?? _selectedChatId ?? '',
         text: body,
         senderId: senderId,
         senderName: senderName,
@@ -749,6 +987,10 @@ class VitterController extends ChangeNotifier {
         lon: lon,
         duration: duration,
         status: (m['status'] as num?)?.toInt() ?? 0,
+        isEdited: m['is_edited'] == true,
+        isPinned: m['is_pinned'] == true,
+        reactions: reactions,
+        noteChecked: m['note_checked'] == true,
       );
     }).toList();
 
@@ -939,8 +1181,267 @@ class VitterController extends ChangeNotifier {
       final chat = selectedChat;
       if (chat != null && chat.isGroup && chat.groupId > 0) {
         ffi.requestGroupInfo(chat.groupId);
+      } else if (chat != null && !chat.isGroup && chat.peerNumber.isNotEmpty) {
+        ffi.command('request_last_online', {
+          'phones': [chat.peerNumber],
+        });
       }
     }
+    notifyListeners();
+  }
+
+  Future<void> sendRichMessage({
+    String text = '',
+    int mediaType = 0,
+    String? localFilePath,
+    String? downloadId,
+    String? bucket,
+    int lat = 0,
+    int lon = 0,
+    int duration = 0,
+    Map<String, dynamic>? msgInfo,
+    ViberMessage? replyTo,
+    List<String>? mentions,
+  }) async {
+    final chatId = _selectedChatId;
+    final ffi = _ffi;
+    if (chatId == null || ffi == null) return;
+    if (text.trim().isEmpty &&
+        (localFilePath == null || localFilePath.isEmpty) &&
+        (downloadId == null || downloadId.isEmpty) &&
+        mediaType == 0) {
+      return;
+    }
+
+    if (_typingActive) {
+      _typingActive = false;
+      _typingStopTimer?.cancel();
+      ffi.sendTyping(chatId, false);
+    }
+
+    _draftsByChat.remove(chatId);
+    _saveDrafts();
+
+    final payload = <String, dynamic>{
+      'chat_id': chatId,
+      'text': text.trim(),
+      'media_type': mediaType,
+      if (localFilePath != null && localFilePath.isNotEmpty)
+        'local_file_path': localFilePath,
+      if (downloadId != null && downloadId.isNotEmpty)
+        'download_id': downloadId,
+      if (bucket != null && bucket.isNotEmpty) 'bucket': bucket,
+      if (lat != 0) 'lat': lat,
+      if (lon != 0) 'lon': lon,
+      if (duration != 0) 'duration': duration,
+      if (msgInfo != null && msgInfo.isNotEmpty) 'msg_info': msgInfo,
+      if (replyTo != null && replyTo.tokenInt > 0) ...{
+        'reply_to_token': replyTo.tokenInt,
+        'reply_sender': replyTo.isOutgoing ? 'You' : replyTo.senderName,
+        'reply_preview': replyTo.text.isNotEmpty ? replyTo.text : '[Media]',
+      },
+      if (mentions != null && mentions.isNotEmpty) 'mentions': mentions,
+    };
+
+    ffi.command('send_rich_message', payload);
+    _reloadMessages(chatId);
+    _reloadChats();
+    notifyListeners();
+  }
+
+  void editMessage(ViberMessage msg, String newText) {
+    final chatId = _selectedChatId;
+    final ffi = _ffi;
+    final trimmed = newText.trim();
+    if (chatId == null || ffi == null || trimmed.isEmpty || msg.tokenInt <= 0) {
+      return;
+    }
+    ffi.command('edit_message', {
+      'chat_id': chatId,
+      'token': msg.tokenInt,
+      'text': trimmed,
+    });
+  }
+
+  void deleteMessage(ViberMessage msg, {required bool forEveryone}) {
+    final chatId = msg.chatId.isNotEmpty ? msg.chatId : _selectedChatId;
+    final ffi = _ffi;
+    if (chatId == null || ffi == null || msg.tokenInt <= 0) return;
+    ffi.command('delete_message', {
+      'chat_id': chatId,
+      'token': msg.tokenInt,
+      'for_everyone': forEveryone,
+    });
+  }
+
+  void forwardMessage(ViberMessage msg, String targetChatId) {
+    final ffi = _ffi;
+    if (ffi == null || msg.tokenInt <= 0 || targetChatId.isEmpty) return;
+    ffi.command('forward_message', {
+      'from_token': msg.tokenInt,
+      'target_chat_id': targetChatId,
+    });
+  }
+
+  void toggleReaction(ViberMessage msg, String emoji) {
+    final ffi = _ffi;
+    if (ffi == null || msg.tokenInt <= 0 || emoji.isEmpty) return;
+    ffi.command('toggle_reaction', {
+      'token': msg.tokenInt,
+      'emoji': emoji,
+    });
+  }
+
+  void pinMessage(ViberMessage msg, {required bool pinned}) {
+    final chatId = msg.chatId.isNotEmpty ? msg.chatId : _selectedChatId;
+    final ffi = _ffi;
+    if (chatId == null || ffi == null || msg.tokenInt <= 0) return;
+    ffi.command('pin_message', {
+      'chat_id': chatId,
+      'token': msg.tokenInt,
+      'pinned': pinned,
+    });
+  }
+
+  void toggleNoteChecked(ViberMessage msg) {
+    final ffi = _ffi;
+    if (ffi == null || msg.tokenInt <= 0) return;
+    ffi.command('toggle_note_checked', {'token': msg.tokenInt});
+  }
+
+  void votePoll(ViberMessage msg, int optionIndex) {
+    final ffi = _ffi;
+    if (ffi == null || msg.tokenInt <= 0) return;
+    ffi.command('vote_poll', {
+      'token': msg.tokenInt,
+      'option_index': optionIndex,
+    });
+  }
+
+  void sendBotAction(String chatId, Map<String, dynamic> payload) {
+    final ffi = _ffi;
+    if (ffi == null || chatId.isEmpty) return;
+    ffi.command('send_bot_action', {
+      'chat_id': chatId,
+      'payload': jsonEncode(payload),
+    });
+  }
+
+  void createGroup(String name, List<String> members) {
+    final ffi = _ffi;
+    if (ffi == null || name.trim().isEmpty) return;
+    ffi.command('create_group', {
+      'name': name.trim(),
+      'members': members,
+    });
+  }
+
+  void groupAddMembers(int groupId, List<String> members) {
+    final ffi = _ffi;
+    if (ffi == null || groupId <= 0 || members.isEmpty) return;
+    ffi.command('group_add_members', {
+      'group_id': groupId,
+      'members': members,
+    });
+  }
+
+  void groupRemoveMembers(int groupId, List<String> members) {
+    final ffi = _ffi;
+    if (ffi == null || groupId <= 0 || members.isEmpty) return;
+    ffi.command('group_remove_members', {
+      'group_id': groupId,
+      'members': members,
+    });
+  }
+
+  void groupLeave(int groupId) {
+    final ffi = _ffi;
+    if (ffi == null || groupId <= 0) return;
+    ffi.command('group_leave', {'group_id': groupId});
+    if (_selectedChatId == 'group:$groupId') {
+      _selectedChatId = null;
+      _messages = const [];
+      _members = const [];
+    }
+    notifyListeners();
+  }
+
+  void groupRename(int groupId, String newName) {
+    final ffi = _ffi;
+    if (ffi == null || groupId <= 0 || newName.trim().isEmpty) return;
+    ffi.command('group_rename', {
+      'group_id': groupId,
+      'name': newName.trim(),
+    });
+  }
+
+  void setChatArchived(ViberChat chat, bool archived) {
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.command('set_chat_archived', {
+      'chat_id': chat.id,
+      'archived': archived,
+    });
+  }
+
+  void clearChatHistory(ViberChat chat) {
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.command('clear_chat_history', {'chat_id': chat.id});
+  }
+
+  void deleteChat(ViberChat chat) {
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.command('delete_chat', {'chat_id': chat.id});
+    if (_selectedChatId == chat.id) {
+      _selectedChatId = null;
+      _messages = const [];
+      _members = const [];
+    }
+    notifyListeners();
+  }
+
+  void addContact(String phone, String name) {
+    final ffi = _ffi;
+    if (ffi == null || phone.trim().isEmpty) return;
+    ffi.command('add_contact', {
+      'phone': phone.trim(),
+      'name': name.trim(),
+    });
+  }
+
+  void renameContact(String idOrPhone, String newName) {
+    final ffi = _ffi;
+    if (ffi == null || idOrPhone.isEmpty || newName.trim().isEmpty) return;
+    ffi.command('rename_contact', {
+      'id': idOrPhone,
+      'name': newName.trim(),
+    });
+  }
+
+  void setContactBlocked(String idOrPhone, bool blocked) {
+    final ffi = _ffi;
+    if (ffi == null || idOrPhone.isEmpty) return;
+    ffi.command('set_contact_blocked', {
+      'id': idOrPhone,
+      'blocked': blocked,
+    });
+  }
+
+  List<ViberMessage> searchAllMessages(String query) {
+    final ffi = _ffi;
+    if (ffi == null || query.trim().isEmpty) return const [];
+    final raw = ffi.queryList('search_all_messages', {
+      'query': query.trim(),
+      'limit': 100,
+    });
+    return _parseMessages(raw);
+  }
+
+  void clearStatusError() {
+    if (_statusError == null) return;
+    _statusError = null;
     notifyListeners();
   }
 
@@ -956,6 +1457,8 @@ class VitterController extends ChangeNotifier {
       ffi.sendTyping(chatId, false);
     }
 
+    _draftsByChat.remove(chatId);
+    _saveDrafts();
     ffi.sendMessage(chatId, trimmed);
     _reloadMessages(chatId);
     _reloadChats();

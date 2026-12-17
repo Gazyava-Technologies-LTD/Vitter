@@ -131,6 +131,31 @@ class AppStrings {
   String get phoneHiddenLabel => isRu ? 'Номер скрыт' : 'Phone hidden';
   String get showPhoneTooltip => isRu ? 'Показать номер' : 'Show phone number';
   String get hidePhoneTooltip => isRu ? 'Скрыть номер' : 'Hide phone number';
+  String get settingsLanguage => isRu ? 'Язык' : 'Language';
+  String get langSystem => isRu ? 'Системный' : 'System';
+  String get langRu => 'Русский';
+  String get langEn => 'English';
+  String get settingsNotifications =>
+      isRu ? 'Уведомления и трей' : 'Notifications & Tray';
+  String get enableNotificationsTitle =>
+      isRu ? 'Показывать уведомления' : 'Show desktop notifications';
+  String get notificationSoundTitle =>
+      isRu ? 'Звук уведомлений' : 'Notification sound';
+  String get minimizeToTrayTitle =>
+      isRu ? 'Сворачивать в трей при закрытии' : 'Minimize to tray on close';
+  String get settingsMediaCache => isRu ? 'Медиа и кэш' : 'Media & Cache';
+  String get autoDownloadPhotosTitle =>
+      isRu ? 'Автозагрузка фото' : 'Auto-download photos';
+  String get autoDownloadVideosTitle =>
+      isRu ? 'Автозагрузка видео' : 'Auto-download videos';
+  String get mediaCacheSizeTitle =>
+      isRu ? 'Размер кэша медиа' : 'Media cache size';
+  String get clearCacheBtn => isRu ? 'Очистить' : 'Clear';
+  String get cacheClearedToast => isRu ? 'Кэш очищен' : 'Cache cleared';
+  String get openFolderBtn => isRu ? 'Открыть папку' : 'Open folder';
+  String get unreadFilterTooltip =>
+      isRu ? 'Только непрочитанные' : 'Unread only';
+  String get draftPrefix => isRu ? 'Черновик: ' : 'Draft: ';
   String get settingsAppearance => isRu ? 'Оформление' : 'Appearance';
   String get settingsTheme => isRu ? 'Тема' : 'Theme';
   String get themeSystem => isRu ? 'Системная' : 'System';

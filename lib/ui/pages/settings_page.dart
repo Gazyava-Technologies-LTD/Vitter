@@ -1,7 +1,9 @@
 import 'package:kequi/kequi.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
 
 import '../../core/app_strings.dart';
+import '../../core/desktop_shell.dart';
 import '../../core/update_service.dart';
 import '../../core/vitter_controller.dart';
 import '../widgets/update_dialog.dart';
@@ -17,6 +19,20 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   bool _checkingUpdate = false;
+  int _mediaCacheBytes = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshCacheSize();
+  }
+
+  Future<void> _refreshCacheSize() async {
+    final sz = await widget.controller.getMediaCacheSizeBytes();
+    if (mounted) {
+      setState(() => _mediaCacheBytes = sz);
+    }
+  }
 
   Future<void> _checkForUpdates() async {
     setState(() => _checkingUpdate = true);
@@ -192,6 +208,124 @@ class _SettingsPageState extends State<SettingsPage> {
                           title: Text(tr.settingsDynamicColor),
                           value: ctrl.useDynamicColor,
                           onChanged: ctrl.setUseDynamicColor,
+                        ),
+                        ListTile(
+                          leading: const Icon(Icons.language_rounded),
+                          title: Text(tr.settingsLanguage),
+                          trailing: SegmentedButton<String>(
+                            segments: [
+                              ButtonSegment(
+                                value: '',
+                                label: Text(tr.langSystem),
+                              ),
+                              ButtonSegment(
+                                value: 'ru',
+                                label: Text(tr.langRu),
+                              ),
+                              ButtonSegment(
+                                value: 'en',
+                                label: Text(tr.langEn),
+                              ),
+                            ],
+                            selected: {ctrl.localeOverride?.languageCode ?? ''},
+                            onSelectionChanged: (s) {
+                              final code = s.first;
+                              ctrl.setLocaleOverride(
+                                code.isEmpty ? null : Locale(code),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+
+                  // Notifications & Tray
+                  _SectionTitle(tr.settingsNotifications),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: Column(
+                      children: [
+                        SwitchListTile(
+                          secondary: const Icon(Icons.notifications_rounded),
+                          title: Text(tr.enableNotificationsTitle),
+                          value: ctrl.notificationsEnabled,
+                          onChanged: ctrl.setNotificationsEnabled,
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.volume_up_rounded),
+                          title: Text(tr.notificationSoundTitle),
+                          value: ctrl.notificationSound,
+                          onChanged: ctrl.setNotificationSound,
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.picture_in_picture_alt_rounded),
+                          title: Text(tr.minimizeToTrayTitle),
+                          value: ctrl.minimizeToTray,
+                          onChanged: ctrl.setMinimizeToTray,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+
+                  // Media & Cache
+                  _SectionTitle(tr.settingsMediaCache),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: Column(
+                      children: [
+                        SwitchListTile(
+                          secondary: const Icon(Icons.photo_rounded),
+                          title: Text(tr.autoDownloadPhotosTitle),
+                          value: ctrl.autoDownloadPhotos,
+                          onChanged: ctrl.setAutoDownloadPhotos,
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.videocam_rounded),
+                          title: Text(tr.autoDownloadVideosTitle),
+                          value: ctrl.autoDownloadVideos,
+                          onChanged: ctrl.setAutoDownloadVideos,
+                        ),
+                        ListTile(
+                          leading: const Icon(Icons.cleaning_services_rounded),
+                          title: Text(tr.mediaCacheSizeTitle),
+                          subtitle: Text(formatBytes(_mediaCacheBytes)),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (ctrl.dataDirPath != null)
+                                IconButton(
+                                  tooltip: tr.openFolderBtn,
+                                  onPressed: () => DesktopShell.openPathInFileManager(
+                                    p.join(ctrl.dataDirPath!, 'media'),
+                                  ),
+                                  icon: const Icon(Icons.folder_open_rounded),
+                                ),
+                              const SizedBox(width: 4),
+                              FilledButton.tonal(
+                                onPressed: _mediaCacheBytes > 0
+                                    ? () async {
+                                        await ctrl.clearMediaCache();
+                                        await _refreshCacheSize();
+                                        if (!context.mounted) return;
+                                        LiquidToast.show(
+                                          LiquidToast(
+                                            icon: Icons.check_circle_outline_rounded,
+                                            color: cs.primaryContainer,
+                                            ink: cs.onPrimaryContainer,
+                                            message: Text(tr.cacheClearedToast),
+                                          ),
+                                        );
+                                      }
+                                    : null,
+                                child: Text(tr.clearCacheBtn),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ),

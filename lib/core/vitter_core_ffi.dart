@@ -83,6 +83,15 @@ typedef _VitterTwoStrIntRetStrDart = Pointer<Utf8> Function(
   int limit,
 );
 
+typedef _VitterTwoStrRetStrNative = Pointer<Utf8> Function(
+  Pointer<Utf8> a,
+  Pointer<Utf8> b,
+);
+typedef _VitterTwoStrRetStrDart = Pointer<Utf8> Function(
+  Pointer<Utf8> a,
+  Pointer<Utf8> b,
+);
+
 typedef _VitterFreeStringNative = Void Function(Pointer<Utf8> ptr);
 typedef _VitterFreeStringDart = void Function(Pointer<Utf8> ptr);
 
@@ -159,6 +168,14 @@ class VitterCoreFfi {
             _VitterStrIntRetIntDart>(
           'vitter_set_chat_pinned',
         ),
+        _command = lib.lookupFunction<_VitterTwoStrRetIntNative,
+            _VitterTwoStrRetIntDart>(
+          'vitter_command',
+        ),
+        _query = lib.lookupFunction<_VitterTwoStrRetStrNative,
+            _VitterTwoStrRetStrDart>(
+          'vitter_query',
+        ),
         _freeString = lib.lookupFunction<_VitterFreeStringNative, _VitterFreeStringDart>(
           'vitter_free_string',
         );
@@ -186,6 +203,8 @@ class VitterCoreFfi {
   final _VitterTwoStrIntRetStrDart _searchMessages;
   final _VitterStrIntRetIntDart _setChatMuted;
   final _VitterStrIntRetIntDart _setChatPinned;
+  final _VitterTwoStrRetIntDart _command;
+  final _VitterTwoStrRetStrDart _query;
   final _VitterFreeStringDart _freeString;
 
   static String get _libFileName {
@@ -414,6 +433,35 @@ class VitterCoreFfi {
       return _setChatPinned(pCid, pinned ? 1 : 0);
     } finally {
       malloc.free(pCid);
+    }
+  }
+
+  int command(String action, Map<String, dynamic> payload) {
+    final pAct = action.toNativeUtf8();
+    final pJson = jsonEncode(payload).toNativeUtf8();
+    try {
+      return _command(pAct, pJson);
+    } finally {
+      malloc.free(pAct);
+      malloc.free(pJson);
+    }
+  }
+
+  List<Map<String, dynamic>> queryList(
+    String action,
+    Map<String, dynamic> payload,
+  ) {
+    final pAct = action.toNativeUtf8();
+    final pJson = jsonEncode(payload).toNativeUtf8();
+    try {
+      final raw = _consumeCString(_query(pAct, pJson));
+      if (raw == null || raw.isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    } finally {
+      malloc.free(pAct);
+      malloc.free(pJson);
     }
   }
 

@@ -77,10 +77,20 @@ class _MessengerPageState extends State<MessengerPage> {
         curMsgCount > _lastMsgCount &&
         !widget.controller.loadingMoreMessages;
 
+    final prevChatId = _lastChatId;
     _lastChatId = curChatId;
     _lastMsgCount = curMsgCount;
 
     if (switchedChat) {
+      if (prevChatId != null) {
+        widget.controller.setDraft(prevChatId, _msgCtrl.text);
+      }
+      final nextDraft =
+          curChatId != null ? widget.controller.draftFor(curChatId) : '';
+      if (_msgCtrl.text != nextDraft) {
+        _msgCtrl.text = nextDraft;
+        _msgCtrl.selection = TextSelection.collapsed(offset: nextDraft.length);
+      }
       _chatSearchOpen = false;
       _chatSearchCtrl.clear();
       _chatSearchResults = const [];
@@ -208,29 +218,56 @@ class _MessengerPageState extends State<MessengerPage> {
                         _buildSidebarHeader(theme, cs, tr),
                         Padding(
                           padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: TextField(
-                            controller: _searchCtrl,
-                            onChanged: ctrl.searchChats,
-                            decoration: InputDecoration(
-                              hintText: tr.searchChats,
-                              prefixIcon: const Icon(
-                                Icons.search_rounded,
-                                size: 20,
-                              ),
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              filled: true,
-                              fillColor: cs.surfaceContainerHigh,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(
-                                  ExpressiveShape.full,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _searchCtrl,
+                                  onChanged: ctrl.searchChats,
+                                  decoration: InputDecoration(
+                                    hintText: tr.searchChats,
+                                    prefixIcon: const Icon(
+                                      Icons.search_rounded,
+                                      size: 20,
+                                    ),
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 10,
+                                    ),
+                                    filled: true,
+                                    fillColor: cs.surfaceContainerHigh,
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(
+                                        ExpressiveShape.full,
+                                      ),
+                                      borderSide: BorderSide.none,
+                                    ),
+                                  ),
                                 ),
-                                borderSide: BorderSide.none,
                               ),
-                            ),
+                              const SizedBox(width: 6),
+                              IconButton(
+                                tooltip: tr.unreadFilterTooltip,
+                                isSelected: ctrl.unreadOnly,
+                                onPressed: () =>
+                                    ctrl.setUnreadOnly(!ctrl.unreadOnly),
+                                style: IconButton.styleFrom(
+                                  backgroundColor: ctrl.unreadOnly
+                                      ? cs.primaryContainer
+                                      : cs.surfaceContainerHigh,
+                                  foregroundColor: ctrl.unreadOnly
+                                      ? cs.onPrimaryContainer
+                                      : cs.onSurfaceVariant,
+                                ),
+                                icon: Icon(
+                                  ctrl.unreadOnly
+                                      ? Icons.mark_chat_unread_rounded
+                                      : Icons.mark_chat_unread_outlined,
+                                  size: 19,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                         _buildSidebarTabs(theme, cs, tr, ctrl),
@@ -863,27 +900,40 @@ class _MessengerPageState extends State<MessengerPage> {
                             Row(
                               children: [
                                 Expanded(
-                                  child: Text(
-                                    typing != null
-                                        ? tr.typingLabel(typing)
-                                        : (chat.lastMessage.isNotEmpty
-                                            ? chat.lastMessage
-                                            : (chat.isGroup &&
-                                                    chat.memberCount > 0
-                                                ? tr.participantsCount(
-                                                    chat.memberCount,
-                                                  )
-                                                : ' ')),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: typing != null
-                                          ? cs.primary
-                                          : cs.onSurfaceVariant,
-                                      fontStyle: typing != null
-                                          ? FontStyle.italic
-                                          : FontStyle.normal,
-                                    ),
+                                  child: Builder(
+                                    builder: (_) {
+                                      final draft =
+                                          widget.controller.draftFor(chat.id);
+                                      final hasDraft = draft.trim().isNotEmpty;
+                                      final previewText = typing != null
+                                          ? tr.typingLabel(typing)
+                                          : hasDraft
+                                              ? '${tr.draftPrefix}${draft.trim()}'
+                                              : (chat.lastMessage.isNotEmpty
+                                                  ? chat.lastMessage
+                                                  : (chat.isGroup &&
+                                                          chat.memberCount > 0
+                                                      ? tr.participantsCount(
+                                                          chat.memberCount,
+                                                        )
+                                                      : ' '));
+                                      return Text(
+                                        previewText,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodySmall
+                                            ?.copyWith(
+                                          color: typing != null
+                                              ? cs.primary
+                                              : (hasDraft
+                                                  ? cs.error
+                                                  : cs.onSurfaceVariant),
+                                          fontStyle: typing != null
+                                              ? FontStyle.italic
+                                              : FontStyle.normal,
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ),
                                 if (chat.unreadCount > 0) ...[
@@ -1405,7 +1455,13 @@ class _MessengerPageState extends State<MessengerPage> {
               Expanded(
                 child: TextField(
                   controller: _msgCtrl,
-                  onChanged: (_) => widget.controller.notifyTyping(),
+                  onChanged: (v) {
+                    final cid = widget.controller.selectedChatId;
+                    if (cid != null) {
+                      widget.controller.setDraft(cid, v);
+                    }
+                    widget.controller.notifyTyping();
+                  },
                   onSubmitted: (_) => _send(),
                   decoration: InputDecoration(
                     hintText: tr.messageHint,
