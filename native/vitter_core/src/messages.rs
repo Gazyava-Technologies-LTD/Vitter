@@ -865,6 +865,21 @@ pub fn sync_history_handshake_json(udid: &[u8; 20]) -> String {
     format!(r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#)
 }
 
+/// Builds the exact `RestoreHistoryManager::onMobileHandshake` JSON `Request` payload (`0x1404fc4d0`):
+/// sent immediately after the phone echoes back `Action: "Handshake"`, triggering the approval prompt on phone.
+pub fn sync_history_request_json(udid: &[u8; 20], from_token: Option<u64>) -> String {
+    let udid_hex = hex::encode(udid);
+    if let Some(tok) = from_token.filter(|&t| t > 1) {
+        format!(
+            r#"{{"Action":"Request","FromToken":"{tok}","MyNotes":true,"SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
+        )
+    } else {
+        format!(
+            r#"{{"Action":"Request","MyNotes":true,"SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
+        )
+    }
+}
+
 pub fn encode_sync_history_handshake(udid: &[u8; 20], seq: u32) -> Vec<u8> {
     let json = sync_history_handshake_json(udid);
     encode_sync_data_to_my_devices(udid, json.as_bytes(), 0, 1 | 4, seq, 0)
@@ -1675,6 +1690,22 @@ impl UpdatePublicGroupsMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_history_request_json_matches_viber_format() {
+        let udid = [0xABu8; 20];
+        let full = sync_history_request_json(&udid, None);
+        let v: serde_json::Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(v["Type"], "SyncHistory");
+        assert_eq!(v["Action"], "Request");
+        assert_eq!(v["MyNotes"], true);
+        assert_eq!(v["SecondaryID"], hex::encode(udid));
+        assert!(v.get("FromToken").is_none());
+
+        let inc = sync_history_request_json(&udid, Some(123456789));
+        let vi: serde_json::Value = serde_json::from_str(&inc).unwrap();
+        assert_eq!(vi["FromToken"], "123456789");
+    }
 
     #[test]
     fn secure_login_places_proto_ver_before_sys_type() {

@@ -131,6 +131,8 @@ struct SharedState {
     media_dir: PathBuf,
     e2ee_path: PathBuf,
     e2ee: E2eeState,
+    download_url: String,
+    last_sync_request_ts: u64,
 }
 
 impl SharedState {
@@ -194,6 +196,8 @@ impl VitterEngine {
             media_dir,
             e2ee_path,
             e2ee,
+            download_url: String::new(),
+            last_sync_request_ts: 0,
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -611,13 +615,13 @@ async fn run_engine_loop(
     }
 }
 
-async fn send_sync_history_handshake(
+async fn send_sync_history_json(
     shared: &Arc<Mutex<SharedState>>,
     sn: &mut SnConnection,
     active_udid: &[u8; 20],
+    json: &str,
 ) -> (bool, bool) {
     let seq = sn.alloc_seq();
-    let json = sync_history_handshake_json(active_udid);
     let encrypted_opt = shared.lock().ok().and_then(|mut s| {
         let res = s.e2ee.encrypt_sync_data(json.as_bytes());
         if res.is_some() {
@@ -643,13 +647,22 @@ async fn send_sync_history_handshake(
             .is_ok();
         (ok, true)
     } else {
-        let body = encode_sync_history_handshake(active_udid, seq);
+        let body = encode_sync_data_to_my_devices(active_udid, json.as_bytes(), 0, 1 | 4, seq, 0);
         let ok = sn
             .send_packet(OP_SYNC_DATA_TO_MY_DEVICES, seq, 0, &body)
             .await
             .is_ok();
         (ok, false)
     }
+}
+
+async fn send_sync_history_handshake(
+    shared: &Arc<Mutex<SharedState>>,
+    sn: &mut SnConnection,
+    active_udid: &[u8; 20],
+) -> (bool, bool) {
+    let json = sync_history_handshake_json(active_udid);
+    send_sync_history_json(shared, sn, active_udid, &json).await
 }
 
 async fn connect_authenticated(
@@ -699,6 +712,9 @@ async fn connect_authenticated(
     }
 
     if let Ok(mut s) = shared.lock() {
+        if !reply.download_url.is_empty() {
+            s.download_url = reply.download_url.clone();
+        }
         if !reply.member_id.is_empty() {
             s.status.member_id = reply.member_id.clone();
         }
@@ -1856,6 +1872,54 @@ async fn handle_incoming_packet(
 
             if msg_type == "SyncHistory" {
                 match action {
+                    "Handshake" => {
+                        // Phone echoed back Handshake -> send Action: "Request" (0x1404fc4d0)
+                        // which triggers the "Sync chat history?" approval prompt on the phone!
+                        let should_send = if let Ok(mut s) = shared.lock() {
+                            let now = now_unix_secs();
+                            if now.saturating_sub(s.last_sync_request_ts) >= 3 {
+                                s.last_sync_request_ts = now;
+                                s.push_event(CoreEvent::SyncProgress {
+                                    stage: "Approve chat history sync on your phone...".into(),
+                                    percent: 35,
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if should_send {
+                            let req_json = sync_history_request_json(active_udid, None);
+                            let (req_ok, req_enc) =
+                                send_sync_history_json(shared, sn, active_udid, &req_json).await;
+                            trace_log(
+                                shared,
+                                &format!("TX_SYNC_REQUEST_483: ok={req_ok} enc={req_enc}"),
+                            );
+                        }
+                    }
+                    "Reply" => {
+                        let st = json_val
+                            .as_ref()
+                            .and_then(|v| v.get("Status").and_then(|x| x.as_str()))
+                            .unwrap_or("");
+                        trace_log(shared, &format!("SYNC_HISTORY_REPLY: status={st}"));
+                        if let Ok(mut s) = shared.lock() {
+                            if st.eq_ignore_ascii_case("Accepted") || st == "1" {
+                                s.push_event(CoreEvent::SyncProgress {
+                                    stage: "Phone accepted sync, preparing history...".into(),
+                                    percent: 45,
+                                });
+                            } else {
+                                s.push_event(CoreEvent::SyncProgress {
+                                    stage: format!("Phone sync reply: {st}"),
+                                    percent: 100,
+                                });
+                            }
+                        }
+                    }
                     "Accepted" => {
                         if let Ok(mut s) = shared.lock() {
                             s.push_event(CoreEvent::SyncProgress {
@@ -1869,11 +1933,12 @@ async fn handle_incoming_packet(
                             .as_ref()
                             .and_then(|v| v.get("Progress").and_then(|x| x.as_u64()))
                             .unwrap_or(50)
-                            .clamp(45, 70) as u8;
+                            .clamp(0, 100);
+                        let ui_p = (45 + (p * 25) / 100).clamp(45, 70) as u8;
                         if let Ok(mut s) = shared.lock() {
                             s.push_event(CoreEvent::SyncProgress {
-                                stage: "Preparing chat history on phone...".into(),
-                                percent: p,
+                                stage: format!("Preparing chat history on phone ({p}%)..."),
+                                percent: ui_p,
                             });
                         }
                     }
@@ -1893,10 +1958,10 @@ async fn handle_incoming_packet(
                             });
                         }
                     }
-                    "Canceled" => {
+                    "Canceled" | "Error" => {
                         if let Ok(mut s) = shared.lock() {
                             s.push_event(CoreEvent::SyncProgress {
-                                stage: "History sync canceled on phone".into(),
+                                stage: format!("History sync {action}"),
                                 percent: 100,
                             });
                         }
@@ -1913,6 +1978,20 @@ async fn handle_incoming_packet(
                             .and_then(|v| v.get("DownloadEP").and_then(|x| x.as_str()))
                             .unwrap_or("")
                             .to_string();
+                        let dl_url_tpl = shared
+                            .lock()
+                            .ok()
+                            .map(|s| s.download_url.clone())
+                            .unwrap_or_default();
+                        trace_log(
+                            shared,
+                            &format!(
+                                "SYNC_HISTORY_COMPLETED: has_dl_id={} has_dl_ep={} has_tpl={}",
+                                !dl_id.is_empty(),
+                                !dl_ep.is_empty(),
+                                !dl_url_tpl.is_empty()
+                            ),
+                        );
                         if !dl_id.is_empty() {
                             if let Ok(mut s) = shared.lock() {
                                 s.push_event(CoreEvent::SyncProgress {
@@ -1920,7 +1999,12 @@ async fn handle_incoming_packet(
                                     percent: 75,
                                 });
                             }
-                            match web.download_history_archive(&dl_id, None).await {
+                            let tpl_opt = if dl_url_tpl.is_empty() {
+                                None
+                            } else {
+                                Some(dl_url_tpl.as_str())
+                            };
+                            match web.download_history_archive(&dl_id, tpl_opt, None).await {
                                 Ok(raw_bytes) => {
                                     let zip_bytes = if raw_bytes.starts_with(b"PK\x03\x04") {
                                         Ok(raw_bytes)

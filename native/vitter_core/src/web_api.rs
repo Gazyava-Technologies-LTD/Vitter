@@ -192,12 +192,24 @@ impl WebApiClient {
     pub async fn download_history_archive(
         &self,
         download_id: &str,
+        download_url_template: Option<&str>,
         bucket: Option<&str>,
     ) -> Result<Vec<u8>, WebApiError> {
         let mut urls = Vec::new();
         if download_id.starts_with("http://") || download_id.starts_with("https://") {
             urls.push(download_id.to_string());
         } else {
+            if let Some(tpl) = download_url_template.filter(|s| !s.is_empty()) {
+                if tpl.contains("%s") {
+                    urls.push(tpl.replace("%s", download_id));
+                } else if tpl.contains("%1") {
+                    urls.push(tpl.replace("%1", download_id));
+                } else if tpl.contains('?') {
+                    urls.push(format!("{tpl}&dlid={download_id}"));
+                } else {
+                    urls.push(format!("{tpl}?dlid={download_id}"));
+                }
+            }
             if let Some(b) = bucket.filter(|s| !s.is_empty()) {
                 urls.push(format!(
                     "https://share.cdn.viber.com/group_download?type={b}&id={download_id}&filetype=zip"
