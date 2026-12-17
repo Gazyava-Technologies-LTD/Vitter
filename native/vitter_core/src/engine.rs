@@ -807,10 +807,6 @@ async fn connect_authenticated(
             let _ = s.storage.save_account(&acc);
         }
         s.set_state("ready", true, "");
-        s.push_event(CoreEvent::SyncProgress {
-            stage: "Recovering groups & profile...".into(),
-            percent: 20,
-        });
     }
 
     // Send immediate KeepAlive probe; if server flags bit 6 (0x40) is set, send 292 ACK to unlock IM2 routing
@@ -1633,10 +1629,6 @@ async fn handle_incoming_packet(
                         }
                     }
                     let _ = s.storage.commit_transaction();
-                    s.push_event(CoreEvent::SyncProgress {
-                        stage: format!("Loaded {} groups", rep.groups.len()),
-                        percent: if group_ids_to_fetch.is_empty() { 100 } else { 70 },
-                    });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
                 for gid in group_ids_to_fetch {
@@ -1650,11 +1642,6 @@ async fn handle_incoming_packet(
                         )
                         .await;
                 }
-            } else if let Ok(mut s) = shared.lock() {
-                s.push_event(CoreEvent::SyncProgress {
-                    stage: "Synced".into(),
-                    percent: 100,
-                });
             }
             None
         }
@@ -1729,14 +1716,6 @@ async fn handle_incoming_packet(
                         }
                     }
                     let _ = s.storage.commit_transaction();
-                    s.push_event(CoreEvent::SyncProgress {
-                        stage: if rep.last && group_ids_to_fetch.is_empty() {
-                            "Synced".into()
-                        } else {
-                            format!("Loaded {} group chats", rep.groups.len())
-                        },
-                        percent: if rep.last && group_ids_to_fetch.is_empty() { 100 } else { 75 },
-                    });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
                 for gid in group_ids_to_fetch {
@@ -1750,11 +1729,6 @@ async fn handle_incoming_packet(
                         )
                         .await;
                 }
-            } else if let Ok(mut s) = shared.lock() {
-                s.push_event(CoreEvent::SyncProgress {
-                    stage: "Synced".into(),
-                    percent: 100,
-                });
             }
             None
         }
