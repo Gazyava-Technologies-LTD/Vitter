@@ -317,10 +317,17 @@ class ViberMessageContent extends StatelessWidget {
         break;
     }
 
-    // Body text (suppress synthetic placeholder labels when a dedicated card is rendered)
+    // Body text (suppress synthetic placeholders AND internal photo/video filenames or 32-char hex hashes)
     final hasDedicatedCard = message.mediaType != 0;
-    final showText = message.text.isNotEmpty &&
-        !(hasDedicatedCard && isSyntheticPlaceholder(message));
+    final isMediaKind = const {1, 3, 6, 11, 14}.contains(message.mediaType);
+    final trimmedText = message.text.trim();
+    final isInternalMediaName = isMediaKind &&
+        trimmedText.isNotEmpty &&
+        (trimmedText == extractFileName(message) ||
+            RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(trimmedText));
+    final showText = trimmedText.isNotEmpty &&
+        !(hasDedicatedCard && isSyntheticPlaceholder(message)) &&
+        !isInternalMediaName;
 
     if (showText) {
       children.add(

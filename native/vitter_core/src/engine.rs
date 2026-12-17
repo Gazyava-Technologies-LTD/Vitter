@@ -1052,11 +1052,11 @@ async fn handle_command(
             if download_id.is_empty() {
                 return false;
             }
-            let (media_dir, udid_hex_local, my_phone, media_meta) = shared
+            let (media_dir, udid_hex_local, my_phone, media_meta_ex) = shared
                 .lock()
                 .ok()
                 .map(|s| {
-                    let meta = s.storage.get_message_media_meta(&download_id);
+                    let meta = s.storage.get_message_media_meta_ex(&download_id);
                     (
                         s.media_dir.clone(),
                         hex::encode(*active_udid),
@@ -1066,8 +1066,8 @@ async fn handle_command(
                 })
                 .unwrap_or_default();
             let _ = std::fs::create_dir_all(&media_dir);
-            let (media_type, enc_params_hex) =
-                media_meta.unwrap_or((if is_photo { 1 } else { 0 }, String::new()));
+            let (media_type, enc_params_hex, chat_type) =
+                media_meta_ex.unwrap_or((if is_photo { 1 } else { 0 }, String::new(), 0));
             let safe_name: String = download_id
                 .chars()
                 .map(|c| {
@@ -1096,6 +1096,38 @@ async fn handle_command(
                         }
                     }
                     return false;
+                }
+            }
+            // Pure numeric IDs (e.g. `186743626283790857`) are legacy ObjectIDs that must be
+            // resolved to real `0-02-...` DownloadIDs via `CGetDownloadDetailsMsg` (OP 528).
+            if download_id.len() >= 10 && download_id.bytes().all(|b| b.is_ascii_digit()) {
+                if let (Ok(obj_id), Some(sn)) = (download_id.parse::<u64>(), conn.as_mut()) {
+                    let seq = sn.alloc_seq();
+                    let group_type = match chat_type {
+                        1 => 1,
+                        2 => 2,
+                        4 => 5,
+                        _ => 0,
+                    };
+                    let body = encode_get_download_details(
+                        seq,
+                        &[MediaObjectRequest {
+                            object_id: obj_id,
+                            media_type: media_type.max(1),
+                            group_type,
+                        }],
+                    );
+                    let ok = sn
+                        .send_packet(OP_GET_DOWNLOAD_DETAILS, seq, 0, &body)
+                        .await
+                        .is_ok();
+                    trace_log(
+                        shared,
+                        &format!("TX 528: obj={obj_id} mt={media_type} gt={group_type} ok={ok}"),
+                    );
+                    if ok {
+                        return false;
+                    }
                 }
             }
             let bucket_opt = if bucket.is_empty() {
@@ -2742,6 +2774,126 @@ async fn handle_incoming_packet(
                     }
                     let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // GetDownloadDetailsReply (529) — resolves numeric ObjectID -> real 0-02-... DownloadID
+        OP_GET_DOWNLOAD_DETAILS_REPLY => {
+            if let Ok(rep) = GetDownloadDetailsReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!("DECODE 529: status={} items={}", rep.status, rep.items.len()),
+                );
+                let (media_dir, udid_hex_local, my_phone) = shared
+                    .lock()
+                    .ok()
+                    .map(|s| {
+                        (
+                            s.media_dir.clone(),
+                            hex::encode(*active_udid),
+                            s.status.phone_number.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let _ = std::fs::create_dir_all(&media_dir);
+                for it in rep.items {
+                    let obj_str = it.object_id.to_string();
+                    if rep.status != 0 || it.download_id.is_empty() {
+                        if let Ok(mut s) = shared.lock() {
+                            s.push_event(CoreEvent::MediaDownloadFailed {
+                                download_id: obj_str,
+                            });
+                        }
+                        continue;
+                    }
+                    let (media_type, enc_params_hex) = shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            let meta = s.storage.get_message_media_meta(&obj_str);
+                            let _ = s.storage.update_resolved_download_id(
+                                &obj_str,
+                                &it.download_id,
+                                &it.bucket_name,
+                            );
+                            meta
+                        })
+                        .unwrap_or((1, String::new()));
+                    let is_photo = media_type == 1;
+                    let bucket_opt = if it.bucket_name.is_empty() {
+                        None
+                    } else {
+                        Some(it.bucket_name.as_str())
+                    };
+                    let dl_seq = sn.alloc_seq();
+                    match web
+                        .download_viber_media(
+                            &it.download_id,
+                            &udid_hex_local,
+                            &my_phone,
+                            current_system_type(),
+                            dl_seq,
+                            media_type,
+                            bucket_opt,
+                            is_photo,
+                        )
+                        .await
+                    {
+                        Ok(raw_bytes) => {
+                            let final_bytes = if is_known_media_magic(&raw_bytes) {
+                                raw_bytes
+                            } else if let Some((key, tag)) = parse_enc_params_hex(&enc_params_hex) {
+                                decrypt_viber_file(&key, &raw_bytes, &tag).unwrap_or(raw_bytes)
+                            } else {
+                                raw_bytes
+                            };
+                            let ext = detect_media_extension(&final_bytes, media_type, is_photo);
+                            let safe_name: String = it
+                                .download_id
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let target_path = media_dir.join(format!("{safe_name}.{ext}"));
+                            if std::fs::write(&target_path, &final_bytes).is_ok() {
+                                let p_str = target_path.to_string_lossy().into_owned();
+                                if let Ok(mut s) = shared.lock() {
+                                    let _ = s
+                                        .storage
+                                        .update_media_local_path(&it.download_id, &p_str);
+                                    s.push_event(CoreEvent::MediaDownloaded {
+                                        download_id: obj_str,
+                                        local_path: p_str.clone(),
+                                    });
+                                    s.push_event(CoreEvent::MediaDownloaded {
+                                        download_id: it.download_id,
+                                        local_path: p_str,
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            trace_log(
+                                shared,
+                                &format!("MEDIA_DL_529_ERR: mt={media_type} err={e}"),
+                            );
+                            if let Ok(mut s) = shared.lock() {
+                                s.push_event(CoreEvent::MediaDownloadFailed {
+                                    download_id: obj_str,
+                                });
+                                s.push_event(CoreEvent::MediaDownloadFailed {
+                                    download_id: it.download_id,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             None

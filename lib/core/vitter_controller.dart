@@ -515,7 +515,8 @@ class VitterController extends ChangeNotifier {
         if (contact.avatarDownloadId.isNotEmpty &&
             contact.avatarPath.isEmpty &&
             avQueued < 16 &&
-            !_requestedMediaDownloads.contains(contact.avatarDownloadId)) {
+            !_requestedMediaDownloads.contains(contact.avatarDownloadId) &&
+            !_failedMediaDownloads.contains(contact.avatarDownloadId)) {
           _requestedMediaDownloads.add(contact.avatarDownloadId);
           avQueued++;
           ffi.downloadMedia(contact.avatarDownloadId, isPhoto: true);
@@ -586,7 +587,8 @@ class VitterController extends ChangeNotifier {
       if (avatarDlId.isNotEmpty &&
           avatarPath.isEmpty &&
           avatarRequestsQueued < 24 &&
-          !_requestedMediaDownloads.contains(avatarDlId)) {
+          !_requestedMediaDownloads.contains(avatarDlId) &&
+          !_failedMediaDownloads.contains(avatarDlId)) {
         _requestedMediaDownloads.add(avatarDlId);
         avatarRequestsQueued++;
         ffi.downloadMedia(avatarDlId, isPhoto: true);
@@ -647,7 +649,8 @@ class VitterController extends ChangeNotifier {
       final avPath = m['avatar_local_path'] as String? ?? '';
       if (avDlId.isNotEmpty &&
           avPath.isEmpty &&
-          !_requestedMediaDownloads.contains(avDlId)) {
+          !_requestedMediaDownloads.contains(avDlId) &&
+          !_failedMediaDownloads.contains(avDlId)) {
         _requestedMediaDownloads.add(avDlId);
         ffi.downloadMedia(avDlId, isPhoto: true);
       }
@@ -709,11 +712,12 @@ class VitterController extends ChangeNotifier {
         }
       }
 
-      // Auto-download photos when a chat is opened; videos/files download on user tap to save bandwidth.
+      // Auto-download photos when a chat is opened; skip already-failed/expired downloads so UI never blinks.
       if (mediaType == 1 &&
           downloadId.isNotEmpty &&
           localPath.isEmpty &&
-          !_requestedMediaDownloads.contains(downloadId)) {
+          !_requestedMediaDownloads.contains(downloadId) &&
+          !_failedMediaDownloads.contains(downloadId)) {
         _requestedMediaDownloads.add(downloadId);
         _ffi?.downloadMedia(
           downloadId,

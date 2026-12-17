@@ -173,7 +173,10 @@ fn save_thumbnail(media_dir: Option<&Path>, token: u64, thumb: &[u8]) -> String 
     }
 }
 
-fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<String>) {
+fn extract_msg_info_text_and_sender(
+    msg_info: &str,
+    media_type: u8,
+) -> (Option<String>, Option<String>) {
     if msg_info.trim().is_empty() {
         return (None, None);
     }
@@ -190,15 +193,22 @@ fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<S
         .or_else(|| val.get("PAInfo"))
         .or_else(|| val.get("pa_info"));
 
-    let text = file_info
-        .and_then(|f| {
-            f.get("FileName")
-                .or_else(|| f.get("fileName"))
-                .or_else(|| f.get("file_name"))
-        })
-        .or_else(|| val.get("FileName"))
-        .or_else(|| val.get("fileName"))
-        .or_else(|| val.get("file_name"))
+    // Only extract `fileInfo.FileName` as visible body for FILE (10), never for Photo/Video/GIF/VideoNote.
+    let file_name_candidate = if media_type == 10 {
+        file_info
+            .and_then(|f| {
+                f.get("FileName")
+                    .or_else(|| f.get("fileName"))
+                    .or_else(|| f.get("file_name"))
+            })
+            .or_else(|| val.get("FileName"))
+            .or_else(|| val.get("fileName"))
+            .or_else(|| val.get("file_name"))
+    } else {
+        None
+    };
+
+    let text = file_name_candidate
         .or_else(|| {
             poll_obj.and_then(|p| {
                 p.get("question")
@@ -285,9 +295,9 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
     let flags = r.read_u32_or_default();
     let seq = r.read_u32_or_default();
 
-    // D2 (0x141079b20): Location(lat: i32, lon: i32), MediaType(u8)
-    let lat = r.read_i32_or_default();
+    // D2 (0x141079b20): Location(lon: i32, lat: i32), MediaType(u8) — Viber wire order is longitude FIRST!
     let lon = r.read_i32_or_default();
+    let lat = r.read_i32_or_default();
     let media_type = r.read_u8_or_default();
 
     // D3 (0x1410798a0): BucketName(String), DownloadID(String)
@@ -365,9 +375,9 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
     let sender_mid = clean_identifier(r.read_string_or_default());
     let _server_time = r.read_u64_or_default();
 
-    // G3 (0x1410799d0): Location(lat: i32, lon: i32), MediaType(u8)
-    let lat = r.read_i32_or_default();
+    // G3 (0x1410799d0): Location(lon: i32, lat: i32), MediaType(u8) — Viber wire order is longitude FIRST!
     let lon = r.read_i32_or_default();
+    let lat = r.read_i32_or_default();
     let media_type = r.read_u8_or_default();
 
     // G4 (0x141079770): BucketName(String), DownloadID(String)
@@ -522,7 +532,8 @@ pub fn import_history_zip(
                         }
                         let chat_id = format!("peer:{peer}");
                         let is_outgoing = (m.flags & FLAG_OUTGOING_MASK) != 0;
-                        let (info_text, info_sender) = extract_msg_info_text_and_sender(&m.msg_info);
+                        let (info_text, info_sender) =
+                            extract_msg_info_text_and_sender(&m.msg_info, m.media_type);
                         let display_name = resolve_cached(
                             &mut name_cache,
                             &peer,
@@ -622,7 +633,8 @@ pub fn import_history_zip(
                     } else {
                         m.sender_mid.clone()
                     };
-                    let (info_text, info_sender) = extract_msg_info_text_and_sender(&m.msg_info);
+                    let (info_text, info_sender) =
+                        extract_msg_info_text_and_sender(&m.msg_info, m.media_type);
                     let sender_name = if is_outgoing {
                         "You".to_string()
                     } else {

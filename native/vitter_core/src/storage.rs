@@ -219,7 +219,39 @@ impl Storage {
         );
         let storage = Self { conn };
         let _ = storage.backfill_chat_types();
+        let _ = storage.run_one_time_data_fixes();
         Ok(storage)
+    }
+
+    fn run_one_time_data_fixes(&self) -> Result<(), StorageError> {
+        // 1. Viber wire Location is (longitude, latitude); swap any previously imported (lon, lat) rows once.
+        if self.get_meta("location_lonlat_fix_v1").as_deref() != Some("1") {
+            let _ = self.conn.execute(
+                "UPDATE messages SET lat = lon, lon = lat WHERE lat != 0 OR lon != 0",
+                [],
+            );
+            let _ = self.set_meta("location_lonlat_fix_v1", "1");
+        }
+        // 2. Clear auto-extracted internal filenames from photo/video body (keep real user captions).
+        if self.get_meta("clean_media_filename_body_v1").as_deref() != Some("1") {
+            let _ = self.conn.execute(
+                r#"
+                UPDATE messages
+                SET body = ''
+                WHERE media_type IN (1, 3, 6, 11, 14)
+                  AND body != ''
+                  AND msg_info != ''
+                  AND (
+                      body = COALESCE(json_extract(msg_info, '$.fileInfo.FileName'), '')
+                      OR body = COALESCE(json_extract(msg_info, '$.FileInfo.FileName'), '')
+                      OR body = COALESCE(json_extract(msg_info, '$.file_name'), '')
+                  )
+                "#,
+                [],
+            );
+            let _ = self.set_meta("clean_media_filename_body_v1", "1");
+        }
+        Ok(())
     }
 
     pub fn get_meta(&self, key: &str) -> Option<String> {
@@ -636,6 +668,37 @@ impl Storage {
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn get_message_media_meta_ex(&self, download_id: &str) -> Option<(u8, String, u8)> {
+        self.conn
+            .query_row(
+                "SELECT m.media_type, m.enc_params_hex, COALESCE(c.chat_type, 0) FROM messages m LEFT JOIN chats c ON c.id = m.chat_id WHERE m.download_id = ?1 LIMIT 1",
+                params![download_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u8,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u8,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn update_resolved_download_id(
+        &self,
+        old_object_id: &str,
+        new_download_id: &str,
+        bucket: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET download_id = ?2, bucket = CASE WHEN ?3 != '' THEN ?3 ELSE bucket END WHERE download_id = ?1",
+            params![old_object_id, new_download_id, bucket],
+        )?;
+        Ok(())
     }
 
     pub fn update_media_local_path(&self, download_id: &str, local_path: &str) -> Result<(), StorageError> {

@@ -1863,6 +1863,68 @@ impl UpdatePublicGroupsMsg {
     }
 }
 
+/// `CGetDownloadDetailsMsg` (opcode 528 / `0x210`, `0x1411b1df0`):
+/// Resolves legacy/numeric `ObjectID`s (`u64`) into real `0-02-...` `DownloadID`s + `BucketName`.
+#[derive(Debug, Clone)]
+pub struct MediaObjectRequest {
+    pub object_id: u64,
+    pub media_type: u8,
+    pub group_type: u8,
+}
+
+pub fn encode_get_download_details(seq: u32, items: &[MediaObjectRequest]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u32(seq);
+    w.write_u16(items.len().min(u16::MAX as usize) as u16);
+    for it in items.iter().take(u16::MAX as usize) {
+        w.write_u64(it.object_id);
+        w.write_u8(it.media_type);
+        w.write_u8(it.group_type);
+    }
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadDetailsItem {
+    pub object_id: u64,
+    pub download_id: String,
+    pub bucket_name: String,
+}
+
+/// `CGetDownloadDetailsReplyMsg` (opcode 529 / `0x211`, `0x1411e2800`).
+#[derive(Debug, Clone)]
+pub struct GetDownloadDetailsReplyMsg {
+    pub seq: u32,
+    pub status: u32,
+    pub items: Vec<DownloadDetailsItem>,
+}
+
+impl GetDownloadDetailsReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let seq = r.read_u32()?;
+        let status = r.read_u32_or_default();
+        let count = r.read_u16_or_default() as usize;
+        let mut items = Vec::with_capacity(count.min(256));
+        for _ in 0..count.min(512) {
+            if r.is_eof() {
+                break;
+            }
+            let object_id = r.read_u64_or_default();
+            let download_id = r.read_string_or_default();
+            let bucket_name = r.read_string_or_default();
+            if object_id > 0 {
+                items.push(DownloadDetailsItem {
+                    object_id,
+                    download_id,
+                    bucket_name,
+                });
+            }
+        }
+        Ok(Self { seq, status, items })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1983,5 +2045,31 @@ mod tests {
         assert_eq!(u64::from_le_bytes(ack[0..8].try_into().unwrap()), 123);
         assert_eq!(u64::from_le_bytes(ack[8..16].try_into().unwrap()), 456);
         assert_eq!(u16::from_le_bytes(ack[16..18].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn get_download_details_roundtrip_wire_layout() {
+        let req = encode_get_download_details(
+            42,
+            &[MediaObjectRequest {
+                object_id: 186_743_626_283_790_857,
+                media_type: 1,
+                group_type: 0,
+            }],
+        );
+        assert_eq!(req.len(), 4 + 2 + 8 + 1 + 1);
+        let mut w = Writer::new();
+        w.write_u32(42);
+        w.write_u32(0);
+        w.write_u16(1);
+        w.write_u64(186_743_626_283_790_857);
+        w.write_string("0-02-05-abcdef");
+        w.write_string("");
+        let rep = GetDownloadDetailsReplyMsg::decode(&w.into_bytes()).expect("decode 529");
+        assert_eq!(rep.seq, 42);
+        assert_eq!(rep.status, 0);
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.items[0].object_id, 186_743_626_283_790_857);
+        assert_eq!(rep.items[0].download_id, "0-02-05-abcdef");
     }
 }
