@@ -40,6 +40,8 @@ pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
 pub const OP_UPDATE_PUBLIC_GROUPS: u16 = 217;
 pub const OP_GET_PUBLIC_GROUP_INFO: u16 = 226;
 pub const OP_GET_PUBLIC_GROUP_INFO_REPLY: u16 = 227;
+pub const OP_SECURE_SECRET_SYNC_IND: u16 = 291;
+pub const OP_SECURE_SECRET_SYNC_ACK: u16 = 292;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS: u16 = 301;
@@ -756,27 +758,32 @@ pub struct PublicGroupInfoReplyMsg {
 }
 
 impl PublicGroupInfoReplyMsg {
+    /// Decodes `CGetPublicGroupInfoReplyMsg` (opcode 227, `sub_1411C83A0` -> `sub_1412BA090` +
+    /// `PublicGroupUserInfo` `sub_1412B8E60`).
     pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(body);
         let _udid = r.read_fixed::<20>()?;
         let group_id = r.read_u64()?;
         let group_type = r.read_u8_or_default();
-        // Best-effort scan for GroupAttributes (GroupName, URI, IconDownloadID) after Members
+        // Members: ArrayU16<PublicGroupUserInfo>
         let mcount = r.read_u16_or_default() as usize;
         for _ in 0..mcount.min(4096) {
             if r.is_eof() {
                 break;
             }
             let _phone = r.read_string_or_default();
+            let _enc_phone = r.read_string_or_default();
             let _name = r.read_string_or_default();
             let _dlid = r.read_string_or_default();
-            let _role = r.read_u32_or_default();
+            let _role = r.read_u8_or_default();
         }
         let _group_role = r.read_u8_or_default();
         let watchers_count = r.read_u32_or_default();
-        let _rev = r.read_u32_or_default();
+        let _message_id = r.read_u32_or_default();
+        let _status = r.read_u8_or_default();
         let seq = r.read_u32_or_default();
         let _flags = r.read_u8_or_default();
+        // GroupAttributes: GroupName, GroupUri, IconDownloadID, ...
         let group_name = r.read_string_or_default();
         let _uri = r.read_string_or_default();
         let icon_download_id = r.read_string_or_default();
@@ -848,13 +855,21 @@ pub fn encode_sync_data_to_my_devices(
 }
 
 /// Builds the exact `RestoreHistoryManager::restoreFromPrimary` JSON handshake payload
-/// (`sub_1404FEB9C` -> `sub_1404FCE50`).
+/// (`sub_1404FEB9C` -> `sub_1404FCE50`, `sync_flags = 1 | 4` for plaintext when no E2EE ratchet exists, `0x1410c84c9`).
 pub fn encode_sync_history_handshake(udid: &[u8; 20], seq: u32) -> Vec<u8> {
     let udid_hex = hex::encode(udid);
     let json = format!(
         r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
     );
-    encode_sync_data_to_my_devices(udid, json.as_bytes(), 0, 1, seq, 0)
+    encode_sync_data_to_my_devices(udid, json.as_bytes(), 0, 1 | 4, seq, 0)
+}
+
+/// `CSyncDataFromMyOtherDeviceAckMsg` (opcode 486, `struct 0x1458cb1f4`: `UDID(20B) + Token(u64)`).
+pub fn encode_sync_data_from_other_device_ack(udid: &[u8; 20], token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(token);
+    w.into_bytes()
 }
 
 pub fn encode_sync_conversation(
@@ -919,7 +934,7 @@ impl GroupInfoReplyMsg {
         let mut r = Reader::new(body);
         let _udid = r.read_fixed::<20>()?;
         let group_id = r.read_u64()?;
-        let group_name = r.read_string_or_default();
+        let mut group_name = r.read_string_or_default();
 
         // Members: ArrayU16<MemberStruct(PhoneNumber, ClientName, DownloadID)>
         let mut members = Vec::new();
@@ -945,7 +960,10 @@ impl GroupInfoReplyMsg {
         // GroupAttributes (11 fields)
         let mut icon_download_id = String::new();
         if !r.is_eof() {
-            let _attr_name = r.read_string_or_default();
+            let attr_name = r.read_string_or_default();
+            if group_name.is_empty() && !attr_name.is_empty() {
+                group_name = attr_name;
+            }
             let _attr_uri = r.read_string_or_default();
             icon_download_id = r.read_string_or_default();
             let _bg = r.read_string_or_default();
@@ -1111,25 +1129,40 @@ impl RecoverGroupChatsReplyMsg {
         let chunk_seq = r.read_u8_or_default();
         let last = r.read_i8_or_default() != 0;
 
-        // Users: Map<MID: String, Struct(PhoneNumber, ClientName, DownloadID)>
+        // Users: Map<MID: String, ChatUserInfo (`sub_141362D90` / `sub_1411E24A0`)>
+        // ChatUserInfo = MID, VID, PhoneNumber, ClientName, DownloadID, EncryptedPhoneNumber,
+        //                GroupRole(u8), ExtraMap(u16 + (String, String)*)
         let mut users = Vec::new();
         let ucount = r.read_u16_or_default() as usize;
         for _ in 0..ucount.min(4096) {
             if r.is_eof() {
                 break;
             }
-            let mid = r.read_string_or_default();
+            let key_mid = r.read_string_or_default();
+            let val_mid = r.read_string_or_default();
+            let _vid = r.read_string_or_default();
             let phone = r.read_string_or_default();
             let name = r.read_string_or_default();
             let dlid = r.read_string_or_default();
-            if !mid.is_empty() || !phone.is_empty() || !name.is_empty() {
+            let _enc_phone = r.read_string_or_default();
+            let role = r.read_u8_or_default() as u32;
+            let extra_cnt = r.read_u16_or_default() as usize;
+            for _ in 0..extra_cnt.min(256) {
+                if r.is_eof() {
+                    break;
+                }
+                let _k = r.read_string_or_default();
+                let _v = r.read_string_or_default();
+            }
+            let effective_mid = if !key_mid.is_empty() { key_mid } else { val_mid };
+            if !effective_mid.is_empty() || !phone.is_empty() || !name.is_empty() {
                 users.push((
-                    mid,
+                    effective_mid,
                     GroupMemberInfo {
                         phone_number: phone,
                         client_name: name,
                         download_id: dlid,
-                        role: 0,
+                        role,
                     },
                 ));
             }

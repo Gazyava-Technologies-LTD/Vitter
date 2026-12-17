@@ -507,7 +507,7 @@ async fn run_engine_loop(
                                 sn,
                                 &active_udid,
                                 &mut pending_qr,
-                                hdr.opcode,
+                                &hdr,
                                 &body,
                             ).await;
                             if let Some((new_udid, new_key)) = should_reconnect {
@@ -651,30 +651,23 @@ async fn connect_authenticated(
         });
     }
 
-    // Send immediate KeepAlive probe + initial group/profile recovery
+    // Send immediate KeepAlive probe; if server flags bit 6 (0x40) is set, send 292 ACK to unlock IM2 routing
     let seq_ka = sn.alloc_seq();
     let r_ka = sn.send_packet(OP_KEEP_ALIVE, seq_ka, 0, &encode_keep_alive()).await;
-    let seq_g1 = sn.alloc_seq();
-    let r1 = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
-    let seq_g2 = sn.alloc_seq();
-    let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(udid)).await;
-    let seq_g3 = sn.alloc_seq();
-    let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq_g3, 0, &encode_recover_public_accounts(udid)).await;
-    let seq_p = sn.alloc_seq();
-    let r4 = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
-    let seq_ct = sn.alloc_seq();
-    let r_ct = sn.send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes()).await;
+    let mut r_292 = false;
+    if (reply.flags & 0x40) != 0 {
+        let mut ack = Vec::with_capacity(9);
+        ack.extend_from_slice(&0u64.to_le_bytes());
+        ack.push(1u8);
+        let seq_292 = sn.alloc_seq();
+        r_292 = sn
+            .send_packet(OP_SECURE_SECRET_SYNC_ACK, seq_292, 0, &ack)
+            .await
+            .is_ok();
+    }
     trace_log(
         shared,
-        &format!(
-            "TX_INIT: ka={} 184={} 449={} 451={} 728={} 834={}",
-            r_ka.is_ok(),
-            r1.is_ok(),
-            r2.is_ok(),
-            r3.is_ok(),
-            r4.is_ok(),
-            r_ct.is_ok()
-        ),
+        &format!("TX_INIT: cid={} ka={} seq_ka={} tx292={}", sn.cid, r_ka.is_ok(), seq_ka, r_292),
     );
 
     let ka = if reply.keep_alive_interval > 0 {
@@ -957,10 +950,21 @@ async fn handle_incoming_packet(
     sn: &mut SnConnection,
     active_udid: &[u8; 20],
     pending_qr: &mut Option<(QrKeyPair, [u8; 20], String)>,
-    opcode: u16,
+    hdr: &crate::codec::PacketHeader,
     body: &[u8],
 ) -> Option<([u8; 20], [u8; 32])> {
-    trace_log(shared, &format!("RX opcode={opcode} len={}", body.len()));
+    let opcode = hdr.opcode;
+    trace_log(
+        shared,
+        &format!(
+            "RX op={opcode} len={} cid={} src=0x{:x} seq={} flags={}",
+            body.len(),
+            hdr.cid,
+            hdr.magic,
+            hdr.seq,
+            hdr.flags
+        ),
+    );
     match opcode {
         OP_KEEP_ALIVE_REPLY => None,
 
@@ -1464,12 +1468,38 @@ async fn handle_incoming_packet(
             if let Ok(info) = GroupInfoReplyMsg::decode(body) {
                 let chat_id = format!("group:{}", info.group_id);
                 if let Ok(mut s) = shared.lock() {
+                    let resolved_name = if !info.group_name.trim().is_empty() {
+                        info.group_name
+                    } else {
+                        let names: Vec<String> = info
+                            .members
+                            .iter()
+                            .filter_map(|m| {
+                                let n = if !m.client_name.trim().is_empty() {
+                                    m.client_name.trim().to_string()
+                                } else {
+                                    s.storage.resolve_display_name(&m.phone_number, "")
+                                };
+                                if n.is_empty() || n == "Unknown" {
+                                    None
+                                } else {
+                                    Some(n)
+                                }
+                            })
+                            .take(3)
+                            .collect();
+                        if names.is_empty() {
+                            format!("Group #{}", info.group_id)
+                        } else {
+                            names.join(", ")
+                        }
+                    };
                     let _ = s.storage.upsert_chat(&ChatRecord {
                         id: chat_id.clone(),
                         is_group: true,
                         group_id: info.group_id,
                         peer_number: String::new(),
-                        name: info.group_name,
+                        name: resolved_name,
                         avatar_download_id: info.icon_download_id,
                         avatar_local_path: String::new(),
                         last_message_text: String::new(),
@@ -1508,39 +1538,114 @@ async fn handle_incoming_packet(
             None
         }
 
-        // ShareSecureMessagePrekeysRequest (319) — server asks desktop to upload E2EE prekeys (301)
+        // SecureSecretSyncInd (291) -> persist raw blob locally (never logged) & ACK with 292 (`0x124`)
+        OP_SECURE_SECRET_SYNC_IND => {
+            if body.len() >= 28 {
+                let mut r = crate::codec::Reader::new(body);
+                let udid = r.read_fixed::<20>().unwrap_or([0u8; 20]);
+                let token = r.read_u64_or_default();
+                let blob = &body[28..];
+                if let Ok(s) = shared.lock() {
+                    if let Some(dir) = s.media_dir.parent() {
+                        let _ = std::fs::write(dir.join("secret_sync_291.bin"), blob);
+                    }
+                }
+                let mut ack = Vec::with_capacity(9);
+                ack.extend_from_slice(&token.to_le_bytes());
+                ack.push(1u8);
+                let seq = sn.alloc_seq();
+                let res = sn.send_packet(OP_SECURE_SECRET_SYNC_ACK, seq, 0, &ack).await;
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 291: token={token} blob_len={} udid_match={} -> TX 292 ok={}",
+                        blob.len(),
+                        udid == *active_udid,
+                        res.is_ok()
+                    ),
+                );
+            }
+            None
+        }
+
+        // ShareSecureMessagePrekeysRequest (319) — diagnostic: pause TX 301 to isolate IM2 replies
         OP_SHARE_PREKEYS_REQUEST => {
             let mut r = crate::codec::Reader::new(body);
-            let token = r.read_u64_or_default();
+            let _token = r.read_u64_or_default();
             let req_count = r.read_u32_or_default();
-            let count = (req_count as usize).clamp(1, 50);
-            let mut prekeys = Vec::with_capacity(count);
-            for _ in 0..count {
-                let k1 = QrKeyPair::generate().public_bytes();
-                let k2 = QrKeyPair::generate().public_bytes();
-                let mut pair = [0u8; 64];
-                pair[..32].copy_from_slice(&k1);
-                pair[32..].copy_from_slice(&k2);
-                prekeys.push(pair);
-            }
-            let seq = sn.alloc_seq();
-            let tx_res = sn
-                .send_packet(OP_SHARE_PREKEYS, seq, 0, &encode_share_prekeys(token, &prekeys))
-                .await;
+            trace_log(
+                shared,
+                &format!("DECODE 319: req_count={req_count} (TX 301 paused for isolation)"),
+            );
+            None
+        }
+
+        // SyncDataToMyDevicesReply (484, struct 0x1458c412c: Status(u8), Seq(u32), Token(u64))
+        OP_SYNC_DATA_TO_MY_DEVICES_REPLY_1 => {
+            let mut r = crate::codec::Reader::new(body);
+            let status = r.read_u8_or_default();
+            let seq = r.read_u32_or_default();
+            let token = r.read_u64_or_default();
+            trace_log(
+                shared,
+                &format!("DECODE 484: status={status} seq={seq} token={token}"),
+            );
+            None
+        }
+
+        // SyncDataFromMyOtherDevice (485)
+        OP_SYNC_DATA_TO_MY_DEVICES_REPLY_2 => {
+            let mut r = crate::codec::Reader::new(body);
+            let _udid = r.read_fixed::<20>().unwrap_or([0u8; 20]);
+            let enc_len = r.read_u32_or_default() as usize;
+            let enc_bytes = r.read_exact(enc_len.min(r.remaining())).unwrap_or(&[]);
+            let _tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+            // Ratchet: 4+4+32+16 = 56 bytes
+            let _ = r.skip(56.min(r.remaining()));
+            let from_cid = r.read_u32_or_default();
+            let op_code = r.read_u16_or_default();
+            let token = r.read_u64_or_default();
+            let sync_flags = r.read_u64_or_default();
+            let dl_id = r.read_string_or_default();
+            let action = if (sync_flags & 4) != 0 || enc_bytes.starts_with(b"{") {
+                serde_json::from_slice::<serde_json::Value>(enc_bytes)
+                    .ok()
+                    .and_then(|v| v.get("Action").and_then(|a| a.as_str()).map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             trace_log(
                 shared,
                 &format!(
-                    "DECODE 319: req_count={req_count} -> TX 301 count={count} ok={}",
-                    tx_res.is_ok()
+                    "DECODE 485: enc_len={enc_len} from_cid={from_cid} op={op_code} token={token} flags={sync_flags} has_dl={} action={action}",
+                    !dl_id.is_empty()
                 ),
             );
+            let ack_seq = sn.alloc_seq();
+            let _ = sn
+                .send_packet(
+                    OP_SYNC_DATA_TO_MY_DEVICES_REPLY_3,
+                    ack_seq,
+                    0,
+                    &encode_sync_data_from_other_device_ack(active_udid, token),
+                )
+                .await;
             None
         }
 
         // GetRecentMessagesReply (134) — signals end of offline queue
         OP_GET_RECENT_MESSAGES_REPLY => {
             let status = body.get(20).copied().unwrap_or(0);
-            trace_log(shared, &format!("DECODE 134: status={status}"));
+            trace_log(shared, &format!("DECODE 134: status={status} sn_cid={}", sn.cid));
+            let seq_ct = sn.alloc_seq();
+            let r_ct = sn
+                .send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes())
+                .await;
+            let seq_bt = sn.alloc_seq();
+            let r_bt = sn.send_packet(175, seq_bt, 0, active_udid).await;
+            let seq_bm = sn.alloc_seq();
+            let r_bm = sn.send_packet(544, seq_bm, 0, active_udid).await;
             let seq_g2 = sn.alloc_seq();
             let r_g2 = sn
                 .send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(active_udid))
@@ -1558,18 +1663,16 @@ async fn handle_incoming_packet(
                     &encode_sync_history_handshake(active_udid, seq_hs),
                 )
                 .await;
-            let seq_ct = sn.alloc_seq();
-            let r_ct = sn
-                .send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes())
-                .await;
             trace_log(
                 shared,
                 &format!(
-                    "TX_POST134: 449={} 184={} 483={} 834={}",
+                    "TX_POST134: 834={} 175={} 544={} 449={} 184={} 483={}",
+                    r_ct.is_ok(),
+                    r_bt.is_ok(),
+                    r_bm.is_ok(),
                     r_g2.is_ok(),
                     r_g1.is_ok(),
-                    r_hs.is_ok(),
-                    r_ct.is_ok()
+                    r_hs.is_ok()
                 ),
             );
             None
