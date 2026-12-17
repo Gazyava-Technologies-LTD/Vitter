@@ -420,6 +420,7 @@ class VitterController extends ChangeNotifier {
     final raw = ffi.getContacts();
     _contactsByKey.clear();
     final list = <ViberContact>[];
+    var avQueued = 0;
     for (final c in raw) {
       final contact = ViberContact(
         id: c['id'] as String? ?? '',
@@ -427,6 +428,7 @@ class VitterController extends ChangeNotifier {
         memberId: c['member_id'] as String? ?? '',
         name: (c['name'] as String? ?? '').trim(),
         avatarDownloadId: c['avatar_download_id'] as String? ?? '',
+        avatarPath: c['avatar_local_path'] as String? ?? '',
       );
       if (contact.id.isNotEmpty) _contactsByKey[contact.id] = contact;
       if (contact.phoneNumber.isNotEmpty) {
@@ -435,11 +437,26 @@ class VitterController extends ChangeNotifier {
       if (contact.memberId.isNotEmpty) {
         _contactsByKey[contact.memberId] = contact;
       }
-      if (contact.phoneNumber.isNotEmpty || contact.name.isNotEmpty) {
+      final hasReadableName =
+          contact.name.isNotEmpty && !contact.name.endsWith('=');
+      final hasReadablePhone = _looksLikePhone(contact.phoneNumber);
+      if (hasReadableName || hasReadablePhone) {
         list.add(contact);
+        if (contact.avatarDownloadId.isNotEmpty &&
+            contact.avatarPath.isEmpty &&
+            avQueued < 16 &&
+            !_requestedMediaDownloads.contains(contact.avatarDownloadId)) {
+          _requestedMediaDownloads.add(contact.avatarDownloadId);
+          avQueued++;
+          ffi.downloadMedia(contact.avatarDownloadId, isPhoto: true);
+        }
       }
     }
-    list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    list.sort((a, b) {
+      final na = a.name.isNotEmpty ? a.name : a.phoneNumber;
+      final nb = b.name.isNotEmpty ? b.name : b.phoneNumber;
+      return na.toLowerCase().compareTo(nb.toLowerCase());
+    });
     _contacts = list;
   }
 
@@ -556,11 +573,20 @@ class VitterController extends ChangeNotifier {
         unresolvedPhones.add(phone);
       }
       final role = (m['role'] as num?)?.toInt() ?? 0;
+      final avDlId = m['avatar_download_id'] as String? ?? '';
+      final avPath = m['avatar_local_path'] as String? ?? '';
+      if (avDlId.isNotEmpty &&
+          avPath.isEmpty &&
+          !_requestedMediaDownloads.contains(avDlId)) {
+        _requestedMediaDownloads.add(avDlId);
+        ffi.downloadMedia(avDlId, isPhoto: true);
+      }
       return ViberMember(
         contactId: mid.isNotEmpty ? mid : phone,
         name: resolvedName,
         phone: phone,
-        avatarDownloadId: m['avatar_download_id'] as String? ?? '',
+        avatarDownloadId: avDlId,
+        avatarPath: avPath,
         isAdmin: role >= 2,
       );
     }).toList();
@@ -591,6 +617,10 @@ class VitterController extends ChangeNotifier {
       final bucket = m['bucket'] as String? ?? '';
       final localPath = m['local_path'] as String? ?? '';
       final thumbPath = m['thumb_path'] as String? ?? '';
+      final msgInfo = m['msg_info'] as String? ?? '';
+      final lat = (m['lat'] as num?)?.toInt() ?? 0;
+      final lon = (m['lon'] as num?)?.toInt() ?? 0;
+      final duration = (m['duration'] as num?)?.toInt() ?? 0;
       final ts = (m['timestamp'] as num?)?.toInt() ?? 0;
 
       String senderName = '';
@@ -640,6 +670,10 @@ class VitterController extends ChangeNotifier {
         bucket: bucket,
         mediaPath: localPath,
         thumbPath: thumbPath,
+        msgInfo: msgInfo,
+        lat: lat,
+        lon: lon,
+        duration: duration,
         status: (m['status'] as num?)?.toInt() ?? 0,
       );
     }).toList();
@@ -672,6 +706,58 @@ class VitterController extends ChangeNotifier {
       await Process.run('xdg-open', [localPath]);
     }
   }
+
+  Future<void> openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      return;
+    }
+    if (Platform.isWindows) {
+      await Process.run('rundll32', ['url.dll,FileProtocolHandler', trimmed]);
+    } else if (Platform.isMacOS) {
+      await Process.run('open', [trimmed]);
+    } else {
+      await Process.run('xdg-open', [trimmed]);
+    }
+  }
+
+  Future<void> openMapLocation(double lat, double lon) async {
+    final url =
+        'https://www.openstreetmap.org/?mlat=${lat.toStringAsFixed(6)}&mlon=${lon.toStringAsFixed(6)}#map=15/${lat.toStringAsFixed(6)}/${lon.toStringAsFixed(6)}';
+    await openExternalUrl(url);
+  }
+
+  List<ViberMessage> loadChatMedia(String chatId, {String kind = 'media'}) {
+    final ffi = _ffi;
+    if (ffi == null) return const [];
+    final raw = ffi.getChatMedia(chatId, kind: kind, limit: 120);
+    return _parseMessages(raw);
+  }
+
+  List<ViberMessage> searchInChat(String chatId, String query) {
+    final ffi = _ffi;
+    if (ffi == null || query.trim().isEmpty) return const [];
+    final raw = ffi.searchMessages(chatId, query.trim(), limit: 80);
+    return _parseMessages(raw);
+  }
+
+  void toggleChatMuted(ViberChat chat) {
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.setChatMuted(chat.id, !chat.isMuted);
+    _reloadChats();
+    notifyListeners();
+  }
+
+  void toggleChatPinned(ViberChat chat) {
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.setChatPinned(chat.id, !chat.isPinned);
+    _reloadChats();
+    notifyListeners();
+  }
+
+  ViberContact? lookupContact(String idOrPhone) => _contactsByKey[idOrPhone];
 
   static bool _looksLikePhone(String id) {
     final bare = id.startsWith('+') ? id.substring(1) : id;

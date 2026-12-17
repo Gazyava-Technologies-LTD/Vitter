@@ -72,6 +72,17 @@ typedef _VitterDownloadMediaDart = int Function(
   int isPhoto,
 );
 
+typedef _VitterTwoStrIntRetStrNative = Pointer<Utf8> Function(
+  Pointer<Utf8> a,
+  Pointer<Utf8> b,
+  Int64 limit,
+);
+typedef _VitterTwoStrIntRetStrDart = Pointer<Utf8> Function(
+  Pointer<Utf8> a,
+  Pointer<Utf8> b,
+  int limit,
+);
+
 typedef _VitterFreeStringNative = Void Function(Pointer<Utf8> ptr);
 typedef _VitterFreeStringDart = void Function(Pointer<Utf8> ptr);
 
@@ -132,6 +143,22 @@ class VitterCoreFfi {
         _shutdown = lib.lookupFunction<_VitterNoArgIntNative, _VitterNoArgIntDart>(
           'vitter_shutdown',
         ),
+        _getChatMedia = lib.lookupFunction<_VitterTwoStrIntRetStrNative,
+            _VitterTwoStrIntRetStrDart>(
+          'vitter_get_chat_media',
+        ),
+        _searchMessages = lib.lookupFunction<_VitterTwoStrIntRetStrNative,
+            _VitterTwoStrIntRetStrDart>(
+          'vitter_search_messages',
+        ),
+        _setChatMuted = lib.lookupFunction<_VitterStrIntRetIntNative,
+            _VitterStrIntRetIntDart>(
+          'vitter_set_chat_muted',
+        ),
+        _setChatPinned = lib.lookupFunction<_VitterStrIntRetIntNative,
+            _VitterStrIntRetIntDart>(
+          'vitter_set_chat_pinned',
+        ),
         _freeString = lib.lookupFunction<_VitterFreeStringNative, _VitterFreeStringDart>(
           'vitter_free_string',
         );
@@ -155,6 +182,10 @@ class VitterCoreFfi {
   final _VitterNoArgIntDart _syncAll;
   final _VitterNoArgIntDart _logout;
   final _VitterNoArgIntDart _shutdown;
+  final _VitterTwoStrIntRetStrDart _getChatMedia;
+  final _VitterTwoStrIntRetStrDart _searchMessages;
+  final _VitterStrIntRetIntDart _setChatMuted;
+  final _VitterStrIntRetIntDart _setChatPinned;
   final _VitterFreeStringDart _freeString;
 
   static String get _libFileName {
@@ -329,6 +360,62 @@ class VitterCoreFfi {
   int syncAll() => _syncAll();
 
   int logout() => _logout();
+
+  List<Map<String, dynamic>> getChatMedia(
+    String chatId, {
+    String kind = 'media',
+    int limit = 120,
+  }) {
+    final pCid = chatId.toNativeUtf8();
+    final pKind = kind.toNativeUtf8();
+    try {
+      final raw = _consumeCString(_getChatMedia(pCid, pKind, limit));
+      if (raw == null || raw.isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    } finally {
+      malloc.free(pCid);
+      malloc.free(pKind);
+    }
+  }
+
+  List<Map<String, dynamic>> searchMessages(
+    String chatId,
+    String query, {
+    int limit = 80,
+  }) {
+    final pCid = chatId.toNativeUtf8();
+    final pQ = query.toNativeUtf8();
+    try {
+      final raw = _consumeCString(_searchMessages(pCid, pQ, limit));
+      if (raw == null || raw.isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    } finally {
+      malloc.free(pCid);
+      malloc.free(pQ);
+    }
+  }
+
+  int setChatMuted(String chatId, bool muted) {
+    final pCid = chatId.toNativeUtf8();
+    try {
+      return _setChatMuted(pCid, muted ? 1 : 0);
+    } finally {
+      malloc.free(pCid);
+    }
+  }
+
+  int setChatPinned(String chatId, bool pinned) {
+    final pCid = chatId.toNativeUtf8();
+    try {
+      return _setChatPinned(pCid, pinned ? 1 : 0);
+    } finally {
+      malloc.free(pCid);
+    }
+  }
 
   int shutdown() => _shutdown();
 }

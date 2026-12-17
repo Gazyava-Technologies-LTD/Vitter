@@ -1,0 +1,1308 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/app_strings.dart';
+import '../../core/viber_models.dart';
+import '../../core/vitter_controller.dart';
+
+/// Renders all 15 official Viber `MediaType` formats (`0..14`) plus quoted reply bars
+/// and `MsgInfo` rich payloads (Polls, Locations, Contacts, RichMedia/Business cards,
+/// Video Notes, Voice, Files, GIFs, Stickers, Photos, Videos).
+class ViberMessageContent extends StatelessWidget {
+  const ViberMessageContent({
+    super.key,
+    required this.message,
+    required this.controller,
+    required this.onOpenImage,
+    required this.onOpenContact,
+  });
+
+  final ViberMessage message;
+  final VitterController controller;
+  final ValueChanged<String> onOpenImage;
+  final void Function(String phoneOrId) onOpenContact;
+
+  Map<String, dynamic>? _parseMsgInfo() {
+    if (message.msgInfo.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(message.msgInfo);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String formatDuration(int raw) {
+    if (raw <= 0) return '';
+    final secs = raw > 10000 ? (raw / 1000).round() : raw;
+    final m = secs ~/ 60;
+    final s = secs % 60;
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
+
+  static String formatFileSize(num? bytes) {
+    if (bytes == null || bytes <= 0) return '';
+    final b = bytes.toDouble();
+    if (b < 1024) return '${b.toInt()} B';
+    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
+    return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  static double _scaleCoord(int raw) {
+    if (raw == 0) return 0;
+    if (raw.abs() > 1000000) return raw / 1e7;
+    if (raw.abs() > 1000) return raw / 1e6;
+    return raw.toDouble();
+  }
+
+  static String? extractFirstUrl(String text) {
+    final m = RegExp(r'https?://[^\s<>"]+').firstMatch(text);
+    return m?.group(0);
+  }
+
+  static bool isSyntheticPlaceholder(ViberMessage msg) {
+    final t = msg.text.trim();
+    if (t.isEmpty) return true;
+    const placeholders = {
+      '[Photo]',
+      '[Video]',
+      '[Voice message]',
+      '[File]',
+      '[Sticker]',
+      '[Location]',
+      '[GIF]',
+      '[Formatted message]',
+      '[URL]',
+      '[Contact]',
+      '[Secret media]',
+      '[Business message]',
+      '[Viber Pay]',
+      '[Video note]',
+      '[Attachment]',
+      '[Media]',
+    };
+    return placeholders.contains(t);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final tr = AppStrings.of(context);
+    final info = _parseMsgInfo();
+
+    final hasLocal =
+        message.mediaPath.isNotEmpty && File(message.mediaPath).existsSync();
+    final hasThumb =
+        message.thumbPath.isNotEmpty && File(message.thumbPath).existsSync();
+    final isDownloading = controller.isMediaDownloading(message.downloadId);
+
+    final children = <Widget>[];
+
+    // Quoted reply bar (when MsgInfo carries Reply/Quoted message metadata)
+    final quoted = _extractQuote(info);
+    if (quoted != null) {
+      children.add(_buildQuoteBar(quoted.$1, quoted.$2, theme, cs));
+    }
+
+    // Specific format card by official Viber MediaType (0..14)
+    switch (message.mediaType) {
+      case 1: // MEDIA_TYPE_PICTURE
+      case 6: // MEDIA_TYPE_ANIMATED_MESSAGE (GIF)
+      case 11: // MEDIA_TYPE_SECRET_MEDIA
+        children.add(
+          _buildPhotoOrGifCard(
+            theme,
+            cs,
+            tr,
+            hasLocal: hasLocal,
+            hasThumb: hasThumb,
+            isDownloading: isDownloading,
+            badge: message.mediaType == 6
+                ? tr.gifLabel
+                : (message.mediaType == 11 ? tr.secretMediaLabel : null),
+          ),
+        );
+        break;
+
+      case 2: // MEDIA_TYPE_AUDIO (Voice)
+        children.add(
+          _buildVoiceCard(
+            theme,
+            cs,
+            tr,
+            hasLocal: hasLocal,
+            isDownloading: isDownloading,
+          ),
+        );
+        break;
+
+      case 3: // MEDIA_TYPE_VIDEO
+        children.add(
+          _buildVideoCard(
+            theme,
+            cs,
+            tr,
+            hasLocal: hasLocal,
+            hasThumb: hasThumb,
+            isDownloading: isDownloading,
+          ),
+        );
+        break;
+
+      case 4: // MEDIA_TYPE_STICKER
+        children.add(
+          _buildStickerCard(
+            theme,
+            cs,
+            tr,
+            hasLocal: hasLocal,
+            hasThumb: hasThumb,
+          ),
+        );
+        break;
+
+      case 5: // MEDIA_TYPE_LOCATION (or Poll/Location inside MsgInfo)
+        children.add(_buildLocationOrEventCard(theme, cs, tr, info));
+        break;
+
+      case 7: // MEDIA_TYPE_FORMATTED_MESSAGE (Polls / Formatted / Rich)
+        final poll = _extractPoll(info);
+        if (poll != null) {
+          children.add(_buildPollCard(poll.$1, poll.$2, theme, cs, tr));
+        } else if (info != null) {
+          final rich = _buildRichMediaCard(theme, cs, tr, info);
+          if (rich != null) children.add(rich);
+        }
+        break;
+
+      case 8: // MEDIA_TYPE_URL
+      case 12: // MEDIA_TYPE_PA (Public Account / Business rich card)
+        final rich = _buildRichMediaCard(theme, cs, tr, info);
+        if (rich != null) {
+          children.add(rich);
+        } else {
+          final url = extractFirstUrl(message.text);
+          if (url != null) {
+            children.add(_buildSimpleLinkChip(url, theme, cs, tr));
+          }
+        }
+        break;
+
+      case 9: // MEDIA_TYPE_CONTACT (vCard)
+        children.add(_buildContactCard(theme, cs, tr, info));
+        break;
+
+      case 10: // MEDIA_TYPE_FILE
+        children.add(
+          _buildFileCard(
+            theme,
+            cs,
+            tr,
+            info,
+            hasLocal: hasLocal,
+            isDownloading: isDownloading,
+          ),
+        );
+        break;
+
+      case 13: // MEDIA_TYPE_WALLET
+        children.add(_buildWalletCard(theme, cs, tr, info));
+        break;
+
+      case 14: // MEDIA_TYPE_VIDEO_PTT (Round Video Note)
+        children.add(
+          _buildVideoNoteCard(
+            theme,
+            cs,
+            tr,
+            hasLocal: hasLocal,
+            hasThumb: hasThumb,
+            isDownloading: isDownloading,
+          ),
+        );
+        break;
+
+      default:
+        if (hasLocal) {
+          children.add(
+            _buildPhotoOrGifCard(
+              theme,
+              cs,
+              tr,
+              hasLocal: true,
+              hasThumb: hasThumb,
+              isDownloading: false,
+            ),
+          );
+        }
+        break;
+    }
+
+    // Body text (suppress synthetic placeholder labels when a dedicated card is rendered)
+    final hasDedicatedCard = message.mediaType != 0;
+    final showText = message.text.isNotEmpty &&
+        !(hasDedicatedCard && isSyntheticPlaceholder(message));
+
+    if (showText) {
+      children.add(
+        SelectableText(
+          message.text,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: message.isOutgoing ? cs.onPrimaryContainer : cs.onSurface,
+            height: 1.35,
+          ),
+        ),
+      );
+      if (message.mediaType == 0) {
+        final inlineUrl = extractFirstUrl(message.text);
+        if (inlineUrl != null) {
+          children.add(
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: _buildSimpleLinkChip(inlineUrl, theme, cs, tr),
+            ),
+          );
+        }
+      }
+    }
+
+    if (children.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
+    );
+  }
+
+  (String, String)? _extractQuote(Map<String, dynamic>? info) {
+    if (info == null) return null;
+    final q = info['quotedMessage'] ?? info['QuotedMessage'] ?? info['reply'];
+    if (q is Map<String, dynamic>) {
+      final sender =
+          (q['senderName'] ?? q['SenderName'] ?? q['sender'] ?? '').toString().trim();
+      final text = (q['text'] ?? q['Text'] ?? q['body'] ?? '').toString().trim();
+      if (text.isNotEmpty) return (sender, text);
+    }
+    return null;
+  }
+
+  (String, List<String>)? _extractPoll(Map<String, dynamic>? info) {
+    if (info == null) return null;
+    final poll = info['poll'] ?? info['Poll'];
+    if (poll is Map<String, dynamic>) {
+      final q = (poll['question'] ?? poll['Question'] ?? poll['title'] ?? '')
+          .toString()
+          .trim();
+      final optsRaw = poll['options'] ?? poll['Options'];
+      final opts = <String>[];
+      if (optsRaw is List) {
+        for (final item in optsRaw) {
+          if (item is String && item.trim().isNotEmpty) {
+            opts.add(item.trim());
+          } else if (item is Map) {
+            final t = (item['text'] ?? item['Text'] ?? item['title'] ?? '')
+                .toString()
+                .trim();
+            if (t.isNotEmpty) opts.add(t);
+          }
+        }
+      }
+      if (q.isNotEmpty || opts.isNotEmpty) {
+        return (q, opts);
+      }
+    }
+    return null;
+  }
+
+  Widget _buildQuoteBar(
+    String sender,
+    String text,
+    ThemeData theme,
+    ColorScheme cs,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.35),
+        border: Border(left: BorderSide(color: cs.primary, width: 3)),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (sender.isNotEmpty)
+            Text(
+              sender,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: cs.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          Text(
+            text,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPhotoOrGifCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr, {
+    required bool hasLocal,
+    required bool hasThumb,
+    required bool isDownloading,
+    String? badge,
+  }) {
+    final previewPath =
+        hasLocal ? message.mediaPath : (hasThumb ? message.thumbPath : '');
+    if (previewPath.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: () => onOpenImage(previewPath),
+            child: Stack(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.file(
+                    File(previewPath),
+                    width: 280,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox(),
+                  ),
+                ),
+                if (badge != null)
+                  Positioned(
+                    top: 8,
+                    left: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        badge,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (!hasLocal && isDownloading)
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: message.downloadId.isNotEmpty
+            ? () => controller.requestMediaDownload(message)
+            : null,
+        child: Container(
+          width: 224,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: cs.surface.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                message.mediaType == 6
+                    ? Icons.gif_box_rounded
+                    : (message.mediaType == 11
+                        ? Icons.lock_clock_rounded
+                        : Icons.photo_rounded),
+                color: cs.primary,
+                size: 22,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  isDownloading
+                      ? tr.downloadingMediaLabel
+                      : (badge ?? tr.downloadMediaLabel),
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
+              if (isDownloading)
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else if (message.downloadId.isNotEmpty)
+                Icon(Icons.download_rounded, size: 18, color: cs.primary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideoCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr, {
+    required bool hasLocal,
+    required bool hasThumb,
+    required bool isDownloading,
+  }) {
+    final dur = formatDuration(message.duration);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () {
+            if (hasLocal) {
+              controller.openLocalFile(message.mediaPath);
+            } else if (message.downloadId.isNotEmpty) {
+              controller.requestMediaDownload(message);
+            }
+          },
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: SizedBox(
+              width: 264,
+              height: hasThumb ? 160 : 72,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (hasThumb)
+                    Image.file(
+                      File(message.thumbPath),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Container(color: Colors.black26),
+                    )
+                  else
+                    Container(color: cs.surface.withValues(alpha: 0.45)),
+                  Container(color: Colors.black26),
+                  Center(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 44,
+                          height: 44,
+                          decoration: const BoxDecoration(
+                            color: Colors.black54,
+                            shape: BoxShape.circle,
+                          ),
+                          child: isDownloading && !hasLocal
+                              ? const Padding(
+                                  padding: EdgeInsets.all(11),
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : Icon(
+                                  hasLocal
+                                      ? Icons.play_arrow_rounded
+                                      : Icons.download_rounded,
+                                  color: Colors.white,
+                                  size: 24,
+                                ),
+                        ),
+                        if (!hasThumb) ...[
+                          const SizedBox(width: 12),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                dur.isNotEmpty
+                                    ? '${tr.videoLabel} · $dur'
+                                    : tr.videoLabel,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  color: Colors.white,
+                                ),
+                              ),
+                              Text(
+                                hasLocal
+                                    ? tr.openMediaLabel
+                                    : (isDownloading
+                                        ? tr.downloadingMediaLabel
+                                        : tr.downloadMediaLabel),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: Colors.white70,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (hasThumb && dur.isNotEmpty)
+                    Positioned(
+                      left: 8,
+                      bottom: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          dur,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: Colors.white,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideoNoteCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr, {
+    required bool hasLocal,
+    required bool hasThumb,
+    required bool isDownloading,
+  }) {
+    final dur = formatDuration(message.duration);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () {
+            if (hasLocal) {
+              controller.openLocalFile(message.mediaPath);
+            } else if (message.downloadId.isNotEmpty) {
+              controller.requestMediaDownload(message);
+            }
+          },
+          child: SizedBox(
+            width: 168,
+            height: 168,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                ClipOval(
+                  child: SizedBox(
+                    width: 168,
+                    height: 168,
+                    child: hasThumb
+                        ? Image.file(File(message.thumbPath), fit: BoxFit.cover)
+                        : Container(
+                            color: cs.surface.withValues(alpha: 0.55),
+                            child: Icon(
+                              Icons.videocam_rounded,
+                              size: 40,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                  ),
+                ),
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: const BoxDecoration(
+                    color: Colors.black54,
+                    shape: BoxShape.circle,
+                  ),
+                  child: isDownloading && !hasLocal
+                      ? const Padding(
+                          padding: EdgeInsets.all(11),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : Icon(
+                          hasLocal
+                              ? Icons.play_arrow_rounded
+                              : Icons.download_rounded,
+                          color: Colors.white,
+                          size: 24,
+                        ),
+                ),
+                Positioned(
+                  bottom: 8,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      dur.isNotEmpty ? dur : tr.videoNoteLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: Colors.white,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVoiceCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr, {
+    required bool hasLocal,
+    required bool isDownloading,
+  }) {
+    final dur = formatDuration(message.duration);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () {
+          if (hasLocal) {
+            controller.openLocalFile(message.mediaPath);
+          } else if (message.downloadId.isNotEmpty) {
+            controller.requestMediaDownload(message);
+          }
+        },
+        child: Container(
+          width: 228,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: cs.surface.withValues(alpha: 0.4),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: cs.primary,
+                  shape: BoxShape.circle,
+                ),
+                child: isDownloading && !hasLocal
+                    ? Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: cs.onPrimary,
+                        ),
+                      )
+                    : Icon(
+                        hasLocal
+                            ? Icons.play_arrow_rounded
+                            : Icons.mic_rounded,
+                        color: cs.onPrimary,
+                        size: 20,
+                      ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Subtle static waveform bars
+                    Row(
+                      children: [
+                        for (final h in const [8, 14, 10, 18, 12, 16, 8, 14, 18, 10, 14, 8])
+                          Container(
+                            width: 3,
+                            height: h.toDouble(),
+                            margin: const EdgeInsets.only(right: 3),
+                            decoration: BoxDecoration(
+                              color: cs.primary.withValues(alpha: 0.65),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      dur.isNotEmpty ? '${tr.voiceLabel} · $dur' : tr.voiceLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStickerCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr, {
+    required bool hasLocal,
+    required bool hasThumb,
+  }) {
+    final path =
+        hasLocal ? message.mediaPath : (hasThumb ? message.thumbPath : '');
+    if (path.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Image.file(
+          File(path),
+          width: 148,
+          height: 148,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => const SizedBox(),
+        ),
+      );
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.sticky_note_2_rounded, size: 20, color: cs.primary),
+          const SizedBox(width: 8),
+          Text(
+            message.downloadId.isNotEmpty
+                ? '${tr.stickerLabel} #${message.downloadId}'
+                : tr.stickerLabel,
+            style: theme.textTheme.bodySmall,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLocationOrEventCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info,
+  ) {
+    // Check if MsgInfo carries a Poll inside media_type == 5
+    final poll = _extractPoll(info);
+    if (poll != null) {
+      return _buildPollCard(poll.$1, poll.$2, theme, cs, tr);
+    }
+    final lat = _scaleCoord(message.lat);
+    final lon = _scaleCoord(message.lon);
+    final hasCoords = lat.abs() > 0.0001 || lon.abs() > 0.0001;
+    final address = (info?['Address'] ??
+            info?['address'] ??
+            info?['Title'] ??
+            info?['Text'] ??
+            '')
+        .toString()
+        .trim();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: hasCoords ? () => controller.openMapLocation(lat, lon) : null,
+        child: Container(
+          width: 248,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: cs.surface.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: 0.35),
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.location_on_rounded,
+                  color: cs.onPrimaryContainer,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      address.isNotEmpty ? address : tr.locationLabel,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      hasCoords
+                          ? '${lat.toStringAsFixed(4)}, ${lon.toStringAsFixed(4)} · ${tr.openMapLabel}'
+                          : tr.locationLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: hasCoords ? cs.primary : cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPollCard(
+    String question,
+    List<String> options,
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+  ) {
+    return Container(
+      width: 280,
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.poll_rounded, size: 16, color: cs.primary),
+              const SizedBox(width: 6),
+              Text(
+                tr.pollLabel,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: cs.primary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          if (question.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(question, style: theme.textTheme.titleSmall),
+          ],
+          for (final opt in options.take(6))
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(top: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(opt, style: theme.textTheme.bodySmall),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget? _buildRichMediaCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info,
+  ) {
+    if (info == null) return null;
+    final title = (info['Title'] ?? info['title'] ?? '').toString().trim();
+    final desc =
+        (info['Description'] ?? info['description'] ?? info['Text'] ?? '')
+            .toString()
+            .trim();
+    final url = (info['URL'] ??
+            info['Url'] ??
+            info['url'] ??
+            info['ActionBody'] ??
+            extractFirstUrl(message.text) ??
+            '')
+        .toString()
+        .trim();
+
+    final buttons = <(String, String)>[];
+    final rm = info['RichMedia'] ?? info['rich_media'];
+    if (rm is Map && rm['Buttons'] is List) {
+      for (final b in (rm['Buttons'] as List)) {
+        if (b is Map) {
+          final bt = (b['Text'] ?? b['text'] ?? '').toString().trim();
+          final bu = (b['ActionBody'] ?? b['action_body'] ?? '').toString().trim();
+          if (bt.isNotEmpty) buttons.add((bt, bu));
+        }
+      }
+    }
+
+    if (title.isEmpty && desc.isEmpty && url.isEmpty && buttons.isEmpty) {
+      return null;
+    }
+
+    return Container(
+      width: 280,
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (title.isNotEmpty)
+            Text(
+              title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleSmall,
+            ),
+          if (desc.isNotEmpty && desc != title) ...[
+            const SizedBox(height: 4),
+            Text(
+              desc,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+          if (url.startsWith('http://') || url.startsWith('https://')) ...[
+            const SizedBox(height: 8),
+            _buildSimpleLinkChip(url, theme, cs, tr),
+          ],
+          for (final btn in buttons.take(3))
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: OutlinedButton(
+                onPressed: btn.$2.startsWith('http')
+                    ? () => controller.openExternalUrl(btn.$2)
+                    : null,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 34),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: Text(
+                  btn.$1,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSimpleLinkChip(
+    String url,
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+  ) {
+    final host = Uri.tryParse(url)?.host ?? url;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => controller.openExternalUrl(url),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: cs.primary.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.link_rounded, size: 16, color: cs.primary),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                host.isNotEmpty ? host : tr.openLinkLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(color: cs.primary),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(Icons.open_in_new_rounded, size: 13, color: cs.primary),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContactCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info,
+  ) {
+    final name = (info?['Name'] ??
+            info?['ContactName'] ??
+            info?['name'] ??
+            (isSyntheticPlaceholder(message) ? '' : message.text))
+        .toString()
+        .trim();
+    final phone =
+        (info?['PhoneNumber'] ?? info?['phone'] ?? info?['Number'] ?? '')
+            .toString()
+            .trim();
+    final display = name.isNotEmpty ? name : (phone.isNotEmpty ? phone : tr.contactCardLabel);
+
+    return Container(
+      width: 248,
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 20,
+            backgroundColor: cs.primaryContainer,
+            foregroundColor: cs.onPrimaryContainer,
+            child: const Icon(Icons.person_rounded, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  display,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                ),
+                if (phone.isNotEmpty && phone != display)
+                  Text(
+                    phone,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (phone.isNotEmpty)
+            IconButton(
+              tooltip: tr.writeMessage,
+              onPressed: () => onOpenContact(phone),
+              icon: Icon(Icons.chat_rounded, size: 18, color: cs.primary),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFileCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info, {
+    required bool hasLocal,
+    required bool isDownloading,
+  }) {
+    final fi = info?['FileInfo'] is Map ? info!['FileInfo'] as Map : null;
+    final infoName =
+        (fi?['FileName'] ?? info?['FileName'] ?? '').toString().trim();
+    final sizeRaw = fi?['FileSize'] ?? info?['FileSize'];
+    final sizeStr = sizeRaw is num ? formatFileSize(sizeRaw) : '';
+    final fileName = infoName.isNotEmpty
+        ? infoName
+        : (!isSyntheticPlaceholder(message) ? message.text : tr.fileLabel);
+
+    final ext = fileName.contains('.')
+        ? fileName.split('.').last.toLowerCase()
+        : '';
+    final icon = switch (ext) {
+      'pdf' => Icons.picture_as_pdf_rounded,
+      'zip' || 'rar' || '7z' => Icons.folder_zip_rounded,
+      'doc' || 'docx' || 'txt' => Icons.description_rounded,
+      'xls' || 'xlsx' || 'csv' => Icons.table_chart_rounded,
+      'mp3' || 'wav' || 'm4a' || 'ogg' => Icons.audio_file_rounded,
+      _ => Icons.insert_drive_file_rounded,
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () {
+          if (hasLocal) {
+            controller.openLocalFile(message.mediaPath);
+          } else if (message.downloadId.isNotEmpty) {
+            controller.requestMediaDownload(message);
+          }
+        },
+        child: Container(
+          width: 256,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: cs.surface.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: cs.onPrimaryContainer, size: 20),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      sizeStr.isNotEmpty
+                          ? '$sizeStr · ${hasLocal ? tr.openMediaLabel : tr.downloadMediaLabel}'
+                          : (hasLocal
+                              ? tr.openMediaLabel
+                              : (isDownloading
+                                  ? tr.downloadingMediaLabel
+                                  : tr.downloadMediaLabel)),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (isDownloading && !hasLocal)
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Icon(
+                  hasLocal ? Icons.open_in_new_rounded : Icons.download_rounded,
+                  size: 18,
+                  color: cs.primary,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWalletCard(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info,
+  ) {
+    final amount = (info?['Amount'] ?? info?['amount'] ?? '').toString().trim();
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.account_balance_wallet_rounded, size: 20, color: cs.primary),
+          const SizedBox(width: 8),
+          Text(
+            amount.isNotEmpty ? '${tr.walletLabel} · $amount' : tr.walletLabel,
+            style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+}

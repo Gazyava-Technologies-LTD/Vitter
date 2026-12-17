@@ -302,6 +302,74 @@ pub extern "C" fn vitter_shutdown() -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn vitter_get_chat_media(
+    chat_id: *const c_char,
+    kind: *const c_char,
+    limit: i64,
+) -> *mut c_char {
+    let cid = cstr_to_string(chat_id);
+    let k = cstr_to_string(kind);
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if let Some(eng) = guard.as_ref() {
+        to_c_json(&eng.list_chat_media(&cid, &k, limit.clamp(1, 200)))
+    } else {
+        to_c_json(&Vec::<()>::new())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vitter_search_messages(
+    chat_id: *const c_char,
+    query: *const c_char,
+    limit: i64,
+) -> *mut c_char {
+    let cid = cstr_to_string(chat_id);
+    let q = cstr_to_string(query);
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if let Some(eng) = guard.as_ref() {
+        to_c_json(&eng.search_messages(&cid, &q, limit.clamp(1, 200)))
+    } else {
+        to_c_json(&Vec::<()>::new())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vitter_set_chat_muted(chat_id: *const c_char, muted: c_int) -> c_int {
+    let cid = cstr_to_string(chat_id);
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return -1,
+    };
+    if let Some(eng) = guard.as_ref() {
+        eng.set_chat_muted(&cid, muted != 0);
+        0
+    } else {
+        -2
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vitter_set_chat_pinned(chat_id: *const c_char, pinned: c_int) -> c_int {
+    let cid = cstr_to_string(chat_id);
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return -1,
+    };
+    if let Some(eng) = guard.as_ref() {
+        eng.set_chat_pinned(&cid, pinned != 0);
+        0
+    } else {
+        -2
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn vitter_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         let _ = CString::from_raw(ptr);

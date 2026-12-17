@@ -99,6 +99,10 @@ class ViberMessage {
     this.bucket = '',
     this.mediaPath = '',
     this.thumbPath = '',
+    this.msgInfo = '',
+    this.lat = 0,
+    this.lon = 0,
+    this.duration = 0,
     this.status = 0,
   });
 
@@ -114,6 +118,10 @@ class ViberMessage {
   final String bucket;
   final String mediaPath;
   final String thumbPath;
+  final String msgInfo;
+  final int lat;
+  final int lon;
+  final int duration;
   final int status;
 }
 
@@ -124,6 +132,7 @@ class ViberContact {
     this.memberId = '',
     this.name = '',
     this.avatarDownloadId = '',
+    this.avatarPath = '',
   });
 
   final String id;
@@ -131,6 +140,7 @@ class ViberContact {
   final String memberId;
   final String name;
   final String avatarDownloadId;
+  final String avatarPath;
 }
 
 class ViberSyncState {

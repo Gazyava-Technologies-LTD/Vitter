@@ -316,6 +316,36 @@ impl VitterEngine {
             .unwrap_or_default()
     }
 
+    pub fn list_chat_media(&self, chat_id: &str, kind: &str, limit: i64) -> Vec<MessageRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.list_chat_media(chat_id, kind, limit).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn search_messages(&self, chat_id: &str, query: &str, limit: i64) -> Vec<MessageRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.search_messages(chat_id, query, limit).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_chat_muted(&self, chat_id: &str, muted: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            let _ = s.storage.set_chat_muted(chat_id, muted);
+            s.push_event(CoreEvent::ChatsUpdated);
+        }
+    }
+
+    pub fn set_chat_pinned(&self, chat_id: &str, pinned: bool) {
+        if let Ok(mut s) = self.shared.lock() {
+            let _ = s.storage.set_chat_pinned(chat_id, pinned);
+            s.push_event(CoreEvent::ChatsUpdated);
+        }
+    }
+
     pub fn shutdown(self) {
         let _ = self.cmd_tx.send(Command::Shutdown);
         self.runtime.shutdown_timeout(Duration::from_secs(2));
@@ -904,6 +934,10 @@ async fn handle_command(
                     status: 0,
                     thumb_path: String::new(),
                     enc_params_hex: String::new(),
+                    msg_info: String::new(),
+                    lat: 0,
+                    lon: 0,
+                    duration: 0,
                 });
                 s.push_event(CoreEvent::MessagesUpdated { chat_id });
                 s.push_event(CoreEvent::ChatsUpdated);
@@ -1330,6 +1364,7 @@ async fn handle_incoming_packet(
                             member_id: msg.peer_emid.clone(),
                             name: msg.client_name.clone(),
                             avatar_download_id: String::new(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     let display_name = s
@@ -1368,6 +1403,10 @@ async fn handle_incoming_packet(
                         status: 2,
                         thumb_path: String::new(),
                         enc_params_hex: String::new(),
+                        msg_info: String::new(),
+                        lat: 0,
+                        lon: 0,
+                        duration: 0,
                     });
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
@@ -1406,6 +1445,7 @@ async fn handle_incoming_packet(
                             member_id: String::new(),
                             name: msg.client_name.clone(),
                             avatar_download_id: String::new(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     let sender_name = s
@@ -1435,6 +1475,7 @@ async fn handle_incoming_packet(
                         name: sender_name.clone(),
                         role: 0,
                         avatar_download_id: String::new(),
+                        avatar_local_path: String::new(),
                     });
                     let _ = s.storage.upsert_message(&MessageRecord {
                         token: msg.message_token,
@@ -1452,6 +1493,10 @@ async fn handle_incoming_packet(
                         status: 2,
                         thumb_path: String::new(),
                         enc_params_hex: String::new(),
+                        msg_info: String::new(),
+                        lat: 0,
+                        lon: 0,
+                        duration: 0,
                     });
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
@@ -1501,6 +1546,7 @@ async fn handle_incoming_packet(
                             member_id: String::new(),
                             name: u.client_name.clone(),
                             avatar_download_id: u.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     for g in &rep.groups {
@@ -1532,6 +1578,7 @@ async fn handle_incoming_packet(
                                 name: resolved,
                                 role: 0,
                                 avatar_download_id: String::new(),
+                                avatar_local_path: String::new(),
                             });
                         }
                     }
@@ -1588,6 +1635,7 @@ async fn handle_incoming_packet(
                             member_id: mid.clone(),
                             name: u.client_name.clone(),
                             avatar_download_id: u.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     for g in &rep.groups {
@@ -1624,6 +1672,7 @@ async fn handle_incoming_packet(
                                 name: resolved,
                                 role: m.role as u32,
                                 avatar_download_id: String::new(),
+                                avatar_local_path: String::new(),
                             });
                         }
                     }
@@ -1683,6 +1732,7 @@ async fn handle_incoming_packet(
                             member_id: mid.clone(),
                             name: u.client_name.clone(),
                             avatar_download_id: u.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     for pa in &rep.public_accounts {
@@ -1716,6 +1766,7 @@ async fn handle_incoming_packet(
                                 member_id: pa.public_account_id.clone(),
                                 name: name.clone(),
                                 avatar_download_id: pa.icon_download_id.clone(),
+                                avatar_local_path: String::new(),
                             });
                         }
                         if pa.public_chat_id > 0 {
@@ -1746,6 +1797,7 @@ async fn handle_incoming_packet(
                                     name: resolved,
                                     role: m.role as u32,
                                     avatar_download_id: String::new(),
+                                    avatar_local_path: String::new(),
                                 });
                             }
                         }
@@ -1813,6 +1865,7 @@ async fn handle_incoming_packet(
                             member_id: String::new(),
                             name: m.client_name.clone(),
                             avatar_download_id: m.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                         let _ = s.storage.upsert_participant(&ParticipantRecord {
                             chat_id: chat_id.clone(),
@@ -1821,6 +1874,7 @@ async fn handle_incoming_packet(
                             name: m.client_name.clone(),
                             role: m.role,
                             avatar_download_id: m.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     s.push_event(CoreEvent::ParticipantsUpdated { chat_id });
@@ -2615,6 +2669,7 @@ async fn handle_incoming_packet(
                             member_id: c.mid.clone(),
                             name: c.client_name.clone(),
                             avatar_download_id: c.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                     }
                     s.push_event(CoreEvent::ChatsUpdated);
@@ -2638,6 +2693,7 @@ async fn handle_incoming_packet(
                             member_id: u.mid.clone(),
                             name: u.name.clone(),
                             avatar_download_id: u.download_id.clone(),
+                            avatar_local_path: String::new(),
                         });
                         for key in [&u.mid, &u.phone_number] {
                             if !key.is_empty() && (!u.name.is_empty() || !u.download_id.is_empty()) {

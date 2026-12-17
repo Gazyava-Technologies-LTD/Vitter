@@ -33,6 +33,8 @@ pub struct ContactRecord {
     pub member_id: String,
     pub name: String,
     pub avatar_download_id: String,
+    #[serde(default)]
+    pub avatar_local_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct ParticipantRecord {
     pub name: String,
     pub role: u32,
     pub avatar_download_id: String,
+    #[serde(default)]
+    pub avatar_local_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +89,14 @@ pub struct MessageRecord {
     pub thumb_path: String,
     #[serde(default)]
     pub enc_params_hex: String,
+    #[serde(default)]
+    pub msg_info: String,
+    #[serde(default)]
+    pub lat: i32,
+    #[serde(default)]
+    pub lon: i32,
+    #[serde(default)]
+    pub duration: u32,
 }
 
 pub struct Storage {
@@ -178,6 +190,26 @@ impl Storage {
         );
         let _ = conn.execute(
             "ALTER TABLE messages ADD COLUMN enc_params_hex TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN msg_info TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN lat INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN lon INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN duration INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE contacts ADD COLUMN avatar_local_path TEXT NOT NULL DEFAULT ''",
             [],
         );
         let storage = Self { conn };
@@ -454,8 +486,9 @@ impl Storage {
             r#"
             INSERT INTO messages (
                 token, seq, chat_id, sender_id, sender_name, body, media_type,
-                download_id, bucket, local_path, timestamp, is_outgoing, status, thumb_path, enc_params_hex
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                download_id, bucket, local_path, timestamp, is_outgoing, status,
+                thumb_path, enc_params_hex, msg_info, lat, lon, duration
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(token) DO UPDATE SET
                 body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
                 sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -465,6 +498,10 @@ impl Storage {
                 local_path = CASE WHEN excluded.local_path != '' THEN excluded.local_path ELSE messages.local_path END,
                 thumb_path = CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE messages.thumb_path END,
                 enc_params_hex = CASE WHEN excluded.enc_params_hex != '' THEN excluded.enc_params_hex ELSE messages.enc_params_hex END,
+                msg_info = CASE WHEN excluded.msg_info != '' THEN excluded.msg_info ELSE messages.msg_info END,
+                lat = CASE WHEN excluded.lat != 0 THEN excluded.lat ELSE messages.lat END,
+                lon = CASE WHEN excluded.lon != 0 THEN excluded.lon ELSE messages.lon END,
+                duration = CASE WHEN excluded.duration != 0 THEN excluded.duration ELSE messages.duration END,
                 timestamp = CASE WHEN excluded.timestamp > 0 THEN excluded.timestamp ELSE messages.timestamp END,
                 is_outgoing = excluded.is_outgoing,
                 status = MAX(messages.status, excluded.status)
@@ -485,6 +522,10 @@ impl Storage {
                 m.status as i64,
                 m.thumb_path,
                 m.enc_params_hex,
+                m.msg_info,
+                m.lat as i64,
+                m.lon as i64,
+                m.duration as i64,
             ],
         )?;
 
@@ -553,12 +594,32 @@ impl Storage {
             params![download_id, local_path],
         )?;
         self.conn.execute(
+            "UPDATE contacts SET avatar_local_path = ?2 WHERE avatar_download_id = ?1",
+            params![download_id, local_path],
+        )?;
+        self.conn.execute(
             "UPDATE chats SET avatar_local_path = ?2 WHERE avatar_download_id = ?1",
             params![download_id, local_path],
         )?;
         self.conn.execute(
             "UPDATE chats SET avatar_local_path = ?2 WHERE is_group = 0 AND avatar_local_path = '' AND EXISTS (SELECT 1 FROM contacts k WHERE (k.phone_number = chats.peer_number OR k.member_id = chats.peer_number OR k.id = chats.peer_number) AND k.avatar_download_id = ?1)",
             params![download_id, local_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET is_muted = ?2 WHERE id = ?1",
+            params![chat_id, if muted { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_pinned(&self, chat_id: &str, pinned: bool) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET is_pinned = ?2 WHERE id = ?1",
+            params![chat_id, if pinned { 1 } else { 0 }],
         )?;
         Ok(())
     }
@@ -633,7 +694,7 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration
                 FROM messages m
                 WHERE m.chat_id = ?1 AND m.timestamp < ?2
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -645,7 +706,7 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration
                 FROM messages m
                 WHERE m.chat_id = ?1
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -671,6 +732,10 @@ impl Storage {
                 status: r.get::<_, i64>(12)? as u8,
                 thumb_path: r.get(13)?,
                 enc_params_hex: r.get(14)?,
+                msg_info: r.get(15)?,
+                lat: r.get::<_, i64>(16)? as i32,
+                lon: r.get::<_, i64>(17)? as i32,
+                duration: r.get::<_, i64>(18)? as u32,
             })
         };
 
@@ -691,12 +756,125 @@ impl Storage {
         Ok(out)
     }
 
+    /// Queries shared media (`"media"`), files (`"files"`), or links (`"links"`) for the Chat Info / Profile panel.
+    pub fn list_chat_media(
+        &self,
+        chat_id: &str,
+        kind: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let filter_sql = match kind {
+            "files" => "m.media_type = 10",
+            "links" => "(m.media_type = 8 OR m.body LIKE '%http://%' OR m.body LIKE '%https://%')",
+            _ => "m.media_type IN (1, 3, 6, 11, 14)",
+        };
+        let sql = format!(
+            r#"
+            SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
+                   m.body, m.media_type, m.download_id, m.bucket, m.local_path,
+                   m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
+                   m.msg_info, m.lat, m.lon, m.duration
+            FROM messages m
+            WHERE m.chat_id = ?1 AND {filter_sql}
+            ORDER BY m.timestamp DESC, m.token DESC
+            LIMIT ?2
+            "#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![chat_id, limit.clamp(1, 200)], |r| {
+            Ok(MessageRecord {
+                token: r.get::<_, i64>(0)? as u64,
+                seq: r.get::<_, i64>(1)? as u32,
+                chat_id: r.get(2)?,
+                sender_id: r.get(3)?,
+                sender_name: r.get(4)?,
+                body: r.get(5)?,
+                media_type: r.get::<_, i64>(6)? as u8,
+                download_id: r.get(7)?,
+                bucket: r.get(8)?,
+                local_path: r.get(9)?,
+                timestamp: r.get(10)?,
+                is_outgoing: r.get::<_, i64>(11)? != 0,
+                status: r.get::<_, i64>(12)? as u8,
+                thumb_path: r.get(13)?,
+                enc_params_hex: r.get(14)?,
+                msg_info: r.get(15)?,
+                lat: r.get::<_, i64>(16)? as i32,
+                lon: r.get::<_, i64>(17)? as i32,
+                duration: r.get::<_, i64>(18)? as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Searches messages within a single chat (case-insensitive substring match on body/msg_info).
+    pub fn search_messages(
+        &self,
+        chat_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let like = format!("%{q}%");
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
+                   m.body, m.media_type, m.download_id, m.bucket, m.local_path,
+                   m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
+                   m.msg_info, m.lat, m.lon, m.duration
+            FROM messages m
+            WHERE m.chat_id = ?1 AND (m.body LIKE ?2 OR m.msg_info LIKE ?2)
+            ORDER BY m.timestamp DESC, m.token DESC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![chat_id, like, limit.clamp(1, 200)], |r| {
+            Ok(MessageRecord {
+                token: r.get::<_, i64>(0)? as u64,
+                seq: r.get::<_, i64>(1)? as u32,
+                chat_id: r.get(2)?,
+                sender_id: r.get(3)?,
+                sender_name: r.get(4)?,
+                body: r.get(5)?,
+                media_type: r.get::<_, i64>(6)? as u8,
+                download_id: r.get(7)?,
+                bucket: r.get(8)?,
+                local_path: r.get(9)?,
+                timestamp: r.get(10)?,
+                is_outgoing: r.get::<_, i64>(11)? != 0,
+                status: r.get::<_, i64>(12)? as u8,
+                thumb_path: r.get(13)?,
+                enc_params_hex: r.get(14)?,
+                msg_info: r.get(15)?,
+                lat: r.get::<_, i64>(16)? as i32,
+                lon: r.get::<_, i64>(17)? as i32,
+                duration: r.get::<_, i64>(18)? as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn list_participants(&self, chat_id: &str) -> Result<Vec<ParticipantRecord>, StorageError> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT p.chat_id, p.member_id, p.phone_number,
+            SELECT p.chat_id, p.member_id,
+                   COALESCE(NULLIF(p.phone_number, ''), NULLIF((SELECT phone_number FROM contacts WHERE member_id = p.member_id AND phone_number != '' LIMIT 1), ''), ''),
                    COALESCE(NULLIF(p.name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = p.phone_number OR member_id = p.member_id LIMIT 1), ''), NULLIF(p.phone_number, ''), p.member_id),
-                   p.role, p.avatar_download_id
+                   p.role,
+                   COALESCE(NULLIF(p.avatar_download_id, ''), NULLIF((SELECT avatar_download_id FROM contacts WHERE (phone_number = p.phone_number AND p.phone_number != '') OR member_id = p.member_id LIMIT 1), ''), ''),
+                   COALESCE(NULLIF((SELECT avatar_local_path FROM contacts WHERE ((phone_number = p.phone_number AND p.phone_number != '') OR member_id = p.member_id) AND avatar_local_path != '' LIMIT 1), ''), '')
             FROM participants p
             WHERE p.chat_id = ?1
             ORDER BY p.role DESC, 4 COLLATE NOCASE ASC
@@ -710,6 +888,7 @@ impl Storage {
                 name: r.get(3)?,
                 role: r.get::<_, i64>(4)? as u32,
                 avatar_download_id: r.get(5)?,
+                avatar_local_path: r.get(6)?,
             })
         })?;
         let mut out = Vec::new();
@@ -743,7 +922,13 @@ impl Storage {
 
     pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, phone_number, member_id, name, avatar_download_id FROM contacts ORDER BY name COLLATE NOCASE ASC",
+            r#"
+            SELECT id, phone_number, member_id, name, avatar_download_id, avatar_local_path
+            FROM contacts
+            WHERE (name != '' AND name NOT LIKE '%=')
+               OR (phone_number != '' AND phone_number NOT LIKE '%=')
+            ORDER BY CASE WHEN name != '' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC, phone_number ASC
+            "#,
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ContactRecord {
@@ -752,6 +937,7 @@ impl Storage {
                 member_id: r.get(2)?,
                 name: r.get(3)?,
                 avatar_download_id: r.get(4)?,
+                avatar_local_path: r.get(5)?,
             })
         })?;
         let mut out = Vec::new();
@@ -785,16 +971,23 @@ pub fn is_business_peer_id(peer: &str) -> bool {
     p.chars().any(|c| c.is_alphabetic())
 }
 
+/// Official Viber `MediaType` enum (`0..14`) verified in `Viber.exe` 29.9.2 (`0x140285080`).
 pub fn media_preview_label(media_type: u8) -> &'static str {
     match media_type {
         1 => "[Photo]",
-        2 | 9 => "[Voice message]",
+        2 => "[Voice message]",
         3 => "[Video]",
         4 => "[Sticker]",
         5 => "[Location]",
+        6 => "[GIF]",
+        7 => "[Formatted message]",
         8 => "[URL]",
+        9 => "[Contact]",
         10 => "[File]",
-        14 => "[GIF]",
+        11 => "[Secret media]",
+        12 => "[Business message]",
+        13 => "[Viber Pay]",
+        14 => "[Video note]",
         _ => "[Attachment]",
     }
 }

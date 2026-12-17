@@ -50,11 +50,14 @@ pub struct ParsedDirectMessage {
     pub time_sent_ms: i64,
     pub flags: u32,
     pub seq: u32,
+    pub lat: i32,
+    pub lon: i32,
     pub media_type: u8,
     pub bucket: String,
     pub download_id: String,
     pub thumbnail: Vec<u8>,
     pub client_id: String,
+    pub duration: u32,
     pub msg_info: String,
     pub enc_params_hex: String,
     pub peer_mid: String,
@@ -71,10 +74,13 @@ pub struct ParsedGroupMessage {
     pub flags: u32,
     pub seq: u32,
     pub sender_mid: String,
+    pub lat: i32,
+    pub lon: i32,
     pub media_type: u8,
     pub bucket: String,
     pub download_id: String,
     pub thumbnail: Vec<u8>,
+    pub duration: u32,
     pub msg_info: String,
     pub enc_params_hex: String,
     pub group_type: u8,
@@ -240,8 +246,8 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
     let seq = r.read_u32_or_default();
 
     // D2 (0x141079b20): Location(lat: i32, lon: i32), MediaType(u8)
-    let _lat = r.read_i32_or_default();
-    let _lon = r.read_i32_or_default();
+    let lat = r.read_i32_or_default();
+    let lon = r.read_i32_or_default();
     let media_type = r.read_u8_or_default();
 
     // D3 (0x1410798a0): BucketName(String), DownloadID(String)
@@ -256,7 +262,7 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
 
     // D5 (0x141079320): ServerTime(u64), Duration(u32)
     let _server_time = r.read_u64_or_default();
-    let _duration = r.read_u32_or_default();
+    let duration = r.read_u32_or_default();
 
     // D6 (0x141078ec0): Flags2(u32), MsgInfo(String)
     let _flags2 = r.read_u32_or_default();
@@ -281,11 +287,14 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
         time_sent_ms: normalize_timestamp_ms(time_sent),
         flags,
         seq,
+        lat,
+        lon,
         media_type,
         bucket,
         download_id,
         thumbnail,
         client_id,
+        duration,
         msg_info,
         enc_params_hex,
         peer_mid,
@@ -317,8 +326,8 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
     let _server_time = r.read_u64_or_default();
 
     // G3 (0x1410799d0): Location(lat: i32, lon: i32), MediaType(u8)
-    let _lat = r.read_i32_or_default();
-    let _lon = r.read_i32_or_default();
+    let lat = r.read_i32_or_default();
+    let lon = r.read_i32_or_default();
     let media_type = r.read_u8_or_default();
 
     // G4 (0x141079770): BucketName(String), DownloadID(String)
@@ -329,7 +338,7 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
     let thumb_len = r.read_u16_or_default() as usize;
     let take_len = thumb_len.min(r.remaining());
     let thumbnail = r.read_exact(take_len).unwrap_or(&[]).to_vec();
-    let _duration = r.read_u32_or_default();
+    let duration = r.read_u32_or_default();
 
     // G6 (0x141079010): Flags2(u32), MsgInfo(String)
     let _flags2 = r.read_u32_or_default();
@@ -364,10 +373,13 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
         flags,
         seq,
         sender_mid,
+        lat,
+        lon,
         media_type,
         bucket,
         download_id,
         thumbnail,
+        duration,
         msg_info,
         enc_params_hex,
         group_type,
@@ -542,6 +554,10 @@ pub fn import_history_zip(
                                 status: 2,
                                 thumb_path,
                                 enc_params_hex: m.enc_params_hex,
+                                msg_info: m.msg_info,
+                                lat: m.lat,
+                                lon: m.lon,
+                                duration: m.duration,
                             },
                             false,
                         );
@@ -638,6 +654,10 @@ pub fn import_history_zip(
                             status: 2,
                             thumb_path,
                             enc_params_hex: m.enc_params_hex,
+                            msg_info: m.msg_info,
+                            lat: m.lat,
+                            lon: m.lon,
+                            duration: m.duration,
                         },
                         false,
                     );

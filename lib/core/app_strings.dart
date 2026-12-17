@@ -38,9 +38,41 @@ class AppStrings {
   String get downloadMediaLabel => isRu ? 'Скачать' : 'Download';
   String get downloadingMediaLabel => isRu ? 'Загрузка…' : 'Downloading…';
   String get videoLabel => isRu ? 'Видео' : 'Video';
+  String get videoNoteLabel => isRu ? 'Видеосообщение' : 'Video note';
   String get voiceLabel => isRu ? 'Голосовое сообщение' : 'Voice message';
   String get fileLabel => isRu ? 'Файл' : 'File';
   String get stickerLabel => isRu ? 'Стикер' : 'Sticker';
+  String get locationLabel => isRu ? 'Геолокация' : 'Location';
+  String get openMapLabel => isRu ? 'Открыть на карте' : 'Open on map';
+  String get openLinkLabel => isRu ? 'Открыть ссылку' : 'Open link';
+  String get contactCardLabel => isRu ? 'Контакт' : 'Contact';
+  String get pollLabel => isRu ? 'Опрос' : 'Poll';
+  String get gifLabel => 'GIF';
+  String get secretMediaLabel => isRu ? 'Секретное медиа' : 'Secret media';
+  String get walletLabel => 'Viber Pay';
+
+  // Profile & Chat Info Panel (1:1 Viber Desktop)
+  String get chatInfoTitle => isRu ? 'Информация о чате' : 'Chat info';
+  String get profileTitle => isRu ? 'Профиль' : 'Profile';
+  String get myProfileTitle => isRu ? 'Мой профиль' : 'My profile';
+  String get muteNotifications => isRu ? 'Без звука' : 'Mute';
+  String get unmuteNotifications => isRu ? 'Вкл. звук' : 'Unmute';
+  String get pinChat => isRu ? 'Закрепить' : 'Pin';
+  String get unpinChat => isRu ? 'Открепить' : 'Unpin';
+  String get searchInChat => isRu ? 'Поиск' : 'Search';
+  String get searchInChatHint => isRu ? 'Поиск в этом чате…' : 'Search in this chat…';
+  String get writeMessage => isRu ? 'Написать' : 'Message';
+  String get copyPhone => isRu ? 'Скопировать' : 'Copy';
+  String get copiedToast => isRu ? 'Скопировано' : 'Copied';
+  String get sharedMediaTab => isRu ? 'Медиа' : 'Media';
+  String get sharedFilesTab => isRu ? 'Файлы' : 'Files';
+  String get sharedLinksTab => isRu ? 'Ссылки' : 'Links';
+  String get noSharedMedia => isRu ? 'Общих фото и видео нет' : 'No shared media yet';
+  String get noSharedFiles => isRu ? 'Общих файлов нет' : 'No shared files yet';
+  String get noSharedLinks => isRu ? 'Общих ссылок нет' : 'No shared links yet';
+  String get phoneNumberLabel => isRu ? 'Телефон' : 'Phone number';
+  String get openMyNotes => isRu ? 'Открыть «Мои заметки»' : 'Open My Notes';
+  String get noSearchMatches => isRu ? 'Ничего не найдено' : 'No matches found';
 
   // Login / Core
   String get startingEngine =>
