@@ -1,0 +1,33 @@
+pkgname=vitter
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Standalone cross-platform desktop client for Viber (Flutter + Rust vitter_core)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Gitveu/Vitter"
+license=('MIT')
+depends=('gtk3' 'sqlite' 'libnotify')
+makedepends=('cargo' 'flutter' 'clang' 'cmake' 'ninja' 'pkgconf')
+
+build() {
+  cd "${startdir}/.."
+  cargo build --release --manifest-path native/vitter_core/Cargo.toml
+  flutter build linux --release --no-tree-shake-icons
+}
+
+package() {
+  cd "${startdir}/.."
+  local bundle="build/linux/x64/release/bundle"
+  install -dm755 "${pkgdir}/opt/vitter" "${pkgdir}/usr/bin" "${pkgdir}/usr/share/applications"
+  cp -a "${bundle}/." "${pkgdir}/opt/vitter/"
+  install -Dm755 "native/target/release/libvitter_core.so" "${pkgdir}/opt/vitter/lib/libvitter_core.so"
+  ln -sf /opt/vitter/vitter "${pkgdir}/usr/bin/vitter"
+  cat > "${pkgdir}/usr/share/applications/vitter.desktop" <<'EOF'
+[Desktop Entry]
+Name=Vitter
+Comment=Standalone cross-platform Viber desktop client
+Exec=/usr/bin/vitter
+Type=Application
+Categories=Network;InstantMessaging;
+Terminal=false
+EOF
+}

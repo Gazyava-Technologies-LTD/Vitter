@@ -3,6 +3,10 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+
+#include <shellapi.h>
 
 #include <memory>
 
@@ -23,11 +27,25 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetupDesktopShell();
+  void RemoveTrayIcon();
+  void ShowTrayContextMenu(HWND hwnd);
+  void ShowTrayNotification(const std::wstring& title,
+                            const std::wstring& body,
+                            bool play_sound);
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      desktop_channel_;
+
+  NOTIFYICONDATAW tray_icon_{};
+  bool tray_icon_added_ = false;
+  bool minimize_to_tray_ = true;
+  bool force_quit_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

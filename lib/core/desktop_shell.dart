@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// Formats a byte count into a compact human-readable string.
@@ -12,14 +13,21 @@ String formatBytes(int bytes) {
     value /= 1024;
     idx++;
   }
-  final formatted =
-      value >= 100 || idx == 0 ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
+  final formatted = value >= 100 || idx == 0
+      ? value.toStringAsFixed(0)
+      : value.toStringAsFixed(1);
   return '$formatted ${units[idx]}';
 }
 
-/// Cross-platform desktop shell helpers (Windows, macOS, Linux).
+/// Cross-platform desktop shell helpers (Windows, macOS, Linux):
+/// - URLs & file manager reveal
+/// - Windows native Win32 system tray, minimize-to-tray, `WM_DROPFILES` and balloon notifications
+/// - macOS Notification Center alerts (`osascript`)
+/// - Linux FreeDesktop notifications (`notify-send`)
 class DesktopShell {
   DesktopShell._();
+
+  static const _channel = MethodChannel('vitter/desktop');
 
   static Future<void> openUrl(String url) async {
     final uri = Uri.tryParse(url);
@@ -37,7 +45,60 @@ class DesktopShell {
     }
   }
 
+  static Future<void> setMinimizeToTray(bool enabled) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setMinimizeToTray', enabled);
+    } catch (_) {}
+  }
+
+  static Future<void> showNotification({
+    required String title,
+    required String body,
+    bool playSound = true,
+  }) async {
+    final cleanTitle = title.trim().isEmpty ? 'Vitter' : title.trim();
+    final cleanBody = body.trim();
+    if (cleanBody.isEmpty) return;
+
+    try {
+      if (Platform.isWindows) {
+        await _channel.invokeMethod<void>('showNotification', {
+          'title': cleanTitle,
+          'body': cleanBody,
+          'sound': playSound,
+        });
+      } else if (Platform.isMacOS) {
+        await Process.run(
+          'osascript',
+          [
+            '-e',
+            'display notification (system attribute "VITTER_BODY") with title (system attribute "VITTER_TITLE")'
+                '${playSound ? ' sound name "Glass"' : ''}',
+          ],
+          environment: {
+            'VITTER_TITLE': cleanTitle,
+            'VITTER_BODY': cleanBody,
+          },
+          runInShell: false,
+        );
+      } else if (Platform.isLinux) {
+        await Process.run(
+          'notify-send',
+          ['--app-name=Vitter', cleanTitle, cleanBody],
+          runInShell: false,
+        );
+      }
+    } catch (_) {}
+  }
+
   static Future<void> quitApp() async {
+    if (Platform.isWindows) {
+      try {
+        await _channel.invokeMethod<void>('quitApp');
+        return;
+      } catch (_) {}
+    }
     exit(0);
   }
 }

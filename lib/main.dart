@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'core/desktop_shell.dart';
 import 'core/update_service.dart';
 import 'core/viber_models.dart';
 import 'core/vitter_controller.dart';
@@ -26,15 +27,35 @@ class VitterApp extends StatefulWidget {
 
 class _VitterAppState extends State<VitterApp> {
   final VitterController _controller = VitterController();
+  bool? _lastMinimizeToTray;
 
   @override
   void initState() {
     super.initState();
+    _controller.addListener(_syncDesktopPrefs);
+    _controller.onIncomingNotification = (chatId, sender, preview) {
+      unawaited(
+        DesktopShell.showNotification(
+          title: sender,
+          body: preview,
+          playSound: _controller.notificationSound,
+        ),
+      );
+    };
     unawaited(_controller.initialize());
+  }
+
+  void _syncDesktopPrefs() {
+    final next = _controller.minimizeToTray;
+    if (_lastMinimizeToTray != next) {
+      _lastMinimizeToTray = next;
+      unawaited(DesktopShell.setMinimizeToTray(next));
+    }
   }
 
   @override
   void dispose() {
+    _controller.removeListener(_syncDesktopPrefs);
     _controller.dispose();
     super.dispose();
   }
