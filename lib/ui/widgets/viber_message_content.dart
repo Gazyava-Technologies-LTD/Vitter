@@ -334,7 +334,8 @@ class ViberMessageContent extends StatelessWidget {
         !isInternalMediaName;
 
     if (showText) {
-      final isTaskNote = isMyNotes || message.msgInfo.contains('checkedToken');
+      final isTaskNote =
+          message.msgInfo.contains('checkedToken') || message.noteChecked;
       final textWidget = SelectableText(
         message.text,
         style: theme.textTheme.bodyMedium?.copyWith(

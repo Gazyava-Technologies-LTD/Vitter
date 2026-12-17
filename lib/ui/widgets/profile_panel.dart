@@ -566,8 +566,9 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
         : (contact != null && _isReadablePhone(contact.phoneNumber)
             ? contact.phoneNumber
             : '');
-    final showPhone =
-        resolvedPhone.isNotEmpty && !widget.controller.hideOthersPhones;
+    final showPhone = !chat.isMyNotes &&
+        resolvedPhone.isNotEmpty &&
+        !widget.controller.hideOthersPhones;
     final onlineStatus = !chat.isGroup && !chat.isBusiness && !chat.isMyNotes
         ? widget.controller.onlineStatusFor(
             resolvedPhone.isNotEmpty ? resolvedPhone : chat.peerNumber,

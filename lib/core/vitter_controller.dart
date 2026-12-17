@@ -813,12 +813,19 @@ class VitterController extends ChangeNotifier {
 
       final lastText = (c['last_message_text'] as String? ?? '').trim();
       final lastSenderRaw = (c['last_message_sender'] as String? ?? '').trim();
-      final lastSender = lastSenderRaw.isNotEmpty
-          ? _resolveName(lastSenderRaw, lastSenderRaw)
-          : '';
-      final preview = (isGroup && lastSender.isNotEmpty && lastText.isNotEmpty)
-          ? '$lastSender: $lastText'
-          : lastText;
+      final isOwnSender = lastSenderRaw == 'You' ||
+          (_account.phone.isNotEmpty &&
+              lastSenderRaw.replaceFirst('+', '') ==
+                  _account.phone.replaceFirst('+', ''));
+      final lastSender = (chatType == 4 || isOwnSender)
+          ? ''
+          : (lastSenderRaw.isNotEmpty
+              ? _resolveName(lastSenderRaw, lastSenderRaw)
+              : '');
+      final preview =
+          (isGroup && chatType != 4 && lastSender.isNotEmpty && lastText.isNotEmpty)
+              ? '$lastSender: $lastText'
+              : lastText;
       final lastTime = (c['last_message_time'] as num?)?.toInt() ?? 0;
 
       return ViberChat(

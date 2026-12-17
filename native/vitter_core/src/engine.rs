@@ -1204,7 +1204,9 @@ async fn handle_command(
 
             if let Ok(mut s) = shared.lock() {
                 let my_phone = s.status.phone_number.clone();
-                let my_name = if s.status.display_name.is_empty() {
+                let my_name = if s.status.display_name.is_empty()
+                    || s.status.display_name == s.status.phone_number
+                {
                     "You".to_string()
                 } else {
                     s.status.display_name.clone()
@@ -1519,7 +1521,9 @@ async fn handle_command(
 
             if let Ok(mut s) = shared.lock() {
                 let my_phone = s.status.phone_number.clone();
-                let my_name = if s.status.display_name.is_empty() {
+                let my_name = if s.status.display_name.is_empty()
+                    || s.status.display_name == s.status.phone_number
+                {
                     "You".to_string()
                 } else {
                     s.status.display_name.clone()
@@ -1664,7 +1668,9 @@ async fn handle_command(
             }
             if let Ok(mut s) = shared.lock() {
                 let my_phone = s.status.phone_number.clone();
-                let my_name = if s.status.display_name.is_empty() {
+                let my_name = if s.status.display_name.is_empty()
+                    || s.status.display_name == s.status.phone_number
+                {
                     "You".to_string()
                 } else {
                     s.status.display_name.clone()
