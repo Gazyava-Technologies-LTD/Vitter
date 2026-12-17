@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_strings.dart';
+import '../../core/inline_audio_player.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
 
@@ -17,12 +18,14 @@ class ViberMessageContent extends StatelessWidget {
     required this.controller,
     required this.onOpenImage,
     required this.onOpenContact,
+    this.isMyNotes = false,
   });
 
   final ViberMessage message;
   final VitterController controller;
   final ValueChanged<String> onOpenImage;
   final void Function(String phoneOrId) onOpenContact;
+  final bool isMyNotes;
 
   Map<String, dynamic>? _parseMsgInfo() {
     if (message.msgInfo.trim().isEmpty) return null;
@@ -220,6 +223,7 @@ class ViberMessageContent extends StatelessWidget {
             theme,
             cs,
             tr,
+            info,
             hasLocal: hasLocal,
             hasThumb: hasThumb,
           ),
@@ -330,15 +334,43 @@ class ViberMessageContent extends StatelessWidget {
         !isInternalMediaName;
 
     if (showText) {
-      children.add(
-        SelectableText(
-          message.text,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: message.isOutgoing ? cs.onPrimaryContainer : cs.onSurface,
-            height: 1.35,
-          ),
+      final isTaskNote = isMyNotes || message.msgInfo.contains('checkedToken');
+      final textWidget = SelectableText(
+        message.text,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: message.isOutgoing ? cs.onPrimaryContainer : cs.onSurface,
+          height: 1.35,
+          decoration:
+              isTaskNote && message.noteChecked ? TextDecoration.lineThrough : null,
         ),
       );
+      if (isTaskNote) {
+        children.add(
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(right: 8, top: 1),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => controller.toggleNoteChecked(message),
+                  child: Icon(
+                    message.noteChecked
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 19,
+                    color: message.noteChecked ? cs.primary : cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Flexible(child: textWidget),
+            ],
+          ),
+        );
+      } else {
+        children.add(textWidget);
+      }
       if (message.mediaType == 0) {
         final inlineUrl = extractFirstUrl(message.text);
         if (inlineUrl != null) {
@@ -350,6 +382,57 @@ class ViberMessageContent extends StatelessWidget {
           );
         }
       }
+    }
+
+    // Interactive reactions chips
+    if (message.reactions.isNotEmpty) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final entry in message.reactions.entries)
+                InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => controller.toggleReaction(message, entry.key),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.surface.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(entry.key, style: const TextStyle(fontSize: 13)),
+                        if (entry.value.length > 1) ...[
+                          const SizedBox(width: 3),
+                          Text(
+                            '${entry.value.length}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
     }
 
     if (children.isEmpty) {
@@ -375,9 +458,14 @@ class ViberMessageContent extends StatelessWidget {
     return null;
   }
 
-  (String, List<String>)? _extractPoll(Map<String, dynamic>? info) {
+  (String, List<(String text, int votes, bool voted)>)? _extractPoll(
+    Map<String, dynamic>? info,
+  ) {
     if (info == null) return null;
     final poll = info['poll'] ?? info['Poll'] ?? info['survey'];
+    final myKey = controller.account.phone.isNotEmpty
+        ? controller.account.phone
+        : 'You';
     if (poll is Map<String, dynamic>) {
       final q = (poll['question'] ??
               poll['Question'] ??
@@ -388,11 +476,11 @@ class ViberMessageContent extends StatelessWidget {
           .toString()
           .trim();
       final optsRaw = poll['options'] ?? poll['Options'];
-      final opts = <String>[];
+      final opts = <(String, int, bool)>[];
       if (optsRaw is List) {
         for (final item in optsRaw) {
           if (item is String && item.trim().isNotEmpty) {
-            opts.add(item.trim());
+            opts.add((item.trim(), 0, false));
           } else if (item is Map) {
             final t = (item['text'] ??
                     item['Text'] ??
@@ -401,7 +489,13 @@ class ViberMessageContent extends StatelessWidget {
                     '')
                 .toString()
                 .trim();
-            if (t.isNotEmpty) opts.add(t);
+            final votes = (item['votes'] as num?)?.toInt() ??
+                (item['count'] as num?)?.toInt() ??
+                0;
+            final voters = item['voters'];
+            final voted = voters is List &&
+                (voters.contains(myKey) || voters.contains('You'));
+            if (t.isNotEmpty) opts.add((t, votes, voted));
           }
         }
       }
@@ -912,91 +1006,113 @@ class ViberMessageContent extends StatelessWidget {
         cs: cs,
       );
     }
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () {
-          if (hasLocal) {
-            controller.openLocalFile(message.mediaPath);
-          } else if (message.downloadId.isNotEmpty) {
-            controller.requestMediaDownload(message);
-          }
-        },
-        child: Container(
-          width: 228,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: cs.surface.withValues(alpha: 0.4),
+    final player = InlineAudioPlayer.instance;
+    final durSecs = message.duration > 10000
+        ? (message.duration / 1000).round()
+        : message.duration;
+    return ListenableBuilder(
+      listenable: player,
+      builder: (context, _) {
+        final playing = hasLocal && player.isPlaying(message.mediaPath);
+        final progress = hasLocal ? player.progressFor(message.mediaPath) : 0.0;
+        final elapsedStr =
+            playing ? formatDuration(player.elapsedSecondsFor(message.mediaPath)) : '';
+        const bars = [8, 14, 10, 18, 12, 16, 8, 14, 18, 10, 14, 8];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: InkWell(
             borderRadius: BorderRadius.circular(12),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: cs.primary,
-                  shape: BoxShape.circle,
-                ),
-                child: isDownloading && !hasLocal
-                    ? Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: cs.onPrimary,
-                        ),
-                      )
-                    : Icon(
-                        hasLocal
-                            ? Icons.play_arrow_rounded
-                            : Icons.mic_rounded,
-                        color: cs.onPrimary,
-                        size: 20,
-                      ),
+            onTap: () {
+              if (hasLocal) {
+                player.togglePlay(message.mediaPath, durationSeconds: durSecs);
+              } else if (message.downloadId.isNotEmpty) {
+                controller.requestMediaDownload(message);
+              }
+            },
+            child: Container(
+              width: 236,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: cs.surface.withValues(alpha: 0.4),
+                borderRadius: BorderRadius.circular(12),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Subtle static waveform bars
-                    Row(
-                      children: [
-                        for (final h in const [8, 14, 10, 18, 12, 16, 8, 14, 18, 10, 14, 8])
-                          Container(
-                            width: 3,
-                            height: h.toDouble(),
-                            margin: const EdgeInsets.only(right: 3),
-                            decoration: BoxDecoration(
-                              color: cs.primary.withValues(alpha: 0.65),
-                              borderRadius: BorderRadius.circular(2),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: cs.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: isDownloading && !hasLocal
+                        ? Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: cs.onPrimary,
                             ),
+                          )
+                        : Icon(
+                            playing
+                                ? Icons.stop_rounded
+                                : (hasLocal
+                                    ? Icons.play_arrow_rounded
+                                    : Icons.mic_rounded),
+                            color: cs.onPrimary,
+                            size: 20,
                           ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            for (var i = 0; i < bars.length; i++)
+                              Container(
+                                width: 3,
+                                height: bars[i].toDouble(),
+                                margin: const EdgeInsets.only(right: 3),
+                                decoration: BoxDecoration(
+                                  color: playing && (i / bars.length) <= progress
+                                      ? cs.primary
+                                      : cs.primary.withValues(alpha: 0.35),
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          playing && elapsedStr.isNotEmpty
+                              ? (dur.isNotEmpty ? '$elapsedStr / $dur' : elapsedStr)
+                              : (dur.isNotEmpty
+                                  ? '${tr.voiceLabel} · $dur'
+                                  : tr.voiceLabel),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ],
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      dur.isNotEmpty ? '${tr.voiceLabel} · $dur' : tr.voiceLabel,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: cs.onSurfaceVariant,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
   Widget _buildStickerCard(
     ThemeData theme,
     ColorScheme cs,
-    AppStrings tr, {
+    AppStrings tr,
+    Map<String, dynamic>? info, {
     required bool hasLocal,
     required bool hasThumb,
   }) {
@@ -1007,6 +1123,19 @@ class ViberMessageContent extends StatelessWidget {
         padding: const EdgeInsets.only(bottom: 4),
         child: Image.file(
           File(path),
+          width: 148,
+          height: 148,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => const SizedBox(),
+        ),
+      );
+    }
+    final stickerUrl = (info?['stickerUrl'] ?? info?['StickerUrl'] ?? '').toString().trim();
+    if (stickerUrl.startsWith('http://') || stickerUrl.startsWith('https://')) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Image.network(
+          stickerUrl,
           width: 148,
           height: 148,
           fit: BoxFit.contain,
@@ -1143,13 +1272,14 @@ class ViberMessageContent extends StatelessWidget {
 
   Widget _buildPollCard(
     String question,
-    List<String> options,
+    List<(String text, int votes, bool voted)> options,
     ThemeData theme,
     ColorScheme cs,
     AppStrings tr,
   ) {
+    final totalVotes = options.fold<int>(0, (acc, o) => acc + o.$2);
     return Container(
-      width: 280,
+      width: 288,
       margin: const EdgeInsets.only(bottom: 6),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1171,22 +1301,96 @@ class ViberMessageContent extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
+              if (totalVotes > 0) ...[
+                const Spacer(),
+                Text(
+                  tr.pollVotesCount(totalVotes),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
             ],
           ),
           if (question.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(question, style: theme.textTheme.titleSmall),
           ],
-          for (final opt in options.take(6))
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.only(top: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+          for (var i = 0; i < options.length && i < 6; i++)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: InkWell(
                 borderRadius: BorderRadius.circular(8),
+                onTap: () => controller.votePoll(message, i),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: options[i].$3
+                        ? cs.primaryContainer.withValues(alpha: 0.75)
+                        : cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(8),
+                    border: options[i].$3
+                        ? Border.all(color: cs.primary.withValues(alpha: 0.6))
+                        : null,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            options[i].$3
+                                ? Icons.check_circle_rounded
+                                : Icons.radio_button_unchecked_rounded,
+                            size: 15,
+                            color: options[i].$3
+                                ? cs.primary
+                                : cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              options[i].$1,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: options[i].$3
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
+                              ),
+                            ),
+                          ),
+                          if (totalVotes > 0) ...[
+                            const SizedBox(width: 6),
+                            Text(
+                              '${((options[i].$2 * 100) / totalVotes).round()}%',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (totalVotes > 0) ...[
+                        const SizedBox(height: 4),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: LinearProgressIndicator(
+                            minHeight: 3,
+                            value: options[i].$2 / totalVotes,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-              child: Text(opt, style: theme.textTheme.bodySmall),
             ),
         ],
       ),
@@ -1283,9 +1487,18 @@ class ViberMessageContent extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: OutlinedButton(
-                onPressed: btn.$2.startsWith('http')
-                    ? () => controller.openExternalUrl(btn.$2)
-                    : null,
+                onPressed: () {
+                  if (btn.$2.startsWith('http://') ||
+                      btn.$2.startsWith('https://')) {
+                    controller.openExternalUrl(btn.$2);
+                  } else if (btn.$2.isNotEmpty) {
+                    controller.sendBotAction(message.chatId, {
+                      'ActionType': 'reply',
+                      'ActionBody': btn.$2,
+                      'Text': btn.$1,
+                    });
+                  }
+                },
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size(double.infinity, 34),
                   padding: const EdgeInsets.symmetric(horizontal: 10),

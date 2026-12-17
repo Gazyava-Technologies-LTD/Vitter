@@ -205,4 +205,112 @@ class AppStrings {
   String get updateOpenRelease => isRu ? 'Открыть релиз' : 'Open release';
   String updateErrorMsg(Object err) =>
       isRu ? 'Ошибка обновления: $err' : 'Update failed: $err';
+
+  // Message actions & context menu
+  String get actionReply => isRu ? 'Ответить' : 'Reply';
+  String get actionForward => isRu ? 'Переслать' : 'Forward';
+  String get actionEdit => isRu ? 'Изменить' : 'Edit';
+  String get actionDelete => isRu ? 'Удалить' : 'Delete';
+  String get actionDeleteForMe => isRu ? 'Удалить для меня' : 'Delete for me';
+  String get actionDeleteForAll =>
+      isRu ? 'Удалить для всех' : 'Delete for everyone';
+  String get actionPin => isRu ? 'Закрепить' : 'Pin';
+  String get actionUnpin => isRu ? 'Открепить' : 'Unpin';
+  String get actionCopy => isRu ? 'Копировать текст' : 'Copy text';
+  String get actionSaveAs => isRu ? 'Сохранить как…' : 'Save as…';
+  String get editedLabel => isRu ? 'ред.' : 'edited';
+  String get pinnedMessageLabel =>
+      isRu ? 'Закреплённое сообщение' : 'Pinned message';
+  String get replyingToLabel => isRu ? 'Ответ на сообщение' : 'Replying to';
+  String get editingMessageLabel =>
+      isRu ? 'Редактирование сообщения' : 'Editing message';
+  String get savedToast => isRu ? 'Файл сохранён' : 'File saved';
+  String get forwardToTitle => isRu ? 'Переслать в чат' : 'Forward to chat';
+  String get deleteMessageTitle =>
+      isRu ? 'Удалить сообщение?' : 'Delete message?';
+
+  // Attachments, pickers & voice recording
+  String get attachTooltip => isRu ? 'Прикрепить' : 'Attach';
+  String get attachPhotoVideo => isRu ? 'Фото или видео' : 'Photo or video';
+  String get attachFile => isRu ? 'Файл' : 'File';
+  String get attachLocation => isRu ? 'Геопозиция' : 'Location';
+  String get attachContact => isRu ? 'Контакт' : 'Contact';
+  String get attachPoll => isRu ? 'Опрос' : 'Poll';
+  String get attachAudio => isRu ? 'Аудиофайл' : 'Audio file';
+  String get recordVoiceTooltip =>
+      isRu ? 'Записать голосовое' : 'Record voice message';
+  String get stopRecordingTooltip =>
+      isRu ? 'Остановить и отправить' : 'Stop and send';
+  String get cancelRecordingTooltip => isRu ? 'Отменить запись' : 'Cancel';
+  String get recordingVoiceLabel => isRu ? 'Запись…' : 'Recording…';
+  String get emojiPickerTooltip =>
+      isRu ? 'Эмодзи, стикеры и GIF' : 'Emoji, stickers & GIF';
+  String get tabEmoji => isRu ? 'Эмодзи' : 'Emoji';
+  String get tabStickers => isRu ? 'Стикеры' : 'Stickers';
+  String get tabGif => 'GIF';
+  String get chooseGifFile => isRu ? 'Выбрать GIF-файл' : 'Choose GIF file';
+  String get sendGifUrlHint =>
+      isRu ? 'Вставьте URL GIF или выберите файл…' : 'Paste GIF URL or pick file…';
+  String get sendLabel => isRu ? 'Отправить' : 'Send';
+  String get cancelLabel => isRu ? 'Отмена' : 'Cancel';
+  String get createPollTitle => isRu ? 'Новый опрос' : 'Create poll';
+  String get pollQuestionHint => isRu ? 'Вопрос опроса' : 'Poll question';
+  String get pollOptionHint => isRu ? 'Вариант ответа' : 'Option';
+  String get addOptionLabel => isRu ? 'Добавить вариант' : 'Add option';
+  String pollVotesCount(int count) => isRu ? '$count гол.' : '$count votes';
+  String get sendLocationTitle =>
+      isRu ? 'Отправить геопозицию' : 'Send location';
+  String get latitudeLabel => isRu ? 'Широта (lat)' : 'Latitude';
+  String get longitudeLabel => isRu ? 'Долгота (lon)' : 'Longitude';
+  String get addressOptionalLabel =>
+      isRu ? 'Название места (необязательно)' : 'Place name (optional)';
+  String get sendContactTitle => isRu ? 'Отправить контакт' : 'Send contact';
+  String get pasteImagePrompt =>
+      isRu ? 'Изображение из буфера обмена отправлено' : 'Clipboard image sent';
+  String get dropFilesHint =>
+      isRu ? 'Отпустите файлы для отправки в чат' : 'Drop files to send to chat';
+
+  // Global search, online status, groups, contacts & chat management
+  String get globalSearchMode => isRu ? 'Сообщения' : 'Messages';
+  String get globalSearchEmpty =>
+      isRu ? 'Введите запрос для поиска по всем чатам' : 'Type to search across all chats';
+  String get onlineNowLabel => isRu ? 'в сети' : 'online';
+  String lastSeenLabel(String time) =>
+      isRu ? 'был(а) в сети $time' : 'last seen $time';
+  String get archivedChatsLabel => isRu ? 'Архив' : 'Archived';
+  String get backToChatsLabel => isRu ? 'Назад к чатам' : 'Back to chats';
+  String get actionArchive => isRu ? 'В архив' : 'Archive';
+  String get actionUnarchive => isRu ? 'Из архива' : 'Unarchive';
+  String get actionClearHistory => isRu ? 'Очистить историю' : 'Clear history';
+  String get actionDeleteChat => isRu ? 'Удалить чат' : 'Delete chat';
+  String get newGroupTitle => isRu ? 'Новая группа' : 'New group';
+  String get groupNameHint => isRu ? 'Название группы' : 'Group name';
+  String get selectMembersLabel =>
+      isRu ? 'Выберите участников' : 'Select members';
+  String get createLabel => isRu ? 'Создать' : 'Create';
+  String get addContactTitle => isRu ? 'Новый контакт' : 'New contact';
+  String get phoneNumberHint =>
+      isRu ? 'Номер телефона (+375…)' : 'Phone number (+…)';
+  String get contactNameHint => isRu ? 'Имя контакта' : 'Contact name';
+  String get renameGroupTitle =>
+      isRu ? 'Переименовать группу' : 'Rename group';
+  String get renameContactTitle =>
+      isRu ? 'Переименовать контакт' : 'Rename contact';
+  String get addMembersTitle =>
+      isRu ? 'Добавить участников' : 'Add members';
+  String get removeMemberTooltip => isRu ? 'Исключить' : 'Remove';
+  String get leaveGroupAction => isRu ? 'Покинуть группу' : 'Leave group';
+  String get leaveGroupConfirm => isRu
+      ? 'Выйти из этой группы и удалить чат?'
+      : 'Leave this group and remove the chat?';
+  String get blockContactAction => isRu ? 'Заблокировать' : 'Block contact';
+  String get unblockContactAction =>
+      isRu ? 'Разблокировать' : 'Unblock contact';
+  String get blockedBadge => isRu ? 'Заблокирован' : 'Blocked';
+  String get joinByLinkTitle =>
+      isRu ? 'Войти по ссылке-приглашению' : 'Join via invite link';
+  String get inviteLinkHint =>
+      isRu ? 'Вставьте ссылку invite.viber.com/…' : 'Paste invite.viber.com/… link';
+  String get openLabel => isRu ? 'Открыть' : 'Open';
+  String get saveLabel => isRu ? 'Сохранить' : 'Save';
 }

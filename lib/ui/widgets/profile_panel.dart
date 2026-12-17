@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/app_strings.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
+import 'compose_dialogs.dart';
 import 'viber_message_content.dart';
 
 enum ProfilePanelMode { chatInfo, memberProfile, myProfile }
@@ -68,6 +69,103 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  String _formatOnlineSubtitle(ViberOnlineStatus st, AppStrings tr) {
+    if (st.isOnline) return tr.onlineNowLabel;
+    if (st.lastOnlineMs <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(st.lastOnlineMs).toLocal();
+    final now = DateTime.now();
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+      return tr.lastSeenLabel('$hh:$mm');
+    }
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mo = dt.month.toString().padLeft(2, '0');
+    return tr.lastSeenLabel('$dd.$mo $hh:$mm');
+  }
+
+  Future<bool> _confirmDialog(
+    BuildContext context,
+    String title,
+    String message,
+    String confirmLabel,
+  ) async {
+    final tr = AppStrings.of(context);
+    final res = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(tr.cancelLabel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    return res == true;
+  }
+
+  Future<void> _showAddMembersToGroup(BuildContext context, ViberChat chat) async {
+    final tr = AppStrings.of(context);
+    final existing = widget.controller.members
+        .map((m) => m.phone.isNotEmpty ? m.phone : m.contactId)
+        .toSet();
+    final candidates = widget.controller.contacts
+        .where((c) => c.phoneNumber.isNotEmpty && !existing.contains(c.phoneNumber))
+        .toList();
+    final chosen = <String>{};
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: Text(tr.addMembersTitle),
+          content: SizedBox(
+            width: 360,
+            height: 320,
+            child: ListView.builder(
+              itemCount: candidates.length,
+              itemBuilder: (_, idx) {
+                final c = candidates[idx];
+                return CheckboxListTile(
+                  dense: true,
+                  value: chosen.contains(c.phoneNumber),
+                  title: Text(c.name.isNotEmpty ? c.name : c.phoneNumber),
+                  subtitle: Text(c.phoneNumber),
+                  onChanged: (v) => setState(() {
+                    if (v == true) {
+                      chosen.add(c.phoneNumber);
+                    } else {
+                      chosen.remove(c.phoneNumber);
+                    }
+                  }),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(tr.cancelLabel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(chosen.isNotEmpty),
+              child: Text(tr.saveLabel),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true && chosen.isNotEmpty) {
+      widget.controller.groupAddMembers(chat.groupId, chosen.toList());
+    }
   }
 
   @override
@@ -381,7 +479,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           ),
         ],
         const SizedBox(height: 20),
-        if (directPeer.isNotEmpty)
+        if (directPeer.isNotEmpty) ...[
           FilledButton.icon(
             onPressed: () {
               widget.controller.openChat('peer:$directPeer');
@@ -390,6 +488,52 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             icon: const Icon(Icons.chat_rounded, size: 18),
             label: Text(tr.writeMessage),
           ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () async {
+                    final next = await showTextInputDialog(
+                      context,
+                      title: tr.renameContactTitle,
+                      hint: tr.contactNameHint,
+                      initialValue: m.name,
+                    );
+                    if (next != null && next.isNotEmpty) {
+                      widget.controller.renameContact(directPeer, next);
+                    }
+                  },
+                  icon: const Icon(Icons.edit_rounded, size: 16),
+                  label: Text(tr.actionEdit),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    final blocked = contact?.isBlocked == true;
+                    widget.controller.setContactBlocked(directPeer, !blocked);
+                  },
+                  icon: Icon(
+                    contact?.isBlocked == true
+                        ? Icons.lock_open_rounded
+                        : Icons.block_rounded,
+                    size: 16,
+                    color: contact?.isBlocked == true ? cs.primary : cs.error,
+                  ),
+                  label: Text(
+                    contact?.isBlocked == true
+                        ? tr.unblockContactAction
+                        : tr.blockContactAction,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (displayPhone.isNotEmpty && !widget.controller.hideOthersPhones) ...[
           const SizedBox(height: 16),
           _buildInfoTile(
@@ -424,6 +568,14 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             : '');
     final showPhone =
         resolvedPhone.isNotEmpty && !widget.controller.hideOthersPhones;
+    final onlineStatus = !chat.isGroup && !chat.isBusiness && !chat.isMyNotes
+        ? widget.controller.onlineStatusFor(
+            resolvedPhone.isNotEmpty ? resolvedPhone : chat.peerNumber,
+          )
+        : null;
+    final onlineStr = onlineStatus != null
+        ? _formatOnlineSubtitle(onlineStatus, tr)
+        : '';
     final subtitle = chat.isMyNotes
         ? tr.myNotesSubtitle
         : chat.isBusiness
@@ -432,9 +584,11 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                 ? tr.participantsCount(
                     members.isNotEmpty ? members.length : chat.memberCount,
                   )
-                : (showPhone
-                    ? _formatPhone(resolvedPhone)
-                    : tr.directChatSubtitle);
+                : (onlineStr.isNotEmpty
+                    ? onlineStr
+                    : (showPhone
+                        ? _formatPhone(resolvedPhone)
+                        : tr.directChatSubtitle));
 
     final sharedKind = switch (_sharedTab) {
       1 => 'files',
@@ -473,6 +627,30 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                 style: theme.textTheme.titleLarge,
               ),
             ),
+            if (!chat.isMyNotes)
+              IconButton(
+                tooltip: chat.isGroup
+                    ? tr.renameGroupTitle
+                    : tr.renameContactTitle,
+                visualDensity: VisualDensity.compact,
+                onPressed: () async {
+                  final next = await showTextInputDialog(
+                    context,
+                    title: chat.isGroup
+                        ? tr.renameGroupTitle
+                        : tr.renameContactTitle,
+                    hint: chat.isGroup ? tr.groupNameHint : tr.contactNameHint,
+                    initialValue: chat.name,
+                  );
+                  if (next == null || next.isEmpty) return;
+                  if (chat.isGroup && chat.groupId > 0) {
+                    widget.controller.groupRename(chat.groupId, next);
+                  } else if (chat.peerNumber.isNotEmpty) {
+                    widget.controller.renameContact(chat.peerNumber, next);
+                  }
+                },
+                icon: const Icon(Icons.edit_rounded, size: 17),
+              ),
           ],
         ),
         const SizedBox(height: 4),
@@ -480,7 +658,9 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           subtitle,
           textAlign: TextAlign.center,
           style: theme.textTheme.bodySmall?.copyWith(
-            color: cs.onSurfaceVariant,
+            color: onlineStatus?.isOnline == true
+                ? const Color(0xFF4CAF50)
+                : cs.onSurfaceVariant,
           ),
         ),
         const SizedBox(height: 16),
@@ -564,6 +744,14 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                   ),
                 ),
               ),
+              const Spacer(),
+              if (chat.groupId > 0)
+                IconButton(
+                  tooltip: tr.addMembersTitle,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _showAddMembersToGroup(context, chat),
+                  icon: const Icon(Icons.person_add_rounded, size: 18),
+                ),
             ],
           ),
           const SizedBox(height: 8),
@@ -578,8 +766,95 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
               ),
             )
           else
-            for (final m in members) _buildMemberRow(m, theme, cs, tr),
+            for (final m in members) _buildMemberRow(m, theme, cs, tr, chat: chat),
         ],
+        const SizedBox(height: 20),
+        Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.35)),
+        const SizedBox(height: 12),
+        if (!chat.isGroup && !chat.isMyNotes && chat.peerNumber.isNotEmpty) ...[
+          OutlinedButton.icon(
+            onPressed: () {
+              final blocked = contact?.isBlocked == true;
+              widget.controller.setContactBlocked(chat.peerNumber, !blocked);
+            },
+            icon: Icon(
+              contact?.isBlocked == true
+                  ? Icons.lock_open_rounded
+                  : Icons.block_rounded,
+              size: 18,
+              color: contact?.isBlocked == true ? cs.primary : cs.error,
+            ),
+            label: Text(
+              contact?.isBlocked == true
+                  ? tr.unblockContactAction
+                  : tr.blockContactAction,
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        OutlinedButton.icon(
+          onPressed: () {
+            widget.controller.setChatArchived(chat, !chat.isArchived);
+          },
+          icon: Icon(
+            chat.isArchived
+                ? Icons.unarchive_rounded
+                : Icons.archive_outlined,
+            size: 18,
+          ),
+          label: Text(chat.isArchived ? tr.actionUnarchive : tr.actionArchive),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final ok = await _confirmDialog(
+              context,
+              tr.actionClearHistory,
+              chat.name,
+              tr.actionClearHistory,
+            );
+            if (ok) widget.controller.clearChatHistory(chat);
+          },
+          icon: const Icon(Icons.cleaning_services_rounded, size: 18),
+          label: Text(tr.actionClearHistory),
+        ),
+        const SizedBox(height: 8),
+        if (chat.isGroup && !chat.isMyNotes && chat.groupId > 0)
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(foregroundColor: cs.error),
+            onPressed: () async {
+              final ok = await _confirmDialog(
+                context,
+                tr.leaveGroupAction,
+                tr.leaveGroupConfirm,
+                tr.leaveGroupAction,
+              );
+              if (ok) {
+                widget.controller.groupLeave(chat.groupId);
+                widget.onClose();
+              }
+            },
+            icon: const Icon(Icons.exit_to_app_rounded, size: 18),
+            label: Text(tr.leaveGroupAction),
+          )
+        else if (!chat.isMyNotes)
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(foregroundColor: cs.error),
+            onPressed: () async {
+              final ok = await _confirmDialog(
+                context,
+                tr.actionDeleteChat,
+                chat.name,
+                tr.actionDeleteChat,
+              );
+              if (ok) {
+                widget.controller.deleteChat(chat);
+                widget.onClose();
+              }
+            },
+            icon: const Icon(Icons.delete_outline_rounded, size: 18),
+            label: Text(tr.actionDeleteChat),
+          ),
       ],
     );
   }
@@ -960,8 +1235,9 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     ViberMember m,
     ThemeData theme,
     ColorScheme cs,
-    AppStrings tr,
-  ) {
+    AppStrings tr, {
+    ViberChat? chat,
+  }) {
     final hasImg = m.avatarPath.isNotEmpty && File(m.avatarPath).existsSync();
     return InkWell(
       borderRadius: BorderRadius.circular(10),
@@ -1026,6 +1302,24 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: cs.onPrimaryContainer,
                   ),
+                ),
+              ),
+            if (chat != null &&
+                chat.isGroup &&
+                chat.groupId > 0 &&
+                !m.isAdmin &&
+                (m.phone.isNotEmpty || m.contactId.isNotEmpty))
+              IconButton(
+                tooltip: tr.removeMemberTooltip,
+                visualDensity: VisualDensity.compact,
+                onPressed: () {
+                  final key = m.phone.isNotEmpty ? m.phone : m.contactId;
+                  widget.controller.groupRemoveMembers(chat.groupId, [key]);
+                },
+                icon: Icon(
+                  Icons.person_remove_rounded,
+                  size: 16,
+                  color: cs.onSurfaceVariant,
                 ),
               ),
           ],
