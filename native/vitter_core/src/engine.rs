@@ -1558,13 +1558,18 @@ async fn handle_incoming_packet(
                     &encode_sync_history_handshake(active_udid, seq_hs),
                 )
                 .await;
+            let seq_ct = sn.alloc_seq();
+            let r_ct = sn
+                .send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes())
+                .await;
             trace_log(
                 shared,
                 &format!(
-                    "TX_POST134: 449={} 184={} 483={}",
+                    "TX_POST134: 449={} 184={} 483={} 834={}",
                     r_g2.is_ok(),
                     r_g1.is_ok(),
-                    r_hs.is_ok()
+                    r_hs.is_ok(),
+                    r_ct.is_ok()
                 ),
             );
             None

@@ -70,8 +70,8 @@ pub const SYSTEM_TYPE_MACOS_DESKTOP: u16 = 5;
 pub const SYSTEM_TYPE_LINUX_DESKTOP: u16 = 6;
 pub const DEFAULT_LOGIN_FLAGS: u8 = 6;
 pub const DEFAULT_CLIENT_FLAGS: u64 = 0x2000;
-/// `(patch + 10 * (minor + 10 * major)) | 0x3000` for 29.9.2 -> `(2 + 10*(9 + 10*29)) | 0x3000` = `0x3BBA`
-pub const APP_VER_PACKED: u16 = (2 + 10 * (9 + 10 * 29)) | 0x3000;
+/// `(patch + 10 * (minor + 10 * major)) | 0x3000` -> for `29.9.2` Viber uses `(0 + 10*(9 + 10*29)) | 0x3000 = 0x3BB0`.
+pub const APP_VER_PACKED: u16 = 0x3BB0;
 pub const DEFAULT_SYS_FEATURES: u32 = ((PROTOCOL_VERSION as u32) << 16) | 0x492;
 
 pub fn current_system_type() -> u16 {
@@ -124,20 +124,20 @@ pub fn encode_keep_alive() -> Vec<u8> {
     bytes
 }
 
-/// `CSecureLoginMsg` (opcode 89, 84 bytes).
+/// `CSecureLoginMsg` (opcode 89, 84 bytes, verified against `Viber.exe` `sub_141149B80` + live trace).
 pub fn encode_secure_login(cid: u32, udid: &[u8; 20], system_type: u16) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32(cid);
     w.write_raw(udid);
-    w.write_u8(DEFAULT_LOGIN_FLAGS);
+    w.write_u8(7); // flags = 3 | 4 (desktop foreground + E2EE, `0x141149c2a..0x141149c44`)
     w.write_u32(0); // reconnect_counter
     w.write_raw(&[0u8; 32]); // reconnect_mac
-    w.write_u16(system_type);
-    w.write_u64(0); // last_received_message_token (`sub_14132E9D0`, 0 on initial sync)
-    w.write_u16(PROTOCOL_VERSION);
-    w.write_u8(1); // network_type = WiFi/Ethernet
-    w.write_u16(0); // mcc
-    w.write_u64(now_unix_secs());
+    w.write_u16(PROTOCOL_VERSION); // offset 61: protocol_ver = 51
+    w.write_u64(0); // offset 63: last_received_message_token (`sub_14132E9D0`)
+    w.write_u16(system_type); // offset 71: system_type (4=Win, 5=Mac, 6=Linux)
+    w.write_u8(1); // offset 73: network_type = WiFi/Ethernet
+    w.write_u16(0); // offset 74: mcc
+    w.write_u64(now_unix_millis()); // offset 76: client timestamp in milliseconds
     let bytes = w.into_bytes();
     debug_assert_eq!(bytes.len(), 84);
     bytes
@@ -1485,6 +1485,21 @@ impl UpdatePublicGroupsMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_login_places_proto_ver_before_sys_type() {
+        let udid = [0x33u8; 20];
+        let buf = encode_secure_login(0, &udid, SYSTEM_TYPE_WINDOWS_DESKTOP);
+        assert_eq!(buf.len(), 84);
+        assert_eq!(buf[24], 7);
+        assert_eq!(u16::from_le_bytes([buf[61], buf[62]]), PROTOCOL_VERSION);
+        assert_eq!(
+            u16::from_le_bytes([buf[71], buf[72]]),
+            SYSTEM_TYPE_WINDOWS_DESKTOP
+        );
+        let ts = u64::from_le_bytes(buf[76..84].try_into().unwrap());
+        assert!(ts > 1_000_000_000_000, "timestamp must be in milliseconds");
+    }
 
     #[test]
     fn login_response_places_sys_features_after_last_token() {
