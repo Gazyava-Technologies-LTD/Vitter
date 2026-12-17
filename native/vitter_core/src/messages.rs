@@ -36,9 +36,13 @@ pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
 pub const OP_RECOVER_GROUPS: u16 = 184;
 pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
 pub const OP_UPDATE_PUBLIC_GROUPS: u16 = 217;
+pub const OP_GET_PUBLIC_GROUP_INFO: u16 = 226;
+pub const OP_GET_PUBLIC_GROUP_INFO_REPLY: u16 = 227;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
+pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
+pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
 pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
 pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
@@ -46,6 +50,10 @@ pub const OP_RECOVER_GROUP_CHATS: u16 = 449;
 pub const OP_RECOVER_GROUP_CHATS_REPLY: u16 = 450;
 pub const OP_RECOVER_PUBLIC_ACCOUNTS: u16 = 451;
 pub const OP_RECOVER_PUBLIC_ACCOUNTS_REPLY: u16 = 452;
+pub const OP_SYNC_DATA_TO_MY_DEVICES: u16 = 483;
+pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_1: u16 = 484;
+pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_2: u16 = 485;
+pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_3: u16 = 486;
 pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
 pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
 pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
@@ -689,6 +697,60 @@ pub fn encode_address_book_for_secondary_ack(
 
 pub fn encode_get_personal_details(seq: u32) -> Vec<u8> {
     seq.to_le_bytes().to_vec()
+}
+
+/// `CGetPublicGroupInfoMsg` (opcode 226, `sub_1411C8060`): `UDID(20B) + GroupID(u64) + Seq(u32)`.
+pub fn encode_get_public_group_info(udid: &[u8; 20], group_id: u64, seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+/// `CEnd2EndInitiateSecondarySyncMsg` (opcode 350 / `0x15e`, `sub_14112D6A0`): `Seq(u32)`.
+pub fn encode_initiate_secondary_sync(seq: u32) -> Vec<u8> {
+    seq.to_le_bytes().to_vec()
+}
+
+/// `CSyncDataToMyDevicesMsg` (opcode 483 / `0x1e3`, `sub_1402500B0` -> `sub_1410E5CE1` ->
+/// `sub_1410F4DB0` -> `sub_1410FA950` + `sub_1410F5BD0`).
+///
+/// Triggers the "Sync chat history?" prompt on the primary phone when called with
+/// `{"Type":"SyncHistory","Action":"Handshake","SecondaryID":"<udid_hex>"}`,
+/// `op_code = 0`, `sync_flags = 1`.
+pub fn encode_sync_data_to_my_devices(
+    udid: &[u8; 20],
+    payload: &[u8],
+    op_code: u16,
+    sync_flags: u64,
+    seq: u32,
+    object_id: u64,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    // EncryptedData: ArrayU32<u8>
+    w.write_u32(payload.len() as u32);
+    w.write_raw(payload);
+    // DataTag: Bytes16
+    w.write_raw(&[0u8; 16]);
+    // RatchetMap: count = 0
+    w.write_u16(0);
+    w.write_u16(op_code);
+    w.write_u64(sync_flags);
+    w.write_u32(seq);
+    w.write_u64(object_id);
+    w.into_bytes()
+}
+
+/// Builds the exact `RestoreHistoryManager::restoreFromPrimary` JSON handshake payload
+/// (`sub_1404FEB9C` -> `sub_1404FCE50`).
+pub fn encode_sync_history_handshake(udid: &[u8; 20], seq: u32) -> Vec<u8> {
+    let udid_hex = hex::encode(udid);
+    let json = format!(
+        r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
+    );
+    encode_sync_data_to_my_devices(udid, json.as_bytes(), 0, 1, seq, 0)
 }
 
 pub fn encode_sync_conversation(

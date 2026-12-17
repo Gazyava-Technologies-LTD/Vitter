@@ -636,7 +636,9 @@ async fn connect_authenticated(
         });
     }
 
-    // Request groups & personal details immediately after login
+    // Send immediate KeepAlive probe + initial group/profile recovery
+    let seq_ka = sn.alloc_seq();
+    let r_ka = sn.send_packet(OP_KEEP_ALIVE, seq_ka, 0, &encode_keep_alive()).await;
     let seq_g1 = sn.alloc_seq();
     let r1 = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
     let seq_g2 = sn.alloc_seq();
@@ -648,7 +650,8 @@ async fn connect_authenticated(
     trace_log(
         shared,
         &format!(
-            "TX_INIT: 184={} 449={} 451={} 728={}",
+            "TX_INIT: ka={} 184={} 449={} 451={} 728={}",
+            r_ka.is_ok(),
             r1.is_ok(),
             r2.is_ok(),
             r3.is_ok(),
@@ -826,9 +829,34 @@ async fn handle_command(
                 let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
                 let seq3 = sn.alloc_seq();
                 let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
+                let seq4 = sn.alloc_seq();
+                let r4 = sn
+                    .send_packet(
+                        OP_END2END_INITIATE_SECONDARY_SYNC,
+                        seq4,
+                        0,
+                        &encode_initiate_secondary_sync(seq4),
+                    )
+                    .await;
+                let seq5 = sn.alloc_seq();
+                let r5 = sn
+                    .send_packet(
+                        OP_SYNC_DATA_TO_MY_DEVICES,
+                        seq5,
+                        0,
+                        &encode_sync_history_handshake(active_udid, seq5),
+                    )
+                    .await;
                 trace_log(
                     shared,
-                    &format!("TX_SYNC: 184={} 449={} 451={}", r1.is_ok(), r2.is_ok(), r3.is_ok()),
+                    &format!(
+                        "TX_SYNC: 184={} 449={} 451={} 350={} 483={}",
+                        r1.is_ok(),
+                        r2.is_ok(),
+                        r3.is_ok(),
+                        r4.is_ok(),
+                        r5.is_ok()
+                    ),
                 );
                 // Request detailed member info for all known groups
                 let group_ids: Vec<u64> = shared
@@ -1484,9 +1512,33 @@ async fn handle_incoming_packet(
             let r_g1 = sn
                 .send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(active_udid))
                 .await;
+            let seq_e2e = sn.alloc_seq();
+            let r_e2e = sn
+                .send_packet(
+                    OP_END2END_INITIATE_SECONDARY_SYNC,
+                    seq_e2e,
+                    0,
+                    &encode_initiate_secondary_sync(seq_e2e),
+                )
+                .await;
+            let seq_hs = sn.alloc_seq();
+            let r_hs = sn
+                .send_packet(
+                    OP_SYNC_DATA_TO_MY_DEVICES,
+                    seq_hs,
+                    0,
+                    &encode_sync_history_handshake(active_udid, seq_hs),
+                )
+                .await;
             trace_log(
                 shared,
-                &format!("TX_POST134: 449={} 184={}", r_g2.is_ok(), r_g1.is_ok()),
+                &format!(
+                    "TX_POST134: 449={} 184={} 350={} 483={}",
+                    r_g2.is_ok(),
+                    r_g1.is_ok(),
+                    r_e2e.is_ok(),
+                    r_hs.is_ok()
+                ),
             );
             None
         }
@@ -1537,10 +1589,10 @@ async fn handle_incoming_packet(
                     let seq = sn.alloc_seq();
                     let _ = sn
                         .send_packet(
-                            OP_GET_GROUP_INFO,
+                            OP_GET_PUBLIC_GROUP_INFO,
                             seq,
                             0,
-                            &encode_get_group_info(active_udid, gid, seq),
+                            &encode_get_public_group_info(active_udid, gid, seq),
                         )
                         .await;
                 }
