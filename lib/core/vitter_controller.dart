@@ -16,6 +16,7 @@ class VitterController extends ChangeNotifier {
   Timer? _eventTimer;
   Timer? _qrExpiryTimer;
   Timer? _typingStopTimer;
+  Timer? _syncSafetyTimer;
   final Map<String, Timer> _typingClearTimers = {};
 
   bool _disposed = false;
@@ -25,6 +26,7 @@ class VitterController extends ChangeNotifier {
   ViberQrState _qrState = const ViberQrState();
   ViberAccount _account = const ViberAccount();
   List<ViberChat> _chats = const [];
+  List<ViberContact> _contacts = const [];
   String? _selectedChatId;
   List<ViberMessage> _messages = const [];
   List<ViberMember> _members = const [];
@@ -50,6 +52,7 @@ class VitterController extends ChangeNotifier {
   ViberQrState get qrState => _qrState;
   ViberAccount get account => _account;
   List<ViberChat> get chats => _chats;
+  List<ViberContact> get contacts => _contacts;
   String? get selectedChatId => _selectedChatId;
   List<ViberMessage> get messages => _messages;
   List<ViberMember> get members => _members;
@@ -76,10 +79,29 @@ class VitterController extends ChangeNotifier {
     }).toList();
   }
 
+  List<ViberContact> get filteredContacts {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return _contacts;
+    return _contacts.where((c) {
+      return c.name.toLowerCase().contains(q) ||
+          c.phoneNumber.toLowerCase().contains(q);
+    }).toList();
+  }
+
   ViberChat? get selectedChat {
     if (_selectedChatId == null) return null;
     for (final c in _chats) {
       if (c.id == _selectedChatId) return c;
+    }
+    if (_selectedChatId!.startsWith('peer:')) {
+      final phone = _selectedChatId!.substring(5);
+      final name = _resolveName(phone, '');
+      return ViberChat(
+        id: _selectedChatId!,
+        name: name,
+        peerNumber: phone,
+        isGroup: false,
+      );
     }
     return null;
   }
@@ -219,6 +241,16 @@ class VitterController extends ChangeNotifier {
           progress: (pct / 100.0).clamp(0.0, 1.0),
           stage: stage,
         );
+        _syncSafetyTimer?.cancel();
+        if (pct < 100) {
+          _syncSafetyTimer = Timer(const Duration(seconds: 8), () {
+            if (_disposed || !_syncState.active) return;
+            _syncState = const ViberSyncState(active: false, progress: 1.0);
+            _reloadContacts();
+            _reloadChats();
+            notifyListeners();
+          });
+        }
         break;
 
       case 'chats_updated':
@@ -358,6 +390,7 @@ class VitterController extends ChangeNotifier {
     if (ffi == null) return;
     final raw = ffi.getContacts();
     _contactsByKey.clear();
+    final list = <ViberContact>[];
     for (final c in raw) {
       final contact = ViberContact(
         id: c['id'] as String? ?? '',
@@ -373,7 +406,12 @@ class VitterController extends ChangeNotifier {
       if (contact.memberId.isNotEmpty) {
         _contactsByKey[contact.memberId] = contact;
       }
+      if (contact.phoneNumber.isNotEmpty || contact.name.isNotEmpty) {
+        list.add(contact);
+      }
     }
+    list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    _contacts = list;
   }
 
   String _resolveName(String id, String fallbackName, {String? chatFallback}) {
@@ -613,6 +651,14 @@ class VitterController extends ChangeNotifier {
     await refreshQr();
   }
 
+  Future<void> openContactChat(ViberContact contact) async {
+    final peer = contact.phoneNumber.isNotEmpty
+        ? contact.phoneNumber
+        : contact.id;
+    if (peer.isEmpty) return;
+    await openChat('peer:$peer');
+  }
+
   Future<void> openChat(String chatId) async {
     _selectedChatId = chatId;
     _hasMoreMessages = true;
@@ -730,6 +776,14 @@ class VitterController extends ChangeNotifier {
       progress: 0.1,
       stage: 'Syncing…',
     );
+    _syncSafetyTimer?.cancel();
+    _syncSafetyTimer = Timer(const Duration(seconds: 8), () {
+      if (_disposed || !_syncState.active) return;
+      _syncState = const ViberSyncState(active: false, progress: 1.0);
+      _reloadContacts();
+      _reloadChats();
+      notifyListeners();
+    });
     notifyListeners();
     ffi.syncAll();
   }
@@ -757,6 +811,7 @@ class VitterController extends ChangeNotifier {
     _eventTimer?.cancel();
     _qrExpiryTimer?.cancel();
     _typingStopTimer?.cancel();
+    _syncSafetyTimer?.cancel();
     for (final t in _typingClearTimers.values) {
       t.cancel();
     }

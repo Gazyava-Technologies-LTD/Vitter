@@ -20,6 +20,7 @@ class AppStrings {
 
   // Navigation
   String get navChats => isRu ? 'Чаты' : 'Chats';
+  String get navContacts => isRu ? 'Контакты' : 'Contacts';
   String get navSettings => isRu ? 'Настройки' : 'Settings';
 
   // Login / Core

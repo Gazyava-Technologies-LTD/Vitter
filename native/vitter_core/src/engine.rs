@@ -605,6 +605,8 @@ async fn connect_authenticated(
     let _ = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
     let seq_g2 = sn.alloc_seq();
     let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(udid)).await;
+    let seq_g3 = sn.alloc_seq();
+    let _ = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq_g3, 0, &encode_recover_public_accounts(udid)).await;
     let seq_p = sn.alloc_seq();
     let _ = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
 
@@ -776,6 +778,8 @@ async fn handle_command(
                 let _ = sn.send_packet(OP_RECOVER_GROUPS, seq1, 0, &encode_recover_groups(active_udid)).await;
                 let seq2 = sn.alloc_seq();
                 let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
+                let seq3 = sn.alloc_seq();
+                let _ = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
                 // Request detailed member info for all known groups
                 let group_ids: Vec<u64> = shared
                     .lock()
@@ -870,6 +874,21 @@ async fn handle_incoming_packet(
     opcode: u16,
     body: &[u8],
 ) -> Option<([u8; 20], [u8; 32])> {
+    if opcode != OP_KEEP_ALIVE_REPLY {
+        if let Ok(s) = shared.lock() {
+            if let Some(log_dir) = s.media_dir.parent() {
+                let log_path = log_dir.join("rx_opcodes.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_path)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{} opcode={} len={}", now_unix_secs(), opcode, body.len());
+                }
+            }
+        }
+    }
     match opcode {
         OP_KEEP_ALIVE_REPLY => None,
 
@@ -1240,7 +1259,7 @@ async fn handle_incoming_packet(
                     }
                     s.push_event(CoreEvent::SyncProgress {
                         stage: format!("Loaded {} groups", rep.groups.len()),
-                        percent: 70,
+                        percent: if group_ids_to_fetch.is_empty() { 100 } else { 70 },
                     });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
@@ -1255,6 +1274,96 @@ async fn handle_incoming_packet(
                         )
                         .await;
                 }
+            } else if let Ok(mut s) = shared.lock() {
+                s.push_event(CoreEvent::SyncProgress {
+                    stage: "Synced".into(),
+                    percent: 100,
+                });
+            }
+            None
+        }
+
+        // RecoverGroupChatsReply (450)
+        OP_RECOVER_GROUP_CHATS_REPLY => {
+            if let Ok(rep) = RecoverGroupChatsReplyMsg::decode(body) {
+                let mut group_ids_to_fetch = Vec::new();
+                if let Ok(mut s) = shared.lock() {
+                    for (mid, u) in &rep.users {
+                        let cid = if !u.phone_number.is_empty() {
+                            u.phone_number.clone()
+                        } else {
+                            mid.clone()
+                        };
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: cid,
+                            phone_number: u.phone_number.clone(),
+                            member_id: mid.clone(),
+                            name: u.client_name.clone(),
+                            avatar_download_id: u.download_id.clone(),
+                        });
+                    }
+                    for g in &rep.groups {
+                        let chat_id = format!("group:{}", g.group_id);
+                        group_ids_to_fetch.push(g.group_id);
+                        let gname = if !g.group_name.is_empty() {
+                            g.group_name.clone()
+                        } else {
+                            format!("Group #{}", g.group_id)
+                        };
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: chat_id.clone(),
+                            is_group: true,
+                            group_id: g.group_id,
+                            peer_number: String::new(),
+                            name: gname,
+                            avatar_download_id: g.icon_download_id.clone(),
+                            avatar_local_path: String::new(),
+                            last_message_text: String::new(),
+                            last_message_sender: String::new(),
+                            last_message_time: 0,
+                            unread_count: 0,
+                            is_muted: false,
+                            is_pinned: false,
+                            member_count: g.members.len() as i64,
+                        });
+                        for m in &g.members {
+                            let resolved = s.storage.resolve_display_name(&m.mid, "");
+                            let _ = s.storage.upsert_participant(&ParticipantRecord {
+                                chat_id: chat_id.clone(),
+                                member_id: m.mid.clone(),
+                                phone_number: String::new(),
+                                name: resolved,
+                                role: m.role as u32,
+                                avatar_download_id: String::new(),
+                            });
+                        }
+                    }
+                    s.push_event(CoreEvent::SyncProgress {
+                        stage: if rep.last && group_ids_to_fetch.is_empty() {
+                            "Synced".into()
+                        } else {
+                            format!("Loaded {} group chats", rep.groups.len())
+                        },
+                        percent: if rep.last && group_ids_to_fetch.is_empty() { 100 } else { 75 },
+                    });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+                for gid in group_ids_to_fetch {
+                    let seq = sn.alloc_seq();
+                    let _ = sn
+                        .send_packet(
+                            OP_GET_GROUP_INFO,
+                            seq,
+                            0,
+                            &encode_get_group_info(active_udid, gid, seq),
+                        )
+                        .await;
+                }
+            } else if let Ok(mut s) = shared.lock() {
+                s.push_event(CoreEvent::SyncProgress {
+                    stage: "Synced".into(),
+                    percent: 100,
+                });
             }
             None
         }

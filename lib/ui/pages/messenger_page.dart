@@ -28,6 +28,7 @@ class _MessengerPageState extends State<MessengerPage> {
 
   String? _lastChatId;
   int _lastMsgCount = 0;
+  bool _showContacts = false;
 
   @override
   void initState() {
@@ -135,7 +136,34 @@ class _MessengerPageState extends State<MessengerPage> {
                             ),
                           ),
                         ),
-                        Expanded(child: _buildChatList(theme, cs, tr)),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                          child: SegmentedButton<bool>(
+                            showSelectedIcon: false,
+                            segments: [
+                              ButtonSegment(
+                                value: false,
+                                label: Text(
+                                  '${tr.navChats} (${ctrl.chats.length})',
+                                ),
+                              ),
+                              ButtonSegment(
+                                value: true,
+                                label: Text(
+                                  '${tr.navContacts} (${ctrl.contacts.length})',
+                                ),
+                              ),
+                            ],
+                            selected: {_showContacts},
+                            onSelectionChanged: (s) =>
+                                setState(() => _showContacts = s.first),
+                          ),
+                        ),
+                        Expanded(
+                          child: _showContacts
+                              ? _buildContactsList(theme, cs, tr)
+                              : _buildChatList(theme, cs, tr),
+                        ),
                       ],
                     ),
                   ),
@@ -247,6 +275,94 @@ class _MessengerPageState extends State<MessengerPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildContactsList(ThemeData theme, ColorScheme cs, AppStrings tr) {
+    final contacts = widget.controller.filteredContacts;
+    if (contacts.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            tr.noParticipants,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      itemCount: contacts.length,
+      itemBuilder: (context, index) {
+        final c = contacts[index];
+        final displayName = c.name.isNotEmpty ? c.name : c.phoneNumber;
+        final initial = displayName.isNotEmpty
+            ? displayName.characters.first.toUpperCase()
+            : '?';
+        final radius = BorderRadius.circular(ExpressiveShape.medium);
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: Material(
+              color: Colors.transparent,
+              borderRadius: radius,
+              child: InkWell(
+                borderRadius: radius,
+                hoverColor: cs.onSurface.withValues(alpha: 0.08),
+                splashColor: cs.primary.withValues(alpha: 0.14),
+                onTap: () {
+                  setState(() => _showContacts = false);
+                  widget.controller.openContactChat(c);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 9,
+                  ),
+                  child: Row(
+                    children: [
+                      CircleAvatar(
+                        backgroundColor: cs.primaryContainer,
+                        foregroundColor: cs.onPrimaryContainer,
+                        child: Text(initial),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                            if (c.phoneNumber.isNotEmpty &&
+                                c.phoneNumber != displayName)
+                              Text(
+                                c.phoneNumber,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

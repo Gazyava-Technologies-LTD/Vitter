@@ -41,6 +41,8 @@ pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
 pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
 pub const OP_RECOVER_GROUP_CHATS: u16 = 449;
 pub const OP_RECOVER_GROUP_CHATS_REPLY: u16 = 450;
+pub const OP_RECOVER_PUBLIC_ACCOUNTS: u16 = 451;
+pub const OP_RECOVER_PUBLIC_ACCOUNTS_REPLY: u16 = 452;
 pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
 pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
 pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
@@ -642,6 +644,10 @@ pub fn encode_recover_group_chats(udid: &[u8; 20]) -> Vec<u8> {
     udid.to_vec()
 }
 
+pub fn encode_recover_public_accounts(udid: &[u8; 20]) -> Vec<u8> {
+    udid.to_vec()
+}
+
 pub fn encode_get_group_info(udid: &[u8; 20], group_id: u64, seq: u32) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_raw(udid);
@@ -895,6 +901,152 @@ impl RecoverGroupsReplyMsg {
             status,
             seq,
             last: true,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveredGroupChatMember {
+    pub mid: String,
+    pub role: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveredGroupChat {
+    pub group_id: u64,
+    pub group_name: String,
+    pub icon_download_id: String,
+    pub members: Vec<RecoveredGroupChatMember>,
+    pub flags: u8,
+    pub group_role: u8,
+    pub is_secure: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoverGroupChatsReplyMsg {
+    pub status: u8,
+    pub seq: u32,
+    pub chunk_seq: u8,
+    pub last: bool,
+    pub users: Vec<(String, GroupMemberInfo)>,
+    pub groups: Vec<RecoveredGroupChat>,
+}
+
+impl RecoverGroupChatsReplyMsg {
+    /// Decodes `CRecoverGroupChatsReplyMsg` (opcode 450, `struct 0x1458c4134`).
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let status = r.read_u8_or_default();
+        let seq = r.read_u32_or_default();
+        let chunk_seq = r.read_u8_or_default();
+        let last = r.read_i8_or_default() != 0;
+
+        // Users: Map<MID: String, Struct(PhoneNumber, ClientName, DownloadID)>
+        let mut users = Vec::new();
+        let ucount = r.read_u16_or_default() as usize;
+        for _ in 0..ucount.min(4096) {
+            if r.is_eof() {
+                break;
+            }
+            let mid = r.read_string_or_default();
+            let phone = r.read_string_or_default();
+            let name = r.read_string_or_default();
+            let dlid = r.read_string_or_default();
+            if !mid.is_empty() || !phone.is_empty() || !name.is_empty() {
+                users.push((
+                    mid,
+                    GroupMemberInfo {
+                        phone_number: phone,
+                        client_name: name,
+                        download_id: dlid,
+                        role: 0,
+                    },
+                ));
+            }
+        }
+
+        let mut groups = Vec::new();
+
+        // GroupChats: ArrayU16<RecoveredGroupChatInfo>
+        let gcount = r.read_u16_or_default() as usize;
+        for _ in 0..gcount.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let group_id = r.read_u64_or_default();
+            let group_name = r.read_string_or_default();
+            let mcount = r.read_u16_or_default() as usize;
+            let mut members = Vec::with_capacity(mcount.min(2048));
+            for _ in 0..mcount.min(2048) {
+                if r.is_eof() {
+                    break;
+                }
+                let mid = r.read_string_or_default();
+                let role = r.read_u8_or_default();
+                if !mid.is_empty() {
+                    members.push(RecoveredGroupChatMember { mid, role });
+                }
+            }
+            let icon_download_id = r.read_string_or_default();
+            let flags = r.read_u8_or_default();
+            let group_role = r.read_u8_or_default();
+            if group_id > 0 {
+                groups.push(RecoveredGroupChat {
+                    group_id,
+                    group_name,
+                    icon_download_id,
+                    members,
+                    flags,
+                    group_role,
+                    is_secure: false,
+                });
+            }
+        }
+
+        // SecureGroupChats: ArrayU16<RecoveredSecureGroupChatInfo>
+        if !r.is_eof() {
+            let scount = r.read_u16_or_default() as usize;
+            for _ in 0..scount.min(2048) {
+                if r.is_eof() {
+                    break;
+                }
+                let group_id = r.read_u64_or_default();
+                let mcount = r.read_u16_or_default() as usize;
+                let mut members = Vec::with_capacity(mcount.min(2048));
+                for _ in 0..mcount.min(2048) {
+                    if r.is_eof() {
+                        break;
+                    }
+                    let mid = r.read_string_or_default();
+                    let role = r.read_u8_or_default();
+                    if !mid.is_empty() {
+                        members.push(RecoveredGroupChatMember { mid, role });
+                    }
+                }
+                let flags = r.read_u8_or_default();
+                let group_role = r.read_u8_or_default();
+                if group_id > 0 {
+                    groups.push(RecoveredGroupChat {
+                        group_id,
+                        group_name: String::new(),
+                        icon_download_id: String::new(),
+                        members,
+                        flags,
+                        group_role,
+                        is_secure: true,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            status,
+            seq,
+            chunk_seq,
+            last,
+            users,
+            groups,
         })
     }
 }
