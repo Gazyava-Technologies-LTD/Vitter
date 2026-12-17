@@ -32,6 +32,13 @@ pub struct PreRegisterResponse {
 }
 
 #[derive(Debug, Clone)]
+pub struct RegisterUserResponse {
+    pub status: i32,
+    pub error_message: String,
+    pub phone_number: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ActivateUserResponse {
     pub status: u32,
     pub error_message: String,
@@ -84,6 +91,51 @@ impl WebApiClient {
             .await?;
 
         parse_pre_register_xml(&resp_text)
+    }
+
+    /// Calls `POST https://activations-dtp.viber.com/viber/viber.php?function=RegisterUser`.
+    /// Must run AFTER `OP_SECURE_ACTIVATION_CODE_RECEIVE(296)` and BEFORE `ActivateUser`
+    /// (`LWRegistrationState` -> `sub_14058F340` + `sub_140592380`).
+    pub async fn register_user(
+        &self,
+        udid_hex: &str,
+        country_idd_code: &str,
+        phone_number: &str,
+    ) -> Result<RegisterUserResponse, WebApiError> {
+        let cc = country_idd_code.trim().trim_start_matches('+');
+        let num = phone_number.trim();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <RegisterUserRequest>\n\
+             <PhoneNumber>{num}</PhoneNumber>\n\
+             <PushToken></PushToken>\n\
+             <CountryIDDCode>{cc}</CountryIDDCode>\n\
+             <UDID>{udid_hex}</UDID>\n\
+             <DeviceType>Desktop</DeviceType>\n\
+             <SystemVersion>{}</SystemVersion>\n\
+             <System>{}</System>\n\
+             <ViberVersion>{VIBER_DESKTOP_VERSION}</ViberVersion>\n\
+             <SecondaryDevice>1</SecondaryDevice>\n\
+             <Language>en-US</Language>\n\
+             <SecureMessaging>1</SecureMessaging>\n\
+             <SixDigitsCode>1</SixDigitsCode>\n\
+             <SecondaryPreReg>1</SecondaryPreReg>\n\
+             </RegisterUserRequest>\n",
+            current_os_version(),
+            current_os_name(),
+        );
+        let url = format!("{WEBAPI_BASE}?function=RegisterUser");
+        let resp_text = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("XMLDOC={xml}"))
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        parse_register_user_xml(&resp_text)
     }
 
     /// Calls `POST https://activations-dtp.viber.com/viber/viber.php?function=ActivateUser`.
@@ -193,6 +245,38 @@ pub fn parse_pre_register_xml(xml: &str) -> Result<PreRegisterResponse, WebApiEr
     Ok(out)
 }
 
+pub fn parse_register_user_xml(xml: &str) -> Result<RegisterUserResponse, WebApiError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut cur_tag = String::new();
+    let mut out = RegisterUserResponse {
+        status: -1,
+        error_message: String::new(),
+        phone_number: String::new(),
+    };
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                cur_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().map_err(|err| WebApiError::Xml(err.to_string()))?;
+                let val = text.trim();
+                match cur_tag.as_str() {
+                    "Status" => out.status = val.parse().unwrap_or(-1),
+                    "ErrorMessage" | "Message" => out.error_message = val.to_string(),
+                    "PhoneNumber" => out.phone_number = val.to_string(),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => cur_tag.clear(),
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(WebApiError::Xml(err.to_string())),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_activate_user_xml(xml: &str) -> Result<ActivateUserResponse, WebApiError> {
     let mut reader = XmlReader::from_str(xml);
     let mut cur_tag = String::new();
@@ -234,6 +318,18 @@ pub fn parse_activate_user_xml(xml: &str) -> Result<ActivateUserResponse, WebApi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_register_user_response() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <RegisterUserResponse>
+            <Status>1</Status>
+            <PhoneNumber>375291234567</PhoneNumber>
+        </RegisterUserResponse>"#;
+        let parsed = parse_register_user_xml(xml).unwrap();
+        assert_eq!(parsed.status, 1);
+        assert_eq!(parsed.phone_number, "375291234567");
+    }
 
     #[test]
     fn parse_activate_user_response() {

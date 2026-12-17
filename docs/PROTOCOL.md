@@ -91,9 +91,10 @@
    - `sym_key = SHA256(shared)`
    - Проверка `mac == HMAC_SHA256(sym_key, ciphertext)`
    - `activation_code = Salsa20(key = sym_key, nonce = b"hTWZKT3E", ciphertext)`
-8. `POST https://activations-dtp.viber.com/viber/viber.php?function=ActivateUser` (`<ActivateUserRequest>` с `<UDID>`, `<activationCode>`, `<protocolVersion>51</protocolVersion>`, `<language>en-US</language>`, `<system>Windows</system>`).
-9. Парсинг `<ActivateUserResponse>`: `<Status>` (`0` = OK), `<DeviceKey>` (64 hex -> `user_key[32]`), `<PhoneNumber>`, `<MID>`.
-10. Переподключение к SN с реальным `user_key[32]`.
+8. `POST https://activations-dtp.viber.com/viber/viber.php?function=RegisterUser` (`LWRegistrationState` -> `<RegisterUserRequest>` с `<PhoneNumber>`, `<PushToken>`, `<CountryIDDCode>`, `<UDID>`, `<DeviceType>Desktop</DeviceType>`, `<SystemVersion>`, `<System>`, `<ViberVersion>`, `<SecondaryDevice>1</SecondaryDevice>`, `<Language>en-US</Language>`, `<SecureMessaging>1</SecureMessaging>`, `<SixDigitsCode>1</SixDigitsCode>`, `<SecondaryPreReg>1</SecondaryPreReg>`) — привязывает `UDID` к номеру телефона (`<Status>1</Status>` = OK).
+9. `POST https://activations-dtp.viber.com/viber/viber.php?function=ActivateUser` (`LWActivationState` -> `<ActivateUserRequest>` с `<UDID>`, `<ActivationCode>`, `<ProtocolVersion>51</ProtocolVersion>`, `<Language>en-US</Language>`, `<System>Windows</System>`).
+10. Парсинг `<ActivateUserResponse>`: `<Status>` (`1` или `0` = OK), `<DeviceKey>` (64 hex -> `user_key[32]`), `<PhoneNumber>`, `<MID>`.
+11. Переподключение к SN с реальным `user_key[32]`.
 
 ---
 

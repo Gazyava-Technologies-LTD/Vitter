@@ -921,15 +921,50 @@ async fn handle_incoming_packet(
                 s.set_state("activating", true, "");
             }
 
-            // Call ActivateUser WebAPI (`Status=1` is OK in Viber WebAPI; accept if DeviceKey present)
+            // Step 1 (LWRegistrationState): RegisterUser with country_code + local phone_number + UDID
+            let clean_cc = msg.country_code.trim().trim_start_matches('+');
+            let local_phone = if !msg.phone_number.trim().is_empty() {
+                msg.phone_number.trim().to_string()
+            } else {
+                msg.extra_str
+                    .trim()
+                    .trim_start_matches('+')
+                    .strip_prefix(clean_cc)
+                    .unwrap_or_else(|| msg.extra_str.trim().trim_start_matches('+'))
+                    .to_string()
+            };
+
+            match web.register_user(&qr_udid_hex, clean_cc, &local_phone).await {
+                Ok(reg) if reg.status == 1 || reg.status == 0 => {}
+                Ok(reg) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state(
+                            "error",
+                            false,
+                            &format!("RegisterUser status {}: {}", reg.status, reg.error_message),
+                        );
+                    }
+                    return None;
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state("error", false, &format!("RegisterUser failed: {e}"));
+                    }
+                    return None;
+                }
+            }
+
+            // Step 2 (LWActivationState): ActivateUser with UDID + decrypted activation code
             match web.activate_user(&qr_udid_hex, &activation_code).await {
                 Ok(act) if (act.status == 1 || act.status == 0) && !act.device_key_hex.is_empty() => {
                     match decode_device_key_hex(&act.device_key_hex) {
                         Ok(real_key) => {
                             let phone = if !act.phone_number.is_empty() {
                                 act.phone_number.clone()
+                            } else if !msg.extra_str.is_empty() {
+                                msg.extra_str.clone()
                             } else {
-                                msg.phone_number.clone()
+                                format!("{clean_cc}{local_phone}")
                             };
                             let acc = AccountState {
                                 udid_hex: qr_udid_hex,
