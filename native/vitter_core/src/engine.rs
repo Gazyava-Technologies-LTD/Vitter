@@ -911,15 +911,49 @@ async fn handle_command(
             let now_ms = now_unix_millis() as i64;
 
             let is_group = chat_id.starts_with("group:");
-            let send_res = if is_group {
+            let (op_used, body_len, send_res) = if is_group {
                 let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
                 let body = encode_send_group_message(active_udid, gid, seq, &text, 0, "", "");
-                sn.send_packet(OP_SEND_GROUP_MSG, seq, 0, &body).await
+                let blen = body.len();
+                (
+                    OP_SEND_GROUP_MSG,
+                    blen,
+                    sn.send_packet(OP_SEND_GROUP_MSG, seq, 0, &body).await,
+                )
             } else {
-                let peer = chat_id.trim_start_matches("peer:");
-                let body = encode_send_message(active_udid, peer, &text, seq, 0, "", "");
-                sn.send_packet(OP_SEND_MESSAGE, seq, 0, &body).await
+                let raw_peer = chat_id.trim_start_matches("peer:");
+                let resolved_peer = if raw_peer.ends_with('=') {
+                    shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.storage.resolve_phone_by_mid(raw_peer))
+                        .unwrap_or_else(|| raw_peer.to_string())
+                } else {
+                    raw_peer.to_string()
+                };
+                let to_number = if !resolved_peer.starts_with('+')
+                    && resolved_peer.len() >= 7
+                    && resolved_peer.bytes().all(|b| b.is_ascii_digit())
+                {
+                    format!("+{resolved_peer}")
+                } else {
+                    resolved_peer
+                };
+                let body = encode_send_message(active_udid, &to_number, &text, seq, 0, "", "");
+                let blen = body.len();
+                (
+                    OP_SEND_MESSAGE,
+                    blen,
+                    sn.send_packet(OP_SEND_MESSAGE, seq, 0, &body).await,
+                )
             };
+            trace_log(
+                shared,
+                &format!(
+                    "TX_SEND: op={op_used} seq={seq} len={body_len} ok={}",
+                    send_res.is_ok()
+                ),
+            );
 
             if let Ok(mut s) = shared.lock() {
                 let my_phone = s.status.phone_number.clone();
@@ -1368,12 +1402,26 @@ async fn handle_incoming_packet(
             None
         }
 
-        // SendMessageReply (74)
+        // SendMessageReply (74) — reply for both OP 73 (1:1) and OP 99 (group / My Notes)
+        // Enum verified in Viber.exe (0x4dc9588): NOT_REG = 0, OK = 1, TIMEOUT = 2, ...
         OP_SEND_MESSAGE_REPLY => {
             if let Ok(rep) = SendMessageReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 74: seq={} token={} status={}",
+                        rep.seq, rep.message_token, rep.status
+                    ),
+                );
                 if let Ok(mut s) = shared.lock() {
-                    let _ = s.storage.update_message_token_by_seq(rep.seq, rep.message_token);
-                    s.push_event(CoreEvent::ChatsUpdated);
+                    if rep.status == 1 && rep.message_token > 0 {
+                        let _ = s.storage.update_message_token_by_seq(rep.seq, rep.message_token);
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    } else {
+                        s.push_event(CoreEvent::Error {
+                            message: format!("Send rejected by Viber (status {})", rep.status),
+                        });
+                    }
                 }
             }
             None

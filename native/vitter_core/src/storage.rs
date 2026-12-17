@@ -650,6 +650,18 @@ impl Storage {
         Ok(())
     }
 
+    pub fn resolve_phone_by_mid(&self, mid: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT phone_number FROM contacts WHERE member_id = ?1 AND phone_number != '' AND phone_number NOT LIKE '%=' LIMIT 1",
+                params![mid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn update_message_token_by_seq(&self, seq: u32, real_token: u64) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE messages SET token = ?2, status = MAX(status, 1) WHERE seq = ?1 AND status = 0",

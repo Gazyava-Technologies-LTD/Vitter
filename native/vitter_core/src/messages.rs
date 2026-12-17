@@ -376,7 +376,7 @@ pub fn encode_activation_code_ack(token: u64) -> Vec<u8> {
 // Messaging (73, 74, 75, 76, 85, 86, 99, 101, 42, 43)
 // =========================================================================
 
-/// `CSendMessageMsg` (opcode 73).
+/// `CSendMessageMsg` (opcode 73, verified 1:1 against `0x140269cf0` / `0x1411b65a0`).
 pub fn encode_send_message(
     udid: &[u8; 20],
     to_number: &str,
@@ -398,8 +398,10 @@ pub fn encode_send_message(
     w.write_u64(0); // ObjectID
     w.write_bytes_u16(&[]); // Thumbnail
     w.write_u8(0); // Flags
+    w.write_bytes_u16(&[]); // LargeThumbnail
     w.write_u32(0); // Duration
     w.write_u32(0); // UploadDuration
+    w.write_string(""); // MsgInfo
     w.write_string(download_id);
     w.write_string(bucket);
     w.write_u16(0); // ChatType
@@ -412,7 +414,7 @@ pub fn encode_send_message(
     w.into_bytes()
 }
 
-/// `CSendGroupMsg` (opcode 99).
+/// `CSendGroupMsg` (opcode 99, verified 1:1 against `0x1401fb730` / `0x1411b6900`).
 pub fn encode_send_group_message(
     udid: &[u8; 20],
     group_id: u64,
@@ -434,8 +436,10 @@ pub fn encode_send_group_message(
     w.write_u64(0); // ObjectID
     w.write_bytes_u16(&[]); // Thumbnail
     w.write_u8(0); // Flags
+    w.write_bytes_u16(&[]); // LargeThumbnail
     w.write_u32(0); // Duration
     w.write_u32(0); // UploadDuration
+    w.write_string(""); // MsgInfo
     w.write_string(download_id);
     w.write_string(bucket);
     w.write_u16(0); // ChatType
@@ -2071,5 +2075,14 @@ mod tests {
         assert_eq!(rep.items.len(), 1);
         assert_eq!(rep.items[0].object_id, 186_743_626_283_790_857);
         assert_eq!(rep.items[0].download_id, "0-02-05-abcdef");
+    }
+
+    #[test]
+    fn send_message_and_group_include_large_thumbnail_and_msg_info() {
+        let udid = [0x11u8; 20];
+        let dm = encode_send_message(&udid, "+375291234567", "hi", 7, 0, "", "");
+        assert_eq!(dm.len(), 123);
+        let gm = encode_send_group_message(&udid, 12345, 8, "hi", 0, "", "");
+        assert_eq!(gm.len(), 129);
     }
 }
