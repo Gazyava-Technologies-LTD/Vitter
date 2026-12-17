@@ -51,6 +51,9 @@ pub struct ChatRecord {
     pub is_muted: bool,
     pub is_pinned: bool,
     pub member_count: i64,
+    /// 0 = direct, 1 = group, 2 = community/channel, 3 = business/public account, 4 = my notes
+    #[serde(default)]
+    pub chat_type: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,10 @@ pub struct MessageRecord {
     pub timestamp: i64,
     pub is_outgoing: bool,
     pub status: u8, // 0=sending, 1=sent, 2=delivered, 3=read
+    #[serde(default)]
+    pub thumb_path: String,
+    #[serde(default)]
+    pub enc_params_hex: String,
 }
 
 pub struct Storage {
@@ -160,7 +167,51 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, timestamp DESC, token DESC);
             "#,
         )?;
-        Ok(Self { conn })
+        // Non-destructive migrations for existing vitter.db files
+        let _ = conn.execute(
+            "ALTER TABLE chats ADD COLUMN chat_type INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN thumb_path TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN enc_params_hex TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let storage = Self { conn };
+        let _ = storage.backfill_chat_types();
+        Ok(storage)
+    }
+
+    /// Classifies existing chats whose `chat_type` is still 0 (groups, communities, business accounts).
+    pub fn backfill_chat_types(&self) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET chat_type = 2 WHERE chat_type = 0 AND name LIKE 'Community #%'",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET chat_type = 1 WHERE chat_type = 0 AND is_group = 1",
+            [],
+        )?;
+        // Alphanumeric non-phone, non-base64 direct peer IDs (e.g. brand/service senders) -> business (3)
+        let mut stmt = self.conn.prepare(
+            "SELECT id, peer_number FROM chats WHERE is_group = 0 AND chat_type = 0 AND peer_number != ''",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        for (id, peer) in rows {
+            if is_business_peer_id(&peer) {
+                let _ = self.conn.execute(
+                    "UPDATE chats SET chat_type = 3 WHERE id = ?1",
+                    params![id],
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn load_account(&self) -> Result<Option<AccountState>, StorageError> {
@@ -295,12 +346,21 @@ impl Storage {
     }
 
     pub fn upsert_chat(&self, chat: &ChatRecord) -> Result<(), StorageError> {
+        let effective_chat_type = if chat.chat_type > 0 {
+            chat.chat_type
+        } else if chat.is_group {
+            1
+        } else if is_business_peer_id(&chat.peer_number) {
+            3
+        } else {
+            0
+        };
         self.conn.execute(
             r#"
             INSERT INTO chats (
                 id, is_group, group_id, peer_number, name, avatar_download_id, avatar_local_path,
-                last_message_text, last_message_sender, last_message_time, unread_count, is_muted, is_pinned, member_count
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                last_message_text, last_message_sender, last_message_time, unread_count, is_muted, is_pinned, member_count, chat_type
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 name = CASE
                     WHEN excluded.name != ''
@@ -318,7 +378,15 @@ impl Storage {
                 last_message_text = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_text != '' THEN excluded.last_message_text ELSE chats.last_message_text END,
                 last_message_sender = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_sender != '' THEN excluded.last_message_sender ELSE chats.last_message_sender END,
                 last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
-                member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE chats.member_count END
+                is_pinned = MAX(chats.is_pinned, excluded.is_pinned),
+                member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE chats.member_count END,
+                chat_type = CASE
+                    WHEN excluded.chat_type = 4 THEN 4
+                    WHEN chats.chat_type = 4 THEN 4
+                    WHEN excluded.chat_type IN (2, 3) THEN excluded.chat_type
+                    WHEN chats.chat_type > 0 THEN chats.chat_type
+                    ELSE excluded.chat_type
+                END
             "#,
             params![
                 chat.id,
@@ -335,6 +403,7 @@ impl Storage {
                 if chat.is_muted { 1 } else { 0 },
                 if chat.is_pinned { 1 } else { 0 },
                 chat.member_count,
+                effective_chat_type as i64,
             ],
         )?;
         Ok(())
@@ -385,8 +454,8 @@ impl Storage {
             r#"
             INSERT INTO messages (
                 token, seq, chat_id, sender_id, sender_name, body, media_type,
-                download_id, bucket, local_path, timestamp, is_outgoing, status
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                download_id, bucket, local_path, timestamp, is_outgoing, status, thumb_path, enc_params_hex
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(token) DO UPDATE SET
                 body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
                 sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -394,6 +463,8 @@ impl Storage {
                 download_id = CASE WHEN excluded.download_id != '' THEN excluded.download_id ELSE messages.download_id END,
                 bucket = CASE WHEN excluded.bucket != '' THEN excluded.bucket ELSE messages.bucket END,
                 local_path = CASE WHEN excluded.local_path != '' THEN excluded.local_path ELSE messages.local_path END,
+                thumb_path = CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE messages.thumb_path END,
+                enc_params_hex = CASE WHEN excluded.enc_params_hex != '' THEN excluded.enc_params_hex ELSE messages.enc_params_hex END,
                 timestamp = CASE WHEN excluded.timestamp > 0 THEN excluded.timestamp ELSE messages.timestamp END,
                 is_outgoing = excluded.is_outgoing,
                 status = MAX(messages.status, excluded.status)
@@ -412,6 +483,8 @@ impl Storage {
                 m.timestamp,
                 if m.is_outgoing { 1 } else { 0 },
                 m.status as i64,
+                m.thumb_path,
+                m.enc_params_hex,
             ],
         )?;
 
@@ -462,6 +535,18 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_message_media_meta(&self, download_id: &str) -> Option<(u8, String)> {
+        self.conn
+            .query_row(
+                "SELECT media_type, enc_params_hex FROM messages WHERE download_id = ?1 LIMIT 1",
+                params![download_id],
+                |r| Ok((r.get::<_, i64>(0)? as u8, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn update_media_local_path(&self, download_id: &str, local_path: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE messages SET local_path = ?2 WHERE download_id = ?1",
@@ -469,6 +554,10 @@ impl Storage {
         )?;
         self.conn.execute(
             "UPDATE chats SET avatar_local_path = ?2 WHERE avatar_download_id = ?1",
+            params![download_id, local_path],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET avatar_local_path = ?2 WHERE is_group = 0 AND avatar_local_path = '' AND EXISTS (SELECT 1 FROM contacts k WHERE (k.phone_number = chats.peer_number OR k.member_id = chats.peer_number OR k.id = chats.peer_number) AND k.avatar_download_id = ?1)",
             params![download_id, local_path],
         )?;
         Ok(())
@@ -489,16 +578,22 @@ impl Storage {
                    COALESCE(
                        NULLIF(c.name, ''),
                        NULLIF((SELECT name FROM contacts WHERE phone_number = c.peer_number OR member_id = c.peer_number OR LTRIM(phone_number, '+') = LTRIM(c.peer_number, '+') LIMIT 1), ''),
-                       CASE WHEN c.is_group != 0 AND c.group_id != 0 THEN 'Group #' || c.group_id ELSE NULL END,
+                       CASE WHEN c.chat_type = 4 THEN 'My Notes' WHEN c.is_group != 0 AND c.group_id != 0 THEN 'Group #' || c.group_id ELSE NULL END,
                        NULLIF(c.peer_number, ''),
                        c.id
                    ),
-                   c.avatar_download_id, c.avatar_local_path,
+                   COALESCE(
+                       NULLIF(c.avatar_download_id, ''),
+                       NULLIF((SELECT avatar_download_id FROM contacts WHERE (phone_number = c.peer_number OR member_id = c.peer_number OR id = c.peer_number) AND avatar_download_id != '' LIMIT 1), ''),
+                       ''
+                   ),
+                   c.avatar_local_path,
                    c.last_message_text, c.last_message_sender, c.last_message_time,
                    c.unread_count, c.is_muted, c.is_pinned,
-                   MAX(c.member_count, (SELECT COUNT(*) FROM participants p WHERE p.chat_id = c.id))
+                   MAX(c.member_count, (SELECT COUNT(*) FROM participants p WHERE p.chat_id = c.id)),
+                   c.chat_type
             FROM chats c
-            ORDER BY c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
+            ORDER BY CASE WHEN c.chat_type = 4 THEN 1 ELSE 0 END DESC, c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
             "#,
         )?;
         let rows = stmt.query_map([], |r| {
@@ -517,6 +612,7 @@ impl Storage {
                 is_muted: r.get::<_, i64>(11)? != 0,
                 is_pinned: r.get::<_, i64>(12)? != 0,
                 member_count: r.get(13)?,
+                chat_type: r.get::<_, i64>(14)? as u8,
             })
         })?;
         let mut out = Vec::new();
@@ -537,7 +633,7 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex
                 FROM messages m
                 WHERE m.chat_id = ?1 AND m.timestamp < ?2
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -549,7 +645,7 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex
                 FROM messages m
                 WHERE m.chat_id = ?1
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -573,6 +669,8 @@ impl Storage {
                 timestamp: r.get(10)?,
                 is_outgoing: r.get::<_, i64>(11)? != 0,
                 status: r.get::<_, i64>(12)? as u8,
+                thumb_path: r.get(13)?,
+                enc_params_hex: r.get(14)?,
             })
         };
 
@@ -662,6 +760,29 @@ impl Storage {
         }
         Ok(out)
     }
+}
+
+/// Returns true when a direct chat peer identifier looks like an official/business sender
+/// (e.g. `pa:...` or alphanumeric brand/service name rather than a phone number or base64 MID).
+pub fn is_business_peer_id(peer: &str) -> bool {
+    let p = peer.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if p.starts_with("pa:") || p.starts_with("bm:") {
+        return true;
+    }
+    // Phone numbers (digits / optional leading '+')
+    let bare = p.strip_prefix('+').unwrap_or(p);
+    if !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // Base64 Viber MemberIDs end with '=' or contain '/' or '+' and are ~12-44 chars
+    if p.ends_with('=') || p.contains('/') || p.contains('+') {
+        return false;
+    }
+    // Remaining alphanumeric / space / dot / hyphen identifiers are business/service senders
+    p.chars().any(|c| c.is_alphabetic())
 }
 
 pub fn media_preview_label(media_type: u8) -> &'static str {

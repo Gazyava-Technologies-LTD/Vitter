@@ -20,8 +20,27 @@ class AppStrings {
 
   // Navigation
   String get navChats => isRu ? 'Чаты' : 'Chats';
+  String get navBusiness => isRu ? 'Бизнес' : 'Business';
   String get navContacts => isRu ? 'Контакты' : 'Contacts';
   String get navSettings => isRu ? 'Настройки' : 'Settings';
+  String get myNotesTitle => isRu ? 'Мои заметки' : 'My Notes';
+  String get myNotesSubtitle =>
+      isRu ? 'Личные заметки и сохранённые сообщения' : 'Personal notes & saved messages';
+  String get businessChatSubtitle =>
+      isRu ? 'Бизнес-чат' : 'Business chat';
+  String get directChatSubtitle =>
+      isRu ? 'Личный чат' : 'Direct chat';
+  String get noBusinessChats =>
+      isRu ? 'Бизнес-чаты пока не найдены' : 'No business chats yet';
+  String get todayLabel => isRu ? 'Сегодня' : 'Today';
+  String get yesterdayLabel => isRu ? 'Вчера' : 'Yesterday';
+  String get openMediaLabel => isRu ? 'Открыть' : 'Open';
+  String get downloadMediaLabel => isRu ? 'Скачать' : 'Download';
+  String get downloadingMediaLabel => isRu ? 'Загрузка…' : 'Downloading…';
+  String get videoLabel => isRu ? 'Видео' : 'Video';
+  String get voiceLabel => isRu ? 'Голосовое сообщение' : 'Voice message';
+  String get fileLabel => isRu ? 'Файл' : 'File';
+  String get stickerLabel => isRu ? 'Стикер' : 'Sticker';
 
   // Login / Core
   String get startingEngine =>

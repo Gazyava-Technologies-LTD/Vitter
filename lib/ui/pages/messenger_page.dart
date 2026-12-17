@@ -7,6 +7,8 @@ import '../../core/app_strings.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
 
+enum _SidebarTab { chats, business, contacts }
+
 class MessengerPage extends StatefulWidget {
   const MessengerPage({
     super.key,
@@ -28,7 +30,7 @@ class _MessengerPageState extends State<MessengerPage> {
 
   String? _lastChatId;
   int _lastMsgCount = 0;
-  bool _showContacts = false;
+  _SidebarTab _sidebarTab = _SidebarTab.chats;
 
   @override
   void initState() {
@@ -137,32 +139,58 @@ class _MessengerPageState extends State<MessengerPage> {
                           ),
                         ),
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: SegmentedButton<bool>(
+                          padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                          child: SegmentedButton<_SidebarTab>(
                             showSelectedIcon: false,
+                            style: const ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                            ),
                             segments: [
                               ButtonSegment(
-                                value: false,
+                                value: _SidebarTab.chats,
                                 label: Text(
-                                  '${tr.navChats} (${ctrl.chats.length})',
+                                  '${tr.navChats} (${ctrl.filteredChats.length})',
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                               ButtonSegment(
-                                value: true,
+                                value: _SidebarTab.business,
+                                label: Text(
+                                  '${tr.navBusiness} (${ctrl.businessChats.length})',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              ButtonSegment(
+                                value: _SidebarTab.contacts,
                                 label: Text(
                                   '${tr.navContacts} (${ctrl.contacts.length})',
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                             ],
-                            selected: {_showContacts},
+                            selected: {_sidebarTab},
                             onSelectionChanged: (s) =>
-                                setState(() => _showContacts = s.first),
+                                setState(() => _sidebarTab = s.first),
                           ),
                         ),
                         Expanded(
-                          child: _showContacts
-                              ? _buildContactsList(theme, cs, tr)
-                              : _buildChatList(theme, cs, tr),
+                          child: switch (_sidebarTab) {
+                            _SidebarTab.contacts =>
+                              _buildContactsList(theme, cs, tr),
+                            _SidebarTab.business => _buildChatList(
+                                theme,
+                                cs,
+                                tr,
+                                ctrl.filteredBusinessChats,
+                                emptyMessage: tr.noBusinessChats,
+                              ),
+                            _SidebarTab.chats => _buildChatList(
+                                theme,
+                                cs,
+                                tr,
+                                ctrl.filteredChats,
+                              ),
+                          },
                         ),
                       ],
                     ),
@@ -316,7 +344,7 @@ class _MessengerPageState extends State<MessengerPage> {
                 hoverColor: cs.onSurface.withValues(alpha: 0.08),
                 splashColor: cs.primary.withValues(alpha: 0.14),
                 onTap: () {
-                  setState(() => _showContacts = false);
+                  setState(() => _sidebarTab = _SidebarTab.chats);
                   widget.controller.openContactChat(c);
                 },
                 child: Padding(
@@ -366,9 +394,35 @@ class _MessengerPageState extends State<MessengerPage> {
     );
   }
 
-  Widget _buildChatList(ThemeData theme, ColorScheme cs, AppStrings tr) {
-    final chats = widget.controller.filteredChats;
+  Widget _buildChatList(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    List<ViberChat> chats, {
+    String? emptyMessage,
+  }) {
     if (chats.isEmpty) {
+      if (emptyMessage != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.storefront_rounded, size: 38, color: cs.outline),
+                const SizedBox(height: 10),
+                Text(
+                  emptyMessage,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        );
+      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -440,7 +494,21 @@ class _MessengerPageState extends State<MessengerPage> {
                           children: [
                             Row(
                               children: [
-                                if (chat.isGroup) ...[
+                                if (chat.isMyNotes) ...[
+                                  Icon(
+                                    Icons.bookmark_rounded,
+                                    size: 14,
+                                    color: cs.tertiary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ] else if (chat.isBusiness) ...[
+                                  Icon(
+                                    Icons.verified_rounded,
+                                    size: 14,
+                                    color: cs.primary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ] else if (chat.isGroup) ...[
                                   Icon(
                                     Icons.group_rounded,
                                     size: 14,
@@ -450,7 +518,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                 ],
                                 Expanded(
                                   child: Text(
-                                    chat.name,
+                                    chat.isMyNotes ? tr.myNotesTitle : chat.name,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: theme.textTheme.titleSmall?.copyWith(
@@ -541,9 +609,23 @@ class _MessengerPageState extends State<MessengerPage> {
   }
 
   Widget _buildAvatar(ViberChat chat, ColorScheme cs) {
+    if (chat.isMyNotes) {
+      return CircleAvatar(
+        backgroundColor: cs.tertiaryContainer,
+        foregroundColor: cs.onTertiaryContainer,
+        child: const Icon(Icons.bookmark_rounded, size: 20),
+      );
+    }
     if (chat.avatarPath.isNotEmpty && File(chat.avatarPath).existsSync()) {
       return CircleAvatar(
         backgroundImage: FileImage(File(chat.avatarPath)),
+      );
+    }
+    if (chat.isBusiness) {
+      return CircleAvatar(
+        backgroundColor: cs.secondaryContainer,
+        foregroundColor: cs.onSecondaryContainer,
+        child: const Icon(Icons.storefront_rounded, size: 20),
       );
     }
     final initial =
@@ -553,6 +635,363 @@ class _MessengerPageState extends State<MessengerPage> {
       foregroundColor: cs.onPrimaryContainer,
       child: Text(initial),
     );
+  }
+
+  static bool _isReadablePhone(String s) {
+    final bare = s.startsWith('+') ? s.substring(1) : s;
+    return bare.length >= 6 &&
+        bare.length <= 16 &&
+        RegExp(r'^\d+$').hasMatch(bare);
+  }
+
+  static DateTime? _msgDate(int rawTs) {
+    if (rawTs <= 0) return null;
+    final ms = rawTs > 100000000000 ? rawTs : rawTs * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+  }
+
+  static bool _isSameDay(DateTime? a, DateTime? b) {
+    if (a == null || b == null) return true;
+    return a.year == b.year && a.month == b.month && a.day == b.day;
+  }
+
+  String _formatDateDivider(DateTime dt, AppStrings tr) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(dt.year, dt.month, dt.day);
+    final diff = today.difference(target).inDays;
+    if (diff == 0) return tr.todayLabel;
+    if (diff == 1) return tr.yesterdayLabel;
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mo = dt.month.toString().padLeft(2, '0');
+    return '$dd.$mo.${dt.year}';
+  }
+
+  void _showImageLightbox(BuildContext context, String imagePath) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.all(24),
+        child: Stack(
+          alignment: Alignment.topRight,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: InteractiveViewer(
+                minScale: 0.5,
+                maxScale: 4.0,
+                child: Image.file(File(imagePath), fit: BoxFit.contain),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: IconButton.filledTonal(
+                onPressed: () => Navigator.of(ctx).pop(),
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMediaContent(
+    BuildContext context,
+    ViberMessage msg,
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+  ) {
+    final hasLocal =
+        msg.mediaPath.isNotEmpty && File(msg.mediaPath).existsSync();
+    final hasThumb =
+        msg.thumbPath.isNotEmpty && File(msg.thumbPath).existsSync();
+    final isDownloading = widget.controller.isMediaDownloading(msg.downloadId);
+
+    // Photo (1)
+    if (msg.mediaType == 1) {
+      final previewPath = hasLocal ? msg.mediaPath : (hasThumb ? msg.thumbPath : '');
+      if (previewPath.isNotEmpty) {
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              onTap: () => _showImageLightbox(context, previewPath),
+              child: Stack(
+                alignment: Alignment.bottomRight,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.file(
+                      File(previewPath),
+                      width: 280,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox(),
+                    ),
+                  ),
+                  if (!hasLocal && isDownloading)
+                    Container(
+                      margin: const EdgeInsets.all(8),
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => widget.controller.requestMediaDownload(msg),
+          child: Container(
+            width: 220,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: cs.surface.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.photo_rounded, color: cs.primary, size: 22),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    isDownloading ? tr.downloadingMediaLabel : tr.downloadMediaLabel,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                if (isDownloading)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  Icon(Icons.download_rounded, size: 18, color: cs.primary),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Video (3)
+    if (msg.mediaType == 3) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: () {
+              if (hasLocal) {
+                widget.controller.openLocalFile(msg.mediaPath);
+              } else {
+                widget.controller.requestMediaDownload(msg);
+              }
+            },
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: SizedBox(
+                width: 260,
+                height: hasThumb ? 160 : 72,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (hasThumb)
+                      Image.file(
+                        File(msg.thumbPath),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => Container(color: Colors.black26),
+                      )
+                    else
+                      Container(color: cs.surface.withValues(alpha: 0.45)),
+                    Container(color: Colors.black26),
+                    Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.black54,
+                              shape: BoxShape.circle,
+                            ),
+                            child: isDownloading && !hasLocal
+                                ? const Padding(
+                                    padding: EdgeInsets.all(10),
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : Icon(
+                                    hasLocal
+                                        ? Icons.play_arrow_rounded
+                                        : Icons.download_rounded,
+                                    color: Colors.white,
+                                    size: 24,
+                                  ),
+                          ),
+                          if (!hasThumb) ...[
+                            const SizedBox(width: 10),
+                            Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  tr.videoLabel,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    color: Colors.white,
+                                  ),
+                                ),
+                                Text(
+                                  hasLocal
+                                      ? tr.openMediaLabel
+                                      : (isDownloading
+                                          ? tr.downloadingMediaLabel
+                                          : tr.downloadMediaLabel),
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: Colors.white70,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Voice / Audio (2, 9)
+    if (msg.mediaType == 2 || msg.mediaType == 9) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            if (hasLocal) {
+              widget.controller.openLocalFile(msg.mediaPath);
+            } else if (msg.downloadId.isNotEmpty) {
+              widget.controller.requestMediaDownload(msg);
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: cs.surface.withValues(alpha: 0.4),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  hasLocal ? Icons.play_circle_filled_rounded : Icons.mic_rounded,
+                  color: cs.primary,
+                  size: 22,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  tr.voiceLabel,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // File attachment (10)
+    if (msg.mediaType == 10) {
+      final fileName =
+          (msg.text.isNotEmpty && msg.text != '[File]') ? msg.text : tr.fileLabel;
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            if (hasLocal) {
+              widget.controller.openLocalFile(msg.mediaPath);
+            } else if (msg.downloadId.isNotEmpty) {
+              widget.controller.requestMediaDownload(msg);
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: cs.surface.withValues(alpha: 0.4),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.insert_drive_file_rounded, color: cs.primary, size: 22),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  hasLocal ? Icons.open_in_new_rounded : Icons.download_rounded,
+                  size: 16,
+                  color: cs.primary,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Fallback image if any other mediaType has a local image file
+    if (hasLocal) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.file(
+            File(msg.mediaPath),
+            width: 240,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => const SizedBox(),
+          ),
+        ),
+      );
+    }
+
+    return const SizedBox.shrink();
   }
 
   void _showParticipantsDialog(
@@ -699,9 +1138,15 @@ class _MessengerPageState extends State<MessengerPage> {
     final typing = widget.controller.typingSenderFor(chat.id);
     final subtitleText = typing != null
         ? tr.typingLabel(typing)
-        : (chat.isGroup && membersCount > 0
-            ? tr.participantsCount(membersCount)
-            : chat.peerNumber);
+        : chat.isMyNotes
+            ? tr.myNotesSubtitle
+            : chat.isBusiness
+                ? tr.businessChatSubtitle
+                : (chat.isGroup && membersCount > 0
+                    ? tr.participantsCount(membersCount)
+                    : (_isReadablePhone(chat.peerNumber)
+                        ? chat.peerNumber
+                        : tr.directChatSubtitle));
 
     return Column(
       children: [
@@ -742,7 +1187,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    chat.name,
+                                    chat.isMyNotes ? tr.myNotesTitle : chat.name,
                                     style: theme.textTheme.titleMedium,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -814,97 +1259,138 @@ class _MessengerPageState extends State<MessengerPage> {
                         ),
                       );
                     }
-                    final msg = messages[showLoadEarlier ? index - 1 : index];
-                    final hasMediaFile = msg.mediaPath.isNotEmpty &&
-                        File(msg.mediaPath).existsSync();
-                    return Align(
-                      alignment: msg.isOutgoing
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Container(
-                        constraints: const BoxConstraints(maxWidth: 480),
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: msg.isOutgoing
-                              ? cs.primaryContainer
-                              : cs.surfaceContainerHigh,
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (!msg.isOutgoing && msg.senderName.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
-                                child: Text(
-                                  msg.senderName,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: cs.primary,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                    final msgIndex = showLoadEarlier ? index - 1 : index;
+                    final msg = messages[msgIndex];
+                    final prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : null;
+                    final curDate = _msgDate(msg.rawTimestamp);
+                    final prevDate =
+                        prevMsg != null ? _msgDate(prevMsg.rawTimestamp) : null;
+                    final showDateDivider = curDate != null &&
+                        (prevDate == null || !_isSameDay(prevDate, curDate));
+                    final isPlaceholderBody = msg.text == '[Photo]' ||
+                        msg.text == '[Video]' ||
+                        msg.text == '[Voice message]' ||
+                        msg.text == '[File]';
+                    final showBodyText = msg.text.isNotEmpty &&
+                        !(isPlaceholderBody &&
+                            (msg.mediaType == 1 ||
+                                msg.mediaType == 2 ||
+                                msg.mediaType == 3 ||
+                                msg.mediaType == 9 ||
+                                msg.mediaType == 10));
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (showDateDivider)
+                          Center(
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(vertical: 10),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerHighest.withValues(
+                                  alpha: 0.7,
+                                ),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                _formatDateDivider(curDate, tr),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
                                 ),
                               ),
-                            if (hasMediaFile)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: Image.file(
-                                    File(msg.mediaPath),
-                                    width: 280,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) => const SizedBox(),
-                                  ),
-                                ),
-                              ),
-                            if (msg.text.isNotEmpty)
-                              SelectableText(
-                                msg.text,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: msg.isOutgoing
-                                      ? cs.onPrimaryContainer
-                                      : cs.onSurface,
-                                ),
-                              ),
-                            if (msg.timestamp.isNotEmpty || msg.isOutgoing)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 4),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (msg.timestamp.isNotEmpty)
-                                      Text(
-                                        msg.timestamp,
-                                        style: theme.textTheme.labelSmall
-                                            ?.copyWith(
-                                          color: cs.onSurfaceVariant,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
+                            ),
+                          ),
+                        Align(
+                          alignment: msg.isOutgoing
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Container(
+                            constraints: const BoxConstraints(maxWidth: 480),
+                            margin: const EdgeInsets.symmetric(vertical: 3),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: msg.isOutgoing
+                                  ? cs.primaryContainer
+                                  : cs.surfaceContainerHigh,
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (chat.isGroup &&
+                                    !chat.isMyNotes &&
+                                    !msg.isOutgoing &&
+                                    msg.senderName.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 4),
+                                    child: Text(
+                                      msg.senderName,
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: cs.primary,
+                                        fontWeight: FontWeight.w600,
                                       ),
-                                    if (msg.isOutgoing) ...[
-                                      const SizedBox(width: 4),
-                                      Icon(
-                                        msg.status >= 2
-                                            ? Icons.done_all_rounded
-                                            : Icons.done_rounded,
-                                        size: 14,
-                                        color: msg.status >= 3
-                                            ? cs.primary
-                                            : cs.onSurfaceVariant,
-                                      ),
-                                    ],
-                                  ],
+                                    ),
+                                  ),
+                                _buildMediaContent(
+                                  context,
+                                  msg,
+                                  theme,
+                                  cs,
+                                  tr,
                                 ),
-                              ),
-                          ],
+                                if (showBodyText)
+                                  SelectableText(
+                                    msg.text,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: msg.isOutgoing
+                                          ? cs.onPrimaryContainer
+                                          : cs.onSurface,
+                                    ),
+                                  ),
+                                if (msg.timestamp.isNotEmpty || msg.isOutgoing)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (msg.timestamp.isNotEmpty)
+                                          Text(
+                                            msg.timestamp,
+                                            style: theme.textTheme.labelSmall
+                                                ?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                              fontFeatures: const [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                            ),
+                                          ),
+                                        if (msg.isOutgoing) ...[
+                                          const SizedBox(width: 4),
+                                          Icon(
+                                            msg.status >= 2
+                                                ? Icons.done_all_rounded
+                                                : Icons.done_rounded,
+                                            size: 14,
+                                            color: msg.status >= 3
+                                                ? cs.primary
+                                                : cs.onSurfaceVariant,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
+                      ],
                     );
                   },
                 ),

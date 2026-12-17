@@ -1432,6 +1432,176 @@ impl RecoverGroupChatsReplyMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct RecoveredPublicAccount {
+    pub public_chat_id: u64,
+    pub public_account_id: String,
+    pub group_type: u8,
+    pub members: Vec<RecoveredGroupChatMember>,
+    pub user_role: u8,
+    pub user_flags: u16,
+    pub watchers_count: u32,
+    pub subscribers_count: u32,
+    pub group_name: String,
+    pub group_uri: String,
+    pub icon_download_id: String,
+    pub tag_line: String,
+    pub category: String,
+    pub webhook_exists: bool,
+    pub crm_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoverPublicAccountsReplyMsg {
+    pub status: u8,
+    pub seq: u32,
+    pub chunk_seq: u8,
+    pub last: bool,
+    pub users: Vec<(String, GroupMemberInfo)>,
+    pub public_accounts: Vec<RecoveredPublicAccount>,
+}
+
+impl RecoverPublicAccountsReplyMsg {
+    /// Decodes `CRecoverPublicAccountsReplyMsg` (opcode 452 / `0x1c4`, `0x1412ac3a0` + `0x1411df360` + `0x141315880`).
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let status = r.read_u8_or_default();
+        let seq = r.read_u32_or_default();
+        let chunk_seq = r.read_u8_or_default();
+        let last = r.read_i8_or_default() != 0;
+
+        // Users: Map<MID: String, ChatUserInfo> (identical layout to 450)
+        let mut users = Vec::new();
+        let ucount = r.read_u16_or_default() as usize;
+        for _ in 0..ucount.min(4096) {
+            if r.is_eof() {
+                break;
+            }
+            let key_mid = r.read_string_or_default();
+            let val_mid = r.read_string_or_default();
+            let _vid = r.read_string_or_default();
+            let phone = r.read_string_or_default();
+            let name = r.read_string_or_default();
+            let dlid = r.read_string_or_default();
+            let _enc_phone = r.read_string_or_default();
+            let role = r.read_u8_or_default() as u32;
+            let extra_cnt = r.read_u16_or_default() as usize;
+            for _ in 0..extra_cnt.min(256) {
+                if r.is_eof() {
+                    break;
+                }
+                let _k = r.read_string_or_default();
+                let _v = r.read_string_or_default();
+            }
+            let effective_mid = if !key_mid.is_empty() { key_mid } else { val_mid };
+            if !effective_mid.is_empty() || !phone.is_empty() || !name.is_empty() {
+                users.push((
+                    effective_mid,
+                    GroupMemberInfo {
+                        phone_number: phone,
+                        client_name: name,
+                        download_id: dlid,
+                        role,
+                    },
+                ));
+            }
+        }
+
+        // PublicAccounts: ArrayU16<RecoveredPublicAccountInfo>
+        let mut public_accounts = Vec::new();
+        let pcount = r.read_u16_or_default() as usize;
+        for _ in 0..pcount.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let public_chat_id = r.read_u64_or_default();
+            let public_account_id = r.read_string_or_default();
+            let group_type = r.read_u8_or_default();
+            let mcount = r.read_u16_or_default() as usize;
+            let mut members = Vec::with_capacity(mcount.min(512));
+            for _ in 0..mcount.min(512) {
+                if r.is_eof() {
+                    break;
+                }
+                let mid = r.read_string_or_default();
+                let role = r.read_u8_or_default();
+                if !mid.is_empty() {
+                    members.push(RecoveredGroupChatMember { mid, role });
+                }
+            }
+            let user_role = r.read_u8_or_default();
+            let user_flags = r.read_u16_or_default();
+            let watchers_count = r.read_u32_or_default();
+            let subscribers_count = r.read_u32_or_default();
+            let _last_msg_seq = r.read_u32_or_default();
+            let _revision = r.read_u32_or_default();
+            let group_name = r.read_string_or_default();
+            let group_uri = r.read_string_or_default();
+            let icon_download_id = r.read_string_or_default();
+            let _bg_dlid = r.read_string_or_default();
+            let tag_line = r.read_string_or_default();
+            let tcount = r.read_u16_or_default() as usize;
+            for _ in 0..tcount.min(128) {
+                if r.is_eof() {
+                    break;
+                }
+                let _ = r.read_string_or_default();
+            }
+            let _lat = r.read_i32_or_default();
+            let _lon = r.read_i32_or_default();
+            let _country = r.read_string_or_default();
+            let _group_flags = r.read_u32_or_default();
+            let category = r.read_string_or_default();
+            let _sub_category = r.read_string_or_default();
+            let _auth_token = r.read_string_or_default();
+            let webhook_exists = r.read_i8_or_default() != 0;
+            let _user_subscribe_state = r.read_u8_or_default();
+            let _website = r.read_string_or_default();
+            let _email = r.read_string_or_default();
+            let jcount = r.read_u16_or_default() as usize;
+            for _ in 0..jcount.min(64) {
+                if r.is_eof() {
+                    break;
+                }
+                let _icon = r.read_string_or_default();
+                let _action = r.read_string_or_default();
+                let _txt = r.read_string_or_default();
+            }
+            let crm_name = r.read_string_or_default();
+
+            if public_chat_id > 0 || !public_account_id.is_empty() {
+                public_accounts.push(RecoveredPublicAccount {
+                    public_chat_id,
+                    public_account_id,
+                    group_type,
+                    members,
+                    user_role,
+                    user_flags,
+                    watchers_count,
+                    subscribers_count,
+                    group_name,
+                    group_uri,
+                    icon_download_id,
+                    tag_line,
+                    category,
+                    webhook_exists,
+                    crm_name,
+                });
+            }
+        }
+
+        Ok(Self {
+            status,
+            seq,
+            chunk_seq,
+            last,
+            users,
+            public_accounts,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AddressBookContact {
     pub mid: String,
     pub vid: String,

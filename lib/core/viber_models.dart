@@ -58,6 +58,7 @@ class ViberChat {
     this.isPinned = false,
     this.isGroup = false,
     this.memberCount = 0,
+    this.chatType = 0,
   });
 
   final String id;
@@ -75,6 +76,13 @@ class ViberChat {
   final bool isPinned;
   final bool isGroup;
   final int memberCount;
+
+  /// 0 = direct, 1 = group, 2 = community/channel, 3 = business/public account, 4 = my notes
+  final int chatType;
+
+  bool get isCommunity => chatType == 2;
+  bool get isBusiness => chatType == 3;
+  bool get isMyNotes => chatType == 4;
 }
 
 class ViberMessage {
@@ -90,6 +98,7 @@ class ViberMessage {
     this.downloadId = '',
     this.bucket = '',
     this.mediaPath = '',
+    this.thumbPath = '',
     this.status = 0,
   });
 
@@ -104,6 +113,7 @@ class ViberMessage {
   final String downloadId;
   final String bucket;
   final String mediaPath;
+  final String thumbPath;
   final int status;
 }
 

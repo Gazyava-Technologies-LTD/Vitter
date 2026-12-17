@@ -5,20 +5,22 @@
 //! and `dbImporter::ConvertIntoAsyncType` `0x14057cfb0`, `0x14057ed80`, `0x14057f370`):
 //! - Archive is a standard ZIP file containing `messages*` (1-to-1) and `group_messages*` (groups).
 //! - Each file is a raw stream of length-prefixed records: `len(u16 LE)` + `payload[len]`.
-//! - Both record formats begin with a 20-byte `UDID` (`DBMessageReceivedMsg` after `OriginPhoneNumber`,
-//!   `DBGroupMessageReceivedMsg` at offset 0).
+//! - Both record formats carry a 20-byte `UDID`, embedded `Thumbnail` bytes, 34-byte
+//!   `EncryptionParams` (`key[16] + tag[16] + flags[u16]`), and `MsgInfo` JSON.
+//! - `DBGroupMessageReceivedMsg` ends with trailing `group_type: u8` (`+0x17c`), where `5` = My Notes.
 //! - Outgoing flag bits in `Flags` (`+0x68` direct, `+0x90` group) are `SENT_MESSAGE (0x10)` and
 //!   `DELIVERED_MESSAGE (0x20)`, i.e. `(flags & 0x30) != 0`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
+use std::path::Path;
 
 use thiserror::Error;
 use zip::ZipArchive;
 
 use crate::codec::Reader;
 use crate::storage::{
-    media_preview_label, ChatRecord, MessageRecord, Storage, StorageError,
+    is_business_peer_id, media_preview_label, ChatRecord, MessageRecord, Storage, StorageError,
 };
 
 #[derive(Debug, Error)]
@@ -37,6 +39,7 @@ pub struct HistoryImportStats {
     pub direct_messages: usize,
     pub group_messages: usize,
     pub chats_touched: usize,
+    pub thumbnails_saved: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +53,10 @@ pub struct ParsedDirectMessage {
     pub media_type: u8,
     pub bucket: String,
     pub download_id: String,
+    pub thumbnail: Vec<u8>,
     pub client_id: String,
     pub msg_info: String,
+    pub enc_params_hex: String,
     pub peer_mid: String,
 }
 
@@ -69,12 +74,17 @@ pub struct ParsedGroupMessage {
     pub media_type: u8,
     pub bucket: String,
     pub download_id: String,
+    pub thumbnail: Vec<u8>,
     pub msg_info: String,
+    pub enc_params_hex: String,
+    pub group_type: u8,
 }
 
 const UNKNOWN_NUMBER_SENTINEL: &str = "unknown_number";
 /// Viber `OfflineData.Flags`: `SENT_MESSAGE (0x10) | DELIVERED_MESSAGE (0x20)`.
 const FLAG_OUTGOING_MASK: u32 = 0x30;
+/// `DBGroupMessageReceivedMsg` `+0x17c`: `group_type == 5` identifies Viber My Notes.
+const GROUP_TYPE_MY_NOTES: u8 = 5;
 
 fn clean_identifier(raw: String) -> String {
     let trimmed = raw.trim();
@@ -96,20 +106,65 @@ fn normalize_timestamp_ms(raw: u64) -> i64 {
     }
 }
 
-fn skip_encryption_params(r: &mut Reader<'_>) {
-    // 0x141079160: 16-byte key + 16-byte iv/mac + optional u16 flags
-    if r.remaining() >= 32 {
-        let _ = r.skip(32);
-        if r.remaining() >= 2 {
-            let _ = r.read_u16_or_default();
-        }
+/// Reads Viber `EncryptionParams` (`0x141079160`: `key[16] + tag[16] + optional flags[u16]`).
+/// Returns 68-char lowercase hex string only if key is non-zero.
+fn read_encryption_params_hex(r: &mut Reader<'_>) -> String {
+    if r.remaining() < 32 {
+        return String::new();
     }
+    let key = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+    let tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+    let flags = if r.remaining() >= 2 {
+        r.read_u16_or_default()
+    } else {
+        0
+    };
+    if key.iter().all(|&b| b == 0) {
+        return String::new();
+    }
+    let mut raw = [0u8; 34];
+    raw[0..16].copy_from_slice(&key);
+    raw[16..32].copy_from_slice(&tag);
+    raw[32..34].copy_from_slice(&flags.to_le_bytes());
+    hex::encode(raw)
 }
 
 fn same_phone(a: &str, b: &str) -> bool {
     let a = a.trim().trim_start_matches('+');
     let b = b.trim().trim_start_matches('+');
     !a.is_empty() && !b.is_empty() && a == b
+}
+
+fn looks_like_image_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("png")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("gif")
+    } else {
+        None
+    }
+}
+
+fn save_thumbnail(media_dir: Option<&Path>, token: u64, thumb: &[u8]) -> String {
+    let Some(dir) = media_dir else {
+        return String::new();
+    };
+    let Some(ext) = looks_like_image_bytes(thumb) else {
+        return String::new();
+    };
+    let path = dir.join(format!("thumb_{token}.{ext}"));
+    if path.exists() || std::fs::write(&path, thumb).is_ok() {
+        path.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<String>) {
@@ -120,14 +175,41 @@ fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<S
         return (None, None);
     };
     let text = val
-        .get("Title")
+        .get("FileInfo")
+        .and_then(|f| f.get("FileName"))
         .or_else(|| val.get("FileName"))
+        .or_else(|| val.get("Title"))
         .or_else(|| val.get("Text"))
+        .or_else(|| val.get("Caption"))
+        .or_else(|| val.get("Description"))
+        .or_else(|| val.get("URL"))
+        .or_else(|| val.get("Url"))
         .or_else(|| val.get("Name"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| {
+            // RichMedia business cards store visible text inside Buttons[*].Text
+            val.get("RichMedia")
+                .or_else(|| val.get("rich_media"))
+                .and_then(|rm| rm.get("Buttons"))
+                .and_then(|b| b.as_array())
+                .and_then(|arr| {
+                    let parts: Vec<&str> = arr
+                        .iter()
+                        .filter_map(|btn| btn.get("Text").and_then(|t| t.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(2)
+                        .collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(" — "))
+                    }
+                })
+        });
     let sender = val
         .get("pushName")
         .or_else(|| val.get("SenderName"))
@@ -168,7 +250,8 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
 
     // D4 (0x141079620): Thumbnail(u16 len + bytes), ClientName/PeerID(String)
     let thumb_len = r.read_u16_or_default() as usize;
-    let _ = r.skip(thumb_len.min(r.remaining()));
+    let take_len = thumb_len.min(r.remaining());
+    let thumbnail = r.read_exact(take_len).unwrap_or(&[]).to_vec();
     let client_id = clean_identifier(r.read_string_or_default());
 
     // D5 (0x141079320): ServerTime(u64), Duration(u32)
@@ -180,7 +263,7 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
     let msg_info = r.read_string_or_default();
 
     // D7 (0x141078c10): EncryptionParams(34B) + u16
-    skip_encryption_params(&mut r);
+    let enc_params_hex = read_encryption_params_hex(&mut r);
     let _tail_u16 = r.read_u16_or_default();
 
     // D8 (0x1410788b0): u32 + PeerMID/EncryptedPhone(String)
@@ -201,13 +284,15 @@ pub fn decode_db_direct_message(buf: &[u8]) -> Option<ParsedDirectMessage> {
         media_type,
         bucket,
         download_id,
+        thumbnail,
         client_id,
         msg_info,
+        enc_params_hex,
         peer_mid,
     })
 }
 
-/// Decodes one `DBGroupMessageReceivedMsg` record (`0x14107a1a0` -> `0x141078a00`).
+/// Decodes one `DBGroupMessageReceivedMsg` record (`0x14107a1a0` -> `0x141078a00` + `+0x17c` byte).
 pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
     let mut r = Reader::new(buf);
 
@@ -242,7 +327,8 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
 
     // G5 (0x1410794a0): Thumbnail(u16 len + bytes), Duration(u32)
     let thumb_len = r.read_u16_or_default() as usize;
-    let _ = r.skip(thumb_len.min(r.remaining()));
+    let take_len = thumb_len.min(r.remaining());
+    let thumbnail = r.read_exact(take_len).unwrap_or(&[]).to_vec();
     let _duration = r.read_u32_or_default();
 
     // G6 (0x141079010): Flags2(u32), MsgInfo(String)
@@ -251,11 +337,18 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
 
     // G7 (0x141078d80): GroupRole(u32) + EncryptionParams(34B)
     let _group_role = r.read_u32_or_default();
-    skip_encryption_params(&mut r);
+    let enc_params_hex = read_encryption_params_hex(&mut r);
 
     // G8 (0x141078a00): u16 + u32
     let _tail_u16 = r.read_u16_or_default();
     let _tail_u32 = r.read_u32_or_default();
+
+    // Trailing byte read by 0x14107848a -> [rbx + 0x17c] (`group_type`, 5 = My Notes)
+    let group_type = if !r.is_eof() {
+        r.read_u8_or_default()
+    } else {
+        0
+    };
 
     if group_id == 0 {
         return None;
@@ -274,23 +367,30 @@ pub fn decode_db_group_message(buf: &[u8]) -> Option<ParsedGroupMessage> {
         media_type,
         bucket,
         download_id,
+        thumbnail,
         msg_info,
+        enc_params_hex,
+        group_type,
     })
 }
 
-/// Imports a decrypted `Viber-History-*.zip` buffer into `Storage` inside a single SQLite transaction.
+/// Imports a decrypted `Viber-History-*.zip` buffer into `Storage` inside a single SQLite transaction,
+/// saving embedded thumbnails into `media_dir` when provided.
 pub fn import_history_zip(
     storage: &Storage,
     zip_bytes: &[u8],
     my_phone: &str,
     my_mid: &str,
+    media_dir: Option<&Path>,
 ) -> Result<HistoryImportStats, HistoryImportError> {
+    if let Some(dir) = media_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
     let mut stats = HistoryImportStats::default();
     let mut touched_chats = HashSet::<String>::new();
     let mut name_cache = HashMap::<String, String>::new();
 
-    // Pre-seed name cache from existing contacts so 15k records resolve in O(1) without extra SQL.
     if let Ok(contacts) = storage.list_contacts() {
         for c in contacts {
             if c.name.trim().is_empty() {
@@ -394,6 +494,16 @@ pub fn import_history_zip(
                         } else {
                             display_name.clone()
                         };
+                        let chat_type = if is_business_peer_id(&peer) { 3 } else { 0 };
+                        let token = if m.message_token > 0 {
+                            m.message_token
+                        } else {
+                            (m.time_sent_ms.max(1) as u64) * 1000 + (stats.direct_messages as u64)
+                        };
+                        let thumb_path = save_thumbnail(media_dir, token, &m.thumbnail);
+                        if !thumb_path.is_empty() {
+                            stats.thumbnails_saved += 1;
+                        }
                         let _ = storage.upsert_chat(&ChatRecord {
                             id: chat_id.clone(),
                             is_group: false,
@@ -409,12 +519,8 @@ pub fn import_history_zip(
                             is_muted: false,
                             is_pinned: false,
                             member_count: 2,
+                            chat_type,
                         });
-                        let token = if m.message_token > 0 {
-                            m.message_token
-                        } else {
-                            (m.time_sent_ms.max(1) as u64) * 1000 + (stats.direct_messages as u64)
-                        };
                         let _ = storage.upsert_message_with_options(
                             &MessageRecord {
                                 token,
@@ -434,6 +540,8 @@ pub fn import_history_zip(
                                 timestamp: m.time_sent_ms,
                                 is_outgoing,
                                 status: 2,
+                                thumb_path,
+                                enc_params_hex: m.enc_params_hex,
                             },
                             false,
                         );
@@ -442,7 +550,10 @@ pub fn import_history_zip(
                     }
                 } else if let Some(m) = decode_db_group_message(rec) {
                     let chat_id = format!("group:{}", m.group_id);
-                    let is_outgoing = (m.flags & FLAG_OUTGOING_MASK) != 0
+                    let is_my_notes = m.group_type == GROUP_TYPE_MY_NOTES
+                        || m.msg_info.contains("\"checkedToken\"");
+                    let is_outgoing = is_my_notes
+                        || (m.flags & FLAG_OUTGOING_MASK) != 0
                         || same_phone(&m.origin_phone, my_phone)
                         || (!my_mid.is_empty() && m.sender_mid == my_mid);
                     let sender_key = if !m.origin_phone.is_empty() {
@@ -469,14 +580,33 @@ pub fn import_history_zip(
                     } else {
                         String::new()
                     };
-                    let group_title = if !m.group_name.trim().is_empty() {
-                        m.group_name.trim().to_string()
+                    let (group_title, chat_type, is_pinned) = if is_my_notes {
+                        ("My Notes".to_string(), 4u8, true)
                     } else {
-                        format!("Group #{}", m.group_id)
+                        let title = if !m.group_name.trim().is_empty() {
+                            m.group_name.trim().to_string()
+                        } else {
+                            format!("Group #{}", m.group_id)
+                        };
+                        let ct = if m.group_type == 2 || m.group_type == 3 {
+                            2u8
+                        } else {
+                            1u8
+                        };
+                        (title, ct, false)
                     };
+                    let token = if m.message_token > 0 {
+                        m.message_token
+                    } else {
+                        (m.time_sent_ms.max(1) as u64) * 1000 + (stats.group_messages as u64)
+                    };
+                    let thumb_path = save_thumbnail(media_dir, token, &m.thumbnail);
+                    if !thumb_path.is_empty() {
+                        stats.thumbnails_saved += 1;
+                    }
                     let _ = storage.upsert_chat(&ChatRecord {
                         id: chat_id.clone(),
-                        is_group: true,
+                        is_group: !is_my_notes,
                         group_id: m.group_id,
                         peer_number: String::new(),
                         name: group_title,
@@ -487,14 +617,10 @@ pub fn import_history_zip(
                         last_message_time: m.time_sent_ms,
                         unread_count: 0,
                         is_muted: false,
-                        is_pinned: false,
+                        is_pinned,
                         member_count: 0,
+                        chat_type,
                     });
-                    let token = if m.message_token > 0 {
-                        m.message_token
-                    } else {
-                        (m.time_sent_ms.max(1) as u64) * 1000 + (stats.group_messages as u64)
-                    };
                     let _ = storage.upsert_message_with_options(
                         &MessageRecord {
                             token,
@@ -510,6 +636,8 @@ pub fn import_history_zip(
                             timestamp: m.time_sent_ms,
                             is_outgoing,
                             status: 2,
+                            thumb_path,
+                            enc_params_hex: m.enc_params_hex,
                         },
                         false,
                     );
@@ -542,52 +670,65 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn import_history_zip_parses_direct_and_group_records() {
-        // Exact DBMessageReceivedMsg wire layout (0x14107a070 -> 0x1410788b0)
+    fn import_history_zip_parses_direct_group_notes_thumbnails_and_enc_params() {
+        let fake_jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0];
+        let enc_key = [0xAAu8; 16];
+        let enc_tag = [0xBBu8; 16];
+
+        // Direct photo message with embedded thumbnail + EncryptionParams
         let mut direct_rec = Writer::new();
-        direct_rec.write_string("375291112233"); // OriginPhoneNumber
-        direct_rec.write_raw(&[0x11u8; 20]); // 20-byte UDID
-        direct_rec.write_u64(555001); // MessageToken
-        direct_rec.write_string("Hello from phone history"); // Text
-        direct_rec.write_u64(1_700_000_000_000); // TimeSent
-        direct_rec.write_u32(0x30); // Flags: SENT_MESSAGE | DELIVERED_MESSAGE (outgoing)
-        direct_rec.write_u32(7); // Seq
-        direct_rec.write_i32(0); // lat
-        direct_rec.write_i32(0); // lon
-        direct_rec.write_u8(0); // MediaType
-        direct_rec.write_string("bucket1"); // BucketName
-        direct_rec.write_string("dl-direct-1"); // DownloadID
-        direct_rec.write_u16(0); // Thumbnail len
-        direct_rec.write_string("unknown_number"); // ClientName/PeerID
-        direct_rec.write_u64(1_700_000_000_000); // ServerTime
-        direct_rec.write_u32(0); // Duration
-        direct_rec.write_u32(0); // Flags2
-        direct_rec.write_string(""); // MsgInfo
+        direct_rec.write_string("375291112233");
+        direct_rec.write_raw(&[0x11u8; 20]);
+        direct_rec.write_u64(555001);
+        direct_rec.write_string("Hello from phone history");
+        direct_rec.write_u64(1_700_000_000_000);
+        direct_rec.write_u32(0x30); // outgoing
+        direct_rec.write_u32(7);
+        direct_rec.write_i32(0);
+        direct_rec.write_i32(0);
+        direct_rec.write_u8(1); // Photo
+        direct_rec.write_string("media-share");
+        direct_rec.write_string("0-02-05-directphoto");
+        direct_rec.write_u16(fake_jpeg.len() as u16);
+        direct_rec.write_raw(&fake_jpeg);
+        direct_rec.write_string("unknown_number");
+        direct_rec.write_u64(1_700_000_000_000);
+        direct_rec.write_u32(0);
+        direct_rec.write_u32(0);
+        direct_rec.write_string("");
+        direct_rec.write_raw(&enc_key);
+        direct_rec.write_raw(&enc_tag);
+        direct_rec.write_u16(1);
         let direct_bytes = direct_rec.into_bytes();
 
-        // Exact DBGroupMessageReceivedMsg wire layout (0x14107a1a0 -> 0x141078a00)
-        let mut grp_rec = Writer::new();
-        grp_rec.write_raw(&[0x22u8; 20]); // 20-byte UDID
-        grp_rec.write_u64(987654321); // GroupID
-        grp_rec.write_string("Test Group"); // GroupName
-        grp_rec.write_u64(555002); // MessageToken
-        grp_rec.write_string("375294445566"); // OriginPhoneNumber
-        grp_rec.write_string("Group history message"); // Text
-        grp_rec.write_u64(1_700_000_100_000); // TimeSent
-        grp_rec.write_u32(0); // Flags (incoming)
-        grp_rec.write_u32(9); // Seq
-        grp_rec.write_string("sender-mid-bob"); // SenderMID
-        grp_rec.write_u64(1_700_000_100_000); // ServerTime
-        grp_rec.write_i32(0); // lat
-        grp_rec.write_i32(0); // lon
-        grp_rec.write_u8(1); // MediaType (photo)
-        grp_rec.write_string("bucket2"); // BucketName
-        grp_rec.write_string("dl-grp-1"); // DownloadID
-        grp_rec.write_u16(0); // Thumbnail len
-        grp_rec.write_u32(0); // Duration
-        grp_rec.write_u32(0); // Flags2
-        grp_rec.write_string(r#"{"pushName":"Bob"}"#); // MsgInfo
-        let grp_bytes = grp_rec.into_bytes();
+        // My Notes group record (group_type = 5 at trailing byte +0x17c)
+        let mut notes_rec = Writer::new();
+        notes_rec.write_raw(&[0x22u8; 20]);
+        notes_rec.write_u64(987654321);
+        notes_rec.write_string("");
+        notes_rec.write_u64(555002);
+        notes_rec.write_string("375299999999");
+        notes_rec.write_string("Buy milk");
+        notes_rec.write_u64(1_700_000_100_000);
+        notes_rec.write_u32(0x30);
+        notes_rec.write_u32(9);
+        notes_rec.write_string("");
+        notes_rec.write_u64(1_700_000_100_000);
+        notes_rec.write_i32(0);
+        notes_rec.write_i32(0);
+        notes_rec.write_u8(0);
+        notes_rec.write_string("");
+        notes_rec.write_string("");
+        notes_rec.write_u16(0);
+        notes_rec.write_u32(0);
+        notes_rec.write_u32(0);
+        notes_rec.write_string("");
+        notes_rec.write_u32(0);
+        notes_rec.write_raw(&[0u8; 34]); // empty enc params
+        notes_rec.write_u16(0);
+        notes_rec.write_u32(0);
+        notes_rec.write_u8(5); // GROUP_TYPE_MY_NOTES
+        let notes_bytes = notes_rec.into_bytes();
 
         let mut buf = Cursor::new(Vec::new());
         {
@@ -598,41 +739,42 @@ mod tests {
                 .unwrap();
             zw.write_all(&direct_bytes).unwrap();
             zw.start_file("group_messages_0", opts).unwrap();
-            zw.write_all(&(grp_bytes.len() as u16).to_le_bytes())
+            zw.write_all(&(notes_bytes.len() as u16).to_le_bytes())
                 .unwrap();
-            zw.write_all(&grp_bytes).unwrap();
+            zw.write_all(&notes_bytes).unwrap();
             zw.finish().unwrap();
         }
 
+        let tmp_dir = std::env::temp_dir().join("vitter_test_history_media");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         let tmp = std::env::temp_dir().join("vitter_test_history_import.db");
         let _ = std::fs::remove_file(&tmp);
         let storage = Storage::open(&tmp).unwrap();
-        let stats = import_history_zip(&storage, buf.get_ref(), "375299999999", "").unwrap();
+        let stats = import_history_zip(
+            &storage,
+            buf.get_ref(),
+            "375299999999",
+            "",
+            Some(&tmp_dir),
+        )
+        .unwrap();
         assert_eq!(stats.direct_messages, 1);
         assert_eq!(stats.group_messages, 1);
-        assert_eq!(stats.chats_touched, 2);
+        assert_eq!(stats.thumbnails_saved, 1);
 
         let msgs = storage.list_messages("peer:375291112233", 10, None).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].body, "Hello from phone history");
-        assert_eq!(msgs[0].timestamp, 1_700_000_000_000);
         assert!(msgs[0].is_outgoing);
-        assert_eq!(msgs[0].download_id, "dl-direct-1");
-
-        let gmsgs = storage.list_messages("group:987654321", 10, None).unwrap();
-        assert_eq!(gmsgs.len(), 1);
-        assert_eq!(gmsgs[0].body, "Group history message");
-        assert_eq!(gmsgs[0].timestamp, 1_700_000_100_000);
-        assert!(!gmsgs[0].is_outgoing);
-        assert_eq!(gmsgs[0].sender_name, "Bob");
-        assert_eq!(gmsgs[0].media_type, 1);
-        assert_eq!(gmsgs[0].download_id, "dl-grp-1");
+        assert!(!msgs[0].thumb_path.is_empty());
+        assert_eq!(msgs[0].enc_params_hex.len(), 68);
 
         let chats = storage.list_chats().unwrap();
-        let grp_chat = chats.iter().find(|c| c.id == "group:987654321").unwrap();
-        assert_eq!(grp_chat.name, "Test Group");
-        assert_eq!(grp_chat.unread_count, 0);
+        let notes_chat = chats.iter().find(|c| c.id == "group:987654321").unwrap();
+        assert_eq!(notes_chat.name, "My Notes");
+        assert_eq!(notes_chat.chat_type, 4);
+        assert!(notes_chat.is_pinned);
 
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

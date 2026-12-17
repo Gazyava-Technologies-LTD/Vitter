@@ -69,10 +69,26 @@ class VitterController extends ChangeNotifier {
   bool get useDynamicColor => _useDynamicColor;
   Locale? get localeOverride => _localeOverride;
 
-  List<ViberChat> get filteredChats {
+  List<ViberChat> get filteredChats => _filterChatList(
+        _chats.where((c) => !c.isBusiness).toList(),
+      );
+
+  List<ViberChat> get businessChats =>
+      _chats.where((c) => c.isBusiness).toList();
+
+  List<ViberChat> get filteredBusinessChats => _filterChatList(businessChats);
+
+  ViberChat? get myNotesChat {
+    for (final c in _chats) {
+      if (c.isMyNotes) return c;
+    }
+    return null;
+  }
+
+  List<ViberChat> _filterChatList(List<ViberChat> source) {
     final q = _searchQuery.trim().toLowerCase();
-    if (q.isEmpty) return _chats;
-    return _chats.where((c) {
+    if (q.isEmpty) return source;
+    return source.where((c) {
       return c.name.toLowerCase().contains(q) ||
           c.peerNumber.toLowerCase().contains(q) ||
           c.lastMessage.toLowerCase().contains(q);
@@ -311,6 +327,7 @@ class VitterController extends ChangeNotifier {
         break;
 
       case 'media_downloaded':
+        _reloadChats();
         if (_selectedChatId != null) {
           _reloadMessages(_selectedChatId!);
         }
@@ -453,23 +470,39 @@ class VitterController extends ChangeNotifier {
     final ffi = _ffi;
     if (ffi == null) return;
     final raw = ffi.getChats();
-    final unresolvedPhones = <String>[];
+    final unresolvedIds = <String>[];
+    var avatarRequestsQueued = 0;
 
     _chats = raw.map((c) {
       final id = c['id'] as String? ?? '';
       final isGroup = c['is_group'] == true;
       final groupId = (c['group_id'] as num?)?.toInt() ?? 0;
       final peerNumber = c['peer_number'] as String? ?? '';
+      final chatType = (c['chat_type'] as num?)?.toInt() ?? (isGroup ? 1 : 0);
       final rawName = (c['name'] as String? ?? '').trim();
-      final resolvedName = isGroup
-          ? (rawName.isNotEmpty ? rawName : 'Group #$groupId')
-          : _resolveName(peerNumber, rawName);
+      final resolvedName = chatType == 4
+          ? 'My Notes'
+          : isGroup
+              ? (rawName.isNotEmpty ? rawName : 'Group #$groupId')
+              : _resolveName(peerNumber, rawName);
 
       if (!isGroup &&
+          chatType == 0 &&
           peerNumber.isNotEmpty &&
           (rawName.isEmpty || rawName == peerNumber) &&
           !_requestedUserDetails.contains(peerNumber)) {
-        unresolvedPhones.add(peerNumber);
+        unresolvedIds.add(peerNumber);
+      }
+
+      final avatarDlId = c['avatar_download_id'] as String? ?? '';
+      final avatarPath = c['avatar_local_path'] as String? ?? '';
+      if (avatarDlId.isNotEmpty &&
+          avatarPath.isEmpty &&
+          avatarRequestsQueued < 24 &&
+          !_requestedMediaDownloads.contains(avatarDlId)) {
+        _requestedMediaDownloads.add(avatarDlId);
+        avatarRequestsQueued++;
+        ffi.downloadMedia(avatarDlId, isPhoto: true);
       }
 
       final lastText = (c['last_message_text'] as String? ?? '').trim();
@@ -492,16 +525,17 @@ class VitterController extends ChangeNotifier {
         lastMessageTime: lastTime,
         timestamp: _formatTimestamp(lastTime),
         unreadCount: (c['unread_count'] as num?)?.toInt() ?? 0,
-        avatarDownloadId: c['avatar_download_id'] as String? ?? '',
-        avatarPath: c['avatar_local_path'] as String? ?? '',
+        avatarDownloadId: avatarDlId,
+        avatarPath: avatarPath,
         isMuted: c['is_muted'] == true,
         isPinned: c['is_pinned'] == true,
         isGroup: isGroup,
         memberCount: (c['member_count'] as num?)?.toInt() ?? 0,
+        chatType: chatType,
       );
     }).toList();
 
-    _requestMissingDetails(unresolvedPhones);
+    _requestMissingDetails(unresolvedIds);
   }
 
   void _reloadParticipants(String chatId) {
@@ -556,6 +590,7 @@ class VitterController extends ChangeNotifier {
       final downloadId = m['download_id'] as String? ?? '';
       final bucket = m['bucket'] as String? ?? '';
       final localPath = m['local_path'] as String? ?? '';
+      final thumbPath = m['thumb_path'] as String? ?? '';
       final ts = (m['timestamp'] as num?)?.toInt() ?? 0;
 
       String senderName = '';
@@ -574,14 +609,16 @@ class VitterController extends ChangeNotifier {
         }
       }
 
-      if (downloadId.isNotEmpty &&
+      // Auto-download photos when a chat is opened; videos/files download on user tap to save bandwidth.
+      if (mediaType == 1 &&
+          downloadId.isNotEmpty &&
           localPath.isEmpty &&
           !_requestedMediaDownloads.contains(downloadId)) {
         _requestedMediaDownloads.add(downloadId);
         _ffi?.downloadMedia(
           downloadId,
           bucket: bucket,
-          isPhoto: mediaType == 0 || mediaType == 1,
+          isPhoto: true,
         );
       }
 
@@ -602,6 +639,7 @@ class VitterController extends ChangeNotifier {
         downloadId: downloadId,
         bucket: bucket,
         mediaPath: localPath,
+        thumbPath: thumbPath,
         status: (m['status'] as num?)?.toInt() ?? 0,
       );
     }).toList();
@@ -610,18 +648,56 @@ class VitterController extends ChangeNotifier {
     return parsed;
   }
 
+  bool isMediaDownloading(String downloadId) =>
+      downloadId.isNotEmpty && _requestedMediaDownloads.contains(downloadId);
+
+  void requestMediaDownload(ViberMessage msg) {
+    if (msg.downloadId.isEmpty) return;
+    _requestedMediaDownloads.add(msg.downloadId);
+    _ffi?.downloadMedia(
+      msg.downloadId,
+      bucket: msg.bucket,
+      isPhoto: msg.mediaType == 1,
+    );
+    notifyListeners();
+  }
+
+  Future<void> openLocalFile(String localPath) async {
+    if (localPath.isEmpty || !File(localPath).existsSync()) return;
+    if (Platform.isWindows) {
+      await Process.run('explorer.exe', [localPath]);
+    } else if (Platform.isMacOS) {
+      await Process.run('open', [localPath]);
+    } else {
+      await Process.run('xdg-open', [localPath]);
+    }
+  }
+
+  static bool _looksLikePhone(String id) {
+    final bare = id.startsWith('+') ? id.substring(1) : id;
+    return bare.length >= 6 &&
+        bare.length <= 16 &&
+        RegExp(r'^\d+$').hasMatch(bare);
+  }
+
   void _requestMissingDetails(List<String> ids) {
     final ffi = _ffi;
     if (ffi == null || ids.isEmpty) return;
-    final batch = <String>[];
+    final phones = <String>[];
+    final mids = <String>[];
     for (final id in ids) {
-      if (_requestedUserDetails.add(id)) {
-        batch.add(id);
+      if (!_requestedUserDetails.add(id)) continue;
+      if (_looksLikePhone(id)) {
+        if (phones.length < 25) phones.add(id);
+      } else if (id.endsWith('=') || id.contains('/') || id.contains('+')) {
+        if (mids.length < 25) mids.add(id);
       }
-      if (batch.length >= 25) break;
     }
-    if (batch.isNotEmpty) {
-      ffi.requestUsersDetails(batch, inputType: 0);
+    if (phones.isNotEmpty) {
+      ffi.requestUsersDetails(phones, inputType: 0);
+    }
+    if (mids.isNotEmpty) {
+      ffi.requestUsersDetails(mids, inputType: 1);
     }
   }
 

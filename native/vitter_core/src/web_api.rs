@@ -171,6 +171,124 @@ impl WebApiClient {
         parse_activate_user_xml(&resp_text)
     }
 
+    /// Downloads media (photos, videos, files, voice, contact/group avatars) via Viber's
+    /// live-verified `media.cdn.viber.com/media/*` endpoints (`0x1407f1a50` + `0x1407f6ac0`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_viber_media(
+        &self,
+        download_id: &str,
+        udid_hex: &str,
+        phone_number: &str,
+        system_type: u16,
+        seq: u32,
+        media_type: u8,
+        bucket: Option<&str>,
+        is_photo: bool,
+    ) -> Result<Vec<u8>, WebApiError> {
+        if download_id.starts_with("http://") || download_id.starts_with("https://") {
+            let resp = self.http.get(download_id).send().await?;
+            if resp.status().is_success() {
+                return Ok(resp.bytes().await?.to_vec());
+            }
+            return Err(WebApiError::Xml(format!("HTTP {}", resp.status())));
+        }
+
+        let trace_seq = seq.max(1) as u64;
+        let xuat = format!(
+            "{:x}",
+            0x8000_0000_0000_0000u64 | (trace_seq << 32) | trace_seq
+        );
+        let sdcc = infer_numeric_country_code(phone_number);
+        let build_cdn = |path: &str, extra: &[(&str, &str)]| -> String {
+            let mut params: Vec<(&str, String)> = vec![
+                ("dlid", download_id.to_string()),
+                ("rqvr", "1".to_string()),
+                ("sdcc", sdcc.clone()),
+                ("styp", system_type.to_string()),
+                ("udid", udid_hex.to_string()),
+                ("vcpv", PROTOCOL_VERSION.to_string()),
+            ];
+            for (k, v) in extra {
+                params.push((*k, (*v).to_string()));
+            }
+            params.sort_by(|a, b| a.0.cmp(b.0));
+            let qs = params
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("https://media.cdn.viber.com/media/{path}?{qs}&xuat={xuat}&xuav={VIBER_MEDIA_XUAV}")
+        };
+
+        let mut urls: Vec<String> = Vec::new();
+        if !udid_hex.is_empty() {
+            if download_id.starts_with("0-03-") {
+                urls.push(build_cdn("user_photo", &[("fltp", "jpg")]));
+                urls.push(build_cdn("user_photo", &[("fltp", "jpg"), ("vrnt", "720")]));
+            } else if download_id.starts_with("0-04-") {
+                urls.push(build_cdn("public_group", &[("fltp", "jpg"), ("usag", "icon")]));
+                urls.push(build_cdn("group_chat", &[("fltp", "jpg"), ("usag", "icon")]));
+                urls.push(build_cdn("user_photo", &[("fltp", "jpg")]));
+            } else if download_id.starts_with("0-05-") {
+                urls.push(build_cdn("group_chat", &[("fltp", "jpg"), ("usag", "icon")]));
+                urls.push(build_cdn("public_group", &[("fltp", "jpg"), ("usag", "icon")]));
+                urls.push(build_cdn("user_photo", &[("fltp", "jpg")]));
+            } else if download_id.starts_with("0-02-") {
+                if media_type == 3 {
+                    urls.push(build_cdn("share_file", &[("fltp", "mp4")]));
+                    urls.push(build_cdn("share_file", &[("fltp", "jpg")]));
+                } else {
+                    urls.push(build_cdn("share_file", &[("fltp", "jpg")]));
+                    urls.push(build_cdn("share_file", &[("fltp", "jpg"), ("vrnt", "400")]));
+                    urls.push(build_cdn("share_file", &[("fltp", "mp4")]));
+                }
+            } else if download_id.starts_with("0-01-") || media_type == 10 {
+                urls.push(build_cdn("generic_file", &[("ispg", "false")]));
+                urls.push(build_cdn("generic_file", &[("ispg", "true")]));
+            } else if download_id.starts_with("0-06-") || media_type == 2 || media_type == 9 {
+                urls.push(build_cdn("audio_file", &[]));
+                urls.push(build_cdn("generic_file", &[("ispg", "false")]));
+            } else {
+                let fltp = if media_type == 3 { "mp4" } else { "jpg" };
+                urls.push(build_cdn("share_file", &[("fltp", fltp)]));
+                urls.push(build_cdn("user_photo", &[("fltp", "jpg")]));
+                urls.push(build_cdn("public_group", &[("fltp", "jpg"), ("usag", "icon")]));
+                urls.push(build_cdn("generic_file", &[("ispg", "false")]));
+            }
+        }
+        if let Some(b) = bucket.filter(|s| !s.is_empty()) {
+            let ext = if media_type == 3 {
+                "mp4"
+            } else if is_photo {
+                "jpg"
+            } else {
+                "bin"
+            };
+            urls.push(format!(
+                "https://share.cdn.viber.com/group_download?type={b}&id={download_id}&filetype={ext}"
+            ));
+        }
+
+        let mut errors = Vec::new();
+        for (idx, url) in urls.iter().enumerate() {
+            match self.http.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            return Ok(bytes.to_vec());
+                        }
+                    }
+                }
+                Ok(resp) => errors.push(format!("u{idx}:{}", resp.status().as_u16())),
+                Err(e) => errors.push(format!("u{idx}:{e}")),
+            }
+        }
+        Err(WebApiError::Xml(format!(
+            "media download failed ({})",
+            errors.join(",")
+        )))
+    }
+
     /// Downloads media or avatar bytes by `download_id` from Viber's CDN.
     pub async fn download_media(
         &self,
