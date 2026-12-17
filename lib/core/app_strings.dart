@@ -117,6 +117,20 @@ class AppStrings {
 
   // Settings
   String get settingsAccount => isRu ? 'Аккаунт Viber' : 'Viber Account';
+  String get settingsPrivacy => isRu ? 'Приватность' : 'Privacy';
+  String get hideOwnPhoneTitle =>
+      isRu ? 'Скрывать свой номер телефона' : 'Hide my phone number';
+  String get hideOwnPhoneDesc => isRu
+      ? 'Локально скрывает ваш номер в профиле и настройках'
+      : 'Locally hides your phone number in profile and settings';
+  String get hideOthersPhonesTitle =>
+      isRu ? 'Скрывать чужие номера телефонов' : 'Hide others\' phone numbers';
+  String get hideOthersPhonesDesc => isRu
+      ? 'Скрывает номера собеседников в чатах, контактах и профилях'
+      : 'Hides contact phone numbers in chats, contacts, and profiles';
+  String get phoneHiddenLabel => isRu ? 'Номер скрыт' : 'Phone hidden';
+  String get showPhoneTooltip => isRu ? 'Показать номер' : 'Show phone number';
+  String get hidePhoneTooltip => isRu ? 'Скрыть номер' : 'Hide phone number';
   String get settingsAppearance => isRu ? 'Оформление' : 'Appearance';
   String get settingsTheme => isRu ? 'Тема' : 'Theme';
   String get themeSystem => isRu ? 'Системная' : 'System';

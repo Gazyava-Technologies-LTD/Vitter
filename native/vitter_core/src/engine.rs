@@ -142,6 +142,14 @@ struct SharedState {
 
 impl SharedState {
     fn push_event(&mut self, ev: CoreEvent) {
+        if matches!(ev, CoreEvent::ChatsUpdated)
+            && self
+                .events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ChatsUpdated))
+        {
+            return;
+        }
         if self.events.len() >= 1024 {
             self.events.pop_front();
         }
@@ -234,11 +242,7 @@ impl VitterEngine {
     pub fn get_status(&self) -> EngineStatus {
         self.shared
             .lock()
-            .map(|s| {
-                let mut st = s.status.clone();
-                st.needs_metadata_resync = s.storage.needs_metadata_resync();
-                st
-            })
+            .map(|s| s.status.clone())
             .unwrap_or_else(|_| EngineStatus {
                 state: "error".into(),
                 connected: false,
@@ -1552,6 +1556,7 @@ async fn handle_incoming_packet(
                 );
                 let mut group_ids_to_fetch = Vec::new();
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     for u in &rep.users {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: u.phone_number.clone(),
@@ -1595,6 +1600,7 @@ async fn handle_incoming_packet(
                             });
                         }
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::SyncProgress {
                         stage: format!("Loaded {} groups", rep.groups.len()),
                         percent: if group_ids_to_fetch.is_empty() { 100 } else { 70 },
@@ -1636,6 +1642,7 @@ async fn handle_incoming_packet(
                 );
                 let mut group_ids_to_fetch = Vec::new();
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     for (mid, u) in &rep.users {
                         let cid = if !u.phone_number.is_empty() {
                             u.phone_number.clone()
@@ -1689,6 +1696,7 @@ async fn handle_incoming_packet(
                             });
                         }
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::SyncProgress {
                         stage: if rep.last && group_ids_to_fetch.is_empty() {
                             "Synced".into()
@@ -1733,6 +1741,7 @@ async fn handle_incoming_packet(
                     ),
                 );
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     for (mid, u) in &rep.users {
                         let cid = if !u.phone_number.is_empty() {
                             u.phone_number.clone()
@@ -1815,6 +1824,7 @@ async fn handle_incoming_packet(
                             }
                         }
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
             } else {
@@ -1828,6 +1838,7 @@ async fn handle_incoming_packet(
             if let Ok(info) = GroupInfoReplyMsg::decode(body) {
                 let chat_id = format!("group:{}", info.group_id);
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     let resolved_name = if !info.group_name.trim().is_empty() {
                         info.group_name
                     } else {
@@ -1890,14 +1901,9 @@ async fn handle_incoming_packet(
                             avatar_local_path: String::new(),
                         });
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ParticipantsUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
-                    if !s.sync_history_in_flight {
-                        s.push_event(CoreEvent::SyncProgress {
-                            stage: "Synced".into(),
-                            percent: 100,
-                        });
-                    }
                 }
             }
             None
@@ -2352,6 +2358,7 @@ async fn handle_incoming_packet(
                                                 ) {
                                                     Ok(stats) => {
                                                         s.sync_history_in_flight = false;
+                                                        s.status.needs_metadata_resync = false;
                                                         s.push_event(CoreEvent::ChatsUpdated);
                                                         s.push_event(CoreEvent::SyncProgress {
                                                             stage: format!(
@@ -2671,6 +2678,7 @@ async fn handle_incoming_packet(
                     .await;
                 trace_log(shared, &format!("TX 171: ok={}", ack_res.is_ok()));
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     for c in &ab.contacts {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: if !c.phone_number.is_empty() {
@@ -2685,6 +2693,7 @@ async fn handle_incoming_packet(
                             avatar_local_path: String::new(),
                         });
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
             }
@@ -2695,6 +2704,7 @@ async fn handle_incoming_packet(
         OP_GET_USERS_DETAILS_V2_REPLY => {
             if let Ok(rep) = GetUsersDetailsV2ReplyMsg::decode(body) {
                 if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.begin_transaction();
                     for u in &rep.users {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: if !u.phone_number.is_empty() {
@@ -2730,6 +2740,7 @@ async fn handle_incoming_packet(
                             }
                         }
                     }
+                    let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
             }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -45,10 +46,12 @@ class VitterController extends ChangeNotifier {
   String? _coreLibraryPath;
   String? _dataDirPath;
 
-  // Appearance preferences
+  // Appearance & privacy preferences
   ThemeMode _themeMode = ThemeMode.system;
   bool _useDynamicColor = false;
   Locale? _localeOverride;
+  bool _hideOwnPhone = false;
+  bool _hideOthersPhones = false;
 
   ViberSessionPhase get phase => _phase;
   ViberQrState get qrState => _qrState;
@@ -71,6 +74,8 @@ class VitterController extends ChangeNotifier {
   ThemeMode get themeMode => _themeMode;
   bool get useDynamicColor => _useDynamicColor;
   Locale? get localeOverride => _localeOverride;
+  bool get hideOwnPhone => _hideOwnPhone;
+  bool get hideOthersPhones => _hideOthersPhones;
 
   List<ViberChat> get filteredChats => _filterChatList(
         _chats.where((c) => !c.isBusiness).toList(),
@@ -142,6 +147,48 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setHideOwnPhone(bool value) {
+    if (_hideOwnPhone == value) return;
+    _hideOwnPhone = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setHideOthersPhones(bool value) {
+    if (_hideOthersPhones == value) return;
+    _hideOthersPhones = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void _loadUiPrefs() {
+    final dir = _dataDirPath;
+    if (dir == null || dir.isEmpty) return;
+    try {
+      final file = File(p.join(dir, 'ui_prefs.json'));
+      if (!file.existsSync()) return;
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is Map<String, dynamic>) {
+        _hideOwnPhone = decoded['hide_own_phone'] == true;
+        _hideOthersPhones = decoded['hide_others_phones'] == true;
+      }
+    } catch (_) {}
+  }
+
+  void _saveUiPrefs() {
+    final dir = _dataDirPath;
+    if (dir == null || dir.isEmpty) return;
+    try {
+      final file = File(p.join(dir, 'ui_prefs.json'));
+      file.writeAsStringSync(
+        jsonEncode({
+          'hide_own_phone': _hideOwnPhone,
+          'hide_others_phones': _hideOthersPhones,
+        }),
+      );
+    } catch (_) {}
+  }
+
   Future<void> initialize() async {
     _statusError = null;
     _phase = ViberSessionPhase.startingEngine;
@@ -156,6 +203,7 @@ class VitterController extends ChangeNotifier {
       final dataDir = p.join(appSupport.path, 'vitter');
       await Directory(dataDir).create(recursive: true);
       _dataDirPath = dataDir;
+      _loadUiPrefs();
 
       final rc = ffi.init(dataDir);
       if (rc != 0) {
@@ -205,155 +253,159 @@ class VitterController extends ChangeNotifier {
     if (ffi == null || _disposed) return;
 
     var changed = false;
-    for (var i = 0; i < 32; i++) {
+    var needStatus = false;
+    var needContacts = false;
+    var needChats = false;
+    var needParticipants = false;
+    var needMessages = false;
+
+    // Drain up to 128 queued events and coalesce all SQLite reloads to AT MOST ONCE per tick
+    for (var i = 0; i < 128; i++) {
       final ev = ffi.pollEvent();
       if (ev == null) break;
       changed = true;
-      _handleEvent(ev);
-    }
-    if (changed && !_disposed) {
-      notifyListeners();
-    }
-  }
+      final type = ev['type'] as String? ?? '';
+      switch (type) {
+        case 'state_changed':
+          needStatus = true;
+          needContacts = true;
+          needChats = true;
+          needParticipants = true;
+          needMessages = true;
+          break;
 
-  void _handleEvent(Map<String, dynamic> ev) {
-    final type = ev['type'] as String? ?? '';
-    switch (type) {
-      case 'state_changed':
-        _syncStatusFromCore();
-        if (_phase == ViberSessionPhase.authenticated) {
-          _reloadContacts();
-          _reloadChats();
-          if (_selectedChatId != null) {
-            _reloadParticipants(_selectedChatId!);
-            _reloadMessages(_selectedChatId!);
-          }
-        }
-        break;
-
-      case 'qr_ready':
-        final uri = ev['qr_uri'] as String? ?? '';
-        final ttl = (ev['ttl_seconds'] as num?)?.toInt() ?? 300;
-        _phase = ViberSessionPhase.loginQr;
-        _qrState = ViberQrState(
-          qrCodeUrl: uri,
-          expired: false,
-          connectedToSn: true,
-        );
-        _qrExpiryTimer?.cancel();
-        _qrExpiryTimer = Timer(Duration(seconds: ttl.clamp(30, 900)), () {
-          if (_disposed || _phase != ViberSessionPhase.loginQr) return;
+        case 'qr_ready':
+          final uri = ev['qr_uri'] as String? ?? '';
+          final ttl = (ev['ttl_seconds'] as num?)?.toInt() ?? 300;
+          _phase = ViberSessionPhase.loginQr;
           _qrState = ViberQrState(
-            qrCodeUrl: _qrState.qrCodeUrl,
-            expired: true,
-            connectedToSn: _qrState.connectedToSn,
+            qrCodeUrl: uri,
+            expired: false,
+            connectedToSn: true,
           );
-          notifyListeners();
-        });
-        break;
-
-      case 'sync_progress':
-        final pct = (ev['percent'] as num?)?.toInt() ?? 0;
-        final stage = ev['stage'] as String? ?? '';
-        _syncState = ViberSyncState(
-          active: pct < 100,
-          progress: (pct / 100.0).clamp(0.0, 1.0),
-          stage: stage,
-        );
-        _syncSafetyTimer?.cancel();
-        if (pct < 100) {
-          final timeout = pct >= 30
-              ? const Duration(minutes: 3)
-              : const Duration(seconds: 12);
-          _syncSafetyTimer = Timer(timeout, () {
-            if (_disposed || !_syncState.active) return;
-            _syncState = const ViberSyncState(active: false, progress: 1.0);
-            _reloadContacts();
-            _reloadChats();
-            if (_selectedChatId != null) {
-              _reloadMessages(_selectedChatId!);
-            }
+          _qrExpiryTimer?.cancel();
+          _qrExpiryTimer = Timer(Duration(seconds: ttl.clamp(30, 900)), () {
+            if (_disposed || _phase != ViberSessionPhase.loginQr) return;
+            _qrState = ViberQrState(
+              qrCodeUrl: _qrState.qrCodeUrl,
+              expired: true,
+              connectedToSn: _qrState.connectedToSn,
+            );
             notifyListeners();
           });
-        } else {
-          _syncStatusFromCore();
-          _reloadContacts();
-          _reloadChats();
-          if (_selectedChatId != null) {
-            _reloadMessages(_selectedChatId!);
-          }
-        }
-        break;
+          break;
 
-      case 'chats_updated':
-        _reloadContacts();
-        _reloadChats();
-        if (_selectedChatId != null) {
-          _reloadParticipants(_selectedChatId!);
-          _reloadMessages(_selectedChatId!);
-        }
-        break;
-
-      case 'messages_updated':
-        final cid = ev['chat_id'] as String? ?? '';
-        _reloadChats();
-        if (cid.isNotEmpty && cid == _selectedChatId) {
-          _reloadMessages(cid);
-        }
-        break;
-
-      case 'participants_updated':
-        final cid = ev['chat_id'] as String? ?? '';
-        _reloadContacts();
-        if (cid.isNotEmpty && cid == _selectedChatId) {
-          _reloadParticipants(cid);
-          _reloadMessages(cid);
-        }
-        break;
-
-      case 'typing':
-        final cid = ev['chat_id'] as String? ?? '';
-        final sender = ev['sender'] as String? ?? '';
-        final active = ev['active'] == true;
-        if (cid.isNotEmpty) {
-          _typingClearTimers[cid]?.cancel();
-          if (active && sender.isNotEmpty) {
-            _typingByChat[cid] = sender;
-            _typingClearTimers[cid] = Timer(const Duration(seconds: 6), () {
-              if (_disposed) return;
-              _typingByChat.remove(cid);
+        case 'sync_progress':
+          final pct = (ev['percent'] as num?)?.toInt() ?? 0;
+          final stage = ev['stage'] as String? ?? '';
+          _syncState = ViberSyncState(
+            active: pct < 100,
+            progress: (pct / 100.0).clamp(0.0, 1.0),
+            stage: stage,
+          );
+          _syncSafetyTimer?.cancel();
+          if (pct < 100) {
+            final timeout = pct >= 30
+                ? const Duration(minutes: 3)
+                : const Duration(seconds: 12);
+            _syncSafetyTimer = Timer(timeout, () {
+              if (_disposed || !_syncState.active) return;
+              _syncState = const ViberSyncState(active: false, progress: 1.0);
+              _reloadContacts();
+              _reloadChats();
+              if (_selectedChatId != null) {
+                _reloadMessages(_selectedChatId!);
+              }
               notifyListeners();
             });
           } else {
-            _typingByChat.remove(cid);
+            needStatus = true;
+            needContacts = true;
+            needChats = true;
+            needMessages = true;
           }
-        }
-        break;
+          break;
 
-      case 'media_downloaded':
-        final dlId = ev['download_id'] as String? ?? '';
-        if (dlId.isNotEmpty) {
-          _requestedMediaDownloads.remove(dlId);
-          _failedMediaDownloads.remove(dlId);
-        }
-        _reloadChats();
-        if (_selectedChatId != null) {
-          _reloadMessages(_selectedChatId!);
-        }
-        break;
+        case 'chats_updated':
+          needContacts = true;
+          needChats = true;
+          needParticipants = true;
+          needMessages = true;
+          break;
 
-      case 'media_download_failed':
-        final dlId = ev['download_id'] as String? ?? '';
-        if (dlId.isNotEmpty) {
-          _requestedMediaDownloads.remove(dlId);
-          _failedMediaDownloads.add(dlId);
-        }
-        break;
+        case 'messages_updated':
+          final cid = ev['chat_id'] as String? ?? '';
+          needChats = true;
+          if (cid.isNotEmpty && cid == _selectedChatId) {
+            needMessages = true;
+          }
+          break;
 
-      case 'error':
-        _statusError = ev['message'] as String? ?? '';
-        break;
+        case 'participants_updated':
+          final cid = ev['chat_id'] as String? ?? '';
+          needContacts = true;
+          if (cid.isNotEmpty && cid == _selectedChatId) {
+            needParticipants = true;
+            needMessages = true;
+          }
+          break;
+
+        case 'typing':
+          final cid = ev['chat_id'] as String? ?? '';
+          final sender = ev['sender'] as String? ?? '';
+          final active = ev['active'] == true;
+          if (cid.isNotEmpty) {
+            _typingClearTimers[cid]?.cancel();
+            if (active && sender.isNotEmpty) {
+              _typingByChat[cid] = sender;
+              _typingClearTimers[cid] = Timer(const Duration(seconds: 6), () {
+                if (_disposed) return;
+                _typingByChat.remove(cid);
+                notifyListeners();
+              });
+            } else {
+              _typingByChat.remove(cid);
+            }
+          }
+          break;
+
+        case 'media_downloaded':
+          final dlId = ev['download_id'] as String? ?? '';
+          if (dlId.isNotEmpty) {
+            _requestedMediaDownloads.remove(dlId);
+            _failedMediaDownloads.remove(dlId);
+          }
+          needChats = true;
+          needMessages = true;
+          break;
+
+        case 'media_download_failed':
+          final dlId = ev['download_id'] as String? ?? '';
+          if (dlId.isNotEmpty) {
+            _requestedMediaDownloads.remove(dlId);
+            _failedMediaDownloads.add(dlId);
+          }
+          break;
+
+        case 'error':
+          _statusError = ev['message'] as String? ?? '';
+          break;
+      }
     }
+
+    if (!changed || _disposed) return;
+
+    if (needStatus) _syncStatusFromCore();
+    if (_phase == ViberSessionPhase.authenticated) {
+      if (needContacts) _reloadContacts();
+      if (needChats) _reloadChats();
+      final cid = _selectedChatId;
+      if (cid != null) {
+        if (needParticipants) _reloadParticipants(cid);
+        if (needMessages) _reloadMessages(cid);
+      }
+    }
+    notifyListeners();
   }
 
   void _syncStatusFromCore() {

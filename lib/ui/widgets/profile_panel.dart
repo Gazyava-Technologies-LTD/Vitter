@@ -244,19 +244,23 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
   Widget _buildMyProfileBody(ThemeData theme, ColorScheme cs, AppStrings tr) {
     final acc = widget.controller.account;
     final notes = widget.controller.myNotesChat;
+    final ownTitle = acc.displayName.isNotEmpty &&
+            !(widget.controller.hideOwnPhone && acc.displayName == acc.phone)
+        ? acc.displayName
+        : tr.appName;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
         Center(
           child: _buildLargeAvatar(
             imagePath: acc.avatarPath,
-            fallbackName: acc.displayName.isNotEmpty ? acc.displayName : 'V',
+            fallbackName: ownTitle,
             cs: cs,
           ),
         ),
         const SizedBox(height: 16),
         Text(
-          acc.displayName.isNotEmpty ? acc.displayName : tr.appName,
+          ownTitle,
           textAlign: TextAlign.center,
           style: theme.textTheme.titleLarge,
         ),
@@ -273,11 +277,33 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           _buildInfoTile(
             icon: Icons.phone_rounded,
             label: tr.phoneNumberLabel,
-            value: _formatPhone(acc.phone),
-            trailing: IconButton(
-              tooltip: tr.copyPhone,
-              onPressed: () => _copyText(context, _formatPhone(acc.phone), tr),
-              icon: const Icon(Icons.copy_rounded, size: 18),
+            value: widget.controller.hideOwnPhone
+                ? tr.phoneHiddenLabel
+                : _formatPhone(acc.phone),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: widget.controller.hideOwnPhone
+                      ? tr.showPhoneTooltip
+                      : tr.hidePhoneTooltip,
+                  onPressed: () => widget.controller
+                      .setHideOwnPhone(!widget.controller.hideOwnPhone),
+                  icon: Icon(
+                    widget.controller.hideOwnPhone
+                        ? Icons.visibility_rounded
+                        : Icons.visibility_off_rounded,
+                    size: 18,
+                  ),
+                ),
+                if (!widget.controller.hideOwnPhone)
+                  IconButton(
+                    tooltip: tr.copyPhone,
+                    onPressed: () =>
+                        _copyText(context, _formatPhone(acc.phone), tr),
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                  ),
+              ],
             ),
             theme: theme,
             cs: cs,
@@ -364,7 +390,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             icon: const Icon(Icons.chat_rounded, size: 18),
             label: Text(tr.writeMessage),
           ),
-        if (displayPhone.isNotEmpty) ...[
+        if (displayPhone.isNotEmpty && !widget.controller.hideOthersPhones) ...[
           const SizedBox(height: 16),
           _buildInfoTile(
             icon: Icons.phone_rounded,
@@ -396,6 +422,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
         : (contact != null && _isReadablePhone(contact.phoneNumber)
             ? contact.phoneNumber
             : '');
+    final showPhone =
+        resolvedPhone.isNotEmpty && !widget.controller.hideOthersPhones;
     final subtitle = chat.isMyNotes
         ? tr.myNotesSubtitle
         : chat.isBusiness
@@ -404,7 +432,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                 ? tr.participantsCount(
                     members.isNotEmpty ? members.length : chat.memberCount,
                   )
-                : (resolvedPhone.isNotEmpty
+                : (showPhone
                     ? _formatPhone(resolvedPhone)
                     : tr.directChatSubtitle);
 
@@ -490,7 +518,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             ),
           ],
         ),
-        if (resolvedPhone.isNotEmpty) ...[
+        if (showPhone) ...[
           const SizedBox(height: 12),
           _buildInfoTile(
             icon: Icons.phone_rounded,
@@ -971,7 +999,9 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                       fontWeight: FontWeight.w500,
                     ),
                   ),
-                  if (_isReadablePhone(m.phone) && m.phone != m.name)
+                  if (!widget.controller.hideOthersPhones &&
+                      _isReadablePhone(m.phone) &&
+                      m.phone != m.name)
                     Text(
                       _formatPhone(m.phone),
                       maxLines: 1,

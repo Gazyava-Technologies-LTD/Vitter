@@ -1348,7 +1348,11 @@ class ViberMessageContent extends StatelessWidget {
         (info?['PhoneNumber'] ?? info?['phone'] ?? info?['Number'] ?? '')
             .toString()
             .trim();
-    final display = name.isNotEmpty ? name : (phone.isNotEmpty ? phone : tr.contactCardLabel);
+    final display = name.isNotEmpty
+        ? name
+        : (!controller.hideOthersPhones && phone.isNotEmpty
+            ? phone
+            : tr.contactCardLabel);
 
     return Container(
       width: 248,
@@ -1378,7 +1382,9 @@ class ViberMessageContent extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.titleSmall,
                 ),
-                if (phone.isNotEmpty && phone != display)
+                if (!controller.hideOthersPhones &&
+                    phone.isNotEmpty &&
+                    phone != display)
                   Text(
                     phone,
                     style: theme.textTheme.labelSmall?.copyWith(

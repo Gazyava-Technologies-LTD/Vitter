@@ -84,15 +84,20 @@ class _SettingsPageState extends State<SettingsPage> {
                           ListTile(
                             leading: const Icon(Icons.person_rounded),
                             title: Text(
-                              acc.displayName.isNotEmpty
+                              acc.displayName.isNotEmpty &&
+                                      !(ctrl.hideOwnPhone &&
+                                          acc.displayName == acc.phone)
                                   ? acc.displayName
-                                  : (acc.phone.isNotEmpty
+                                  : (!ctrl.hideOwnPhone && acc.phone.isNotEmpty
                                       ? acc.phone
                                       : 'Viber'),
                             ),
                             subtitle: Text(
                               [
-                                if (acc.phone.isNotEmpty) acc.phone,
+                                if (acc.phone.isNotEmpty)
+                                  (ctrl.hideOwnPhone
+                                      ? tr.phoneHiddenLabel
+                                      : acc.phone),
                                 acc.engineVersion,
                               ].join(' · '),
                             ),
@@ -125,6 +130,32 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 20),
                   ],
+
+                  // Privacy
+                  _SectionTitle(tr.settingsPrivacy),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: Column(
+                      children: [
+                        SwitchListTile(
+                          secondary: const Icon(Icons.visibility_off_rounded),
+                          title: Text(tr.hideOwnPhoneTitle),
+                          subtitle: Text(tr.hideOwnPhoneDesc),
+                          value: ctrl.hideOwnPhone,
+                          onChanged: ctrl.setHideOwnPhone,
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.phone_disabled_rounded),
+                          title: Text(tr.hideOthersPhonesTitle),
+                          subtitle: Text(tr.hideOthersPhonesDesc),
+                          value: ctrl.hideOthersPhones,
+                          onChanged: ctrl.setHideOthersPhones,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
 
                   // Appearance
                   _SectionTitle(tr.settingsAppearance),

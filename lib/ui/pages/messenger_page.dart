@@ -535,7 +535,9 @@ class _MessengerPageState extends State<MessengerPage> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                acc.displayName.isNotEmpty
+                                acc.displayName.isNotEmpty &&
+                                        !(widget.controller.hideOwnPhone &&
+                                            acc.displayName == acc.phone)
                                     ? acc.displayName
                                     : tr.appName,
                                 maxLines: 1,
@@ -604,7 +606,11 @@ class _MessengerPageState extends State<MessengerPage> {
       itemCount: contacts.length,
       itemBuilder: (context, index) {
         final c = contacts[index];
-        final displayName = c.name.isNotEmpty ? c.name : c.phoneNumber;
+        final displayName = c.name.isNotEmpty
+            ? c.name
+            : (widget.controller.hideOthersPhones
+                ? tr.phoneHiddenLabel
+                : c.phoneNumber);
         final initial = displayName.isNotEmpty
             ? displayName.characters.first.toUpperCase()
             : '?';
@@ -653,7 +659,8 @@ class _MessengerPageState extends State<MessengerPage> {
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleSmall,
                             ),
-                            if (_isReadablePhone(c.phoneNumber) &&
+                            if (!widget.controller.hideOthersPhones &&
+                                _isReadablePhone(c.phoneNumber) &&
                                 c.phoneNumber != displayName)
                               Text(
                                 c.phoneNumber.startsWith('+')
@@ -1053,6 +1060,8 @@ class _MessengerPageState extends State<MessengerPage> {
         : (contact != null && _isReadablePhone(contact.phoneNumber)
             ? contact.phoneNumber
             : '');
+    final showPeerPhone =
+        readablePhone.isNotEmpty && !widget.controller.hideOthersPhones;
     final subtitleText = typing != null
         ? tr.typingLabel(typing)
         : chat.isMyNotes
@@ -1061,7 +1070,7 @@ class _MessengerPageState extends State<MessengerPage> {
                 ? tr.businessChatSubtitle
                 : (chat.isGroup && membersCount > 0
                     ? tr.participantsCount(membersCount)
-                    : (readablePhone.isNotEmpty
+                    : (showPeerPhone
                         ? (readablePhone.startsWith('+')
                             ? readablePhone
                             : '+$readablePhone')
