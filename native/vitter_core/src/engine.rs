@@ -2091,7 +2091,7 @@ async fn handle_incoming_packet(
                                     };
                                     match zip_bytes {
                                         Ok(zb) => {
-                                            if let Ok(mut s) = shared.lock() {
+                                            let import_log = if let Ok(mut s) = shared.lock() {
                                                 s.push_event(CoreEvent::SyncProgress {
                                                     stage: "Importing chat history...".into(),
                                                     percent: 90,
@@ -2105,16 +2105,6 @@ async fn handle_incoming_packet(
                                                     &my_mid,
                                                 ) {
                                                     Ok(stats) => {
-                                                        trace_log(
-                                                            shared,
-                                                            &format!(
-                                                                "HISTORY_IMPORT: files={} direct={} group={} chats={}",
-                                                                stats.files_processed,
-                                                                stats.direct_messages,
-                                                                stats.group_messages,
-                                                                stats.chats_touched
-                                                            ),
-                                                        );
                                                         s.sync_history_in_flight = false;
                                                         s.push_event(CoreEvent::ChatsUpdated);
                                                         s.push_event(CoreEvent::SyncProgress {
@@ -2125,19 +2115,28 @@ async fn handle_incoming_packet(
                                                             ),
                                                             percent: 100,
                                                         });
+                                                        Some(format!(
+                                                            "HISTORY_IMPORT: files={} direct={} group={} chats={}",
+                                                            stats.files_processed,
+                                                            stats.direct_messages,
+                                                            stats.group_messages,
+                                                            stats.chats_touched
+                                                        ))
                                                     }
                                                     Err(e) => {
-                                                        trace_log(
-                                                            shared,
-                                                            &format!("HISTORY_IMPORT_ERR: {e}"),
-                                                        );
                                                         s.sync_history_in_flight = false;
                                                         s.push_event(CoreEvent::SyncProgress {
                                                             stage: "History import failed".into(),
                                                             percent: 100,
                                                         });
+                                                        Some(format!("HISTORY_IMPORT_ERR: {e}"))
                                                     }
                                                 }
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(msg) = import_log {
+                                                trace_log(shared, &msg);
                                             }
                                         }
                                         Err(e) => {

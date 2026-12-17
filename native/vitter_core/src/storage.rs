@@ -245,6 +245,21 @@ impl Storage {
         Ok(())
     }
 
+    pub fn begin_transaction(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    pub fn commit_transaction(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback_transaction(&self) -> Result<(), StorageError> {
+        let _ = self.conn.execute_batch("ROLLBACK");
+        Ok(())
+    }
+
     /// Resolves a human-readable display name from contacts or participants (never returns empty if any identifier exists).
     pub fn resolve_display_name(&self, identifier: &str, fallback_name: &str) -> String {
         if !fallback_name.trim().is_empty() {
@@ -253,11 +268,12 @@ impl Storage {
         if identifier.is_empty() {
             return String::new();
         }
+        let clean = identifier.trim_start_matches('+');
         if let Ok(Some(name)) = self
             .conn
             .query_row(
-                "SELECT name FROM contacts WHERE (id = ?1 OR phone_number = ?1 OR member_id = ?1) AND name != '' LIMIT 1",
-                params![identifier],
+                "SELECT name FROM contacts WHERE (id = ?1 OR phone_number = ?1 OR member_id = ?1 OR LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2) AND name != '' LIMIT 1",
+                params![identifier, clean],
                 |r| r.get::<_, String>(0),
             )
             .optional()
@@ -267,8 +283,8 @@ impl Storage {
         if let Ok(Some(name)) = self
             .conn
             .query_row(
-                "SELECT name FROM participants WHERE (member_id = ?1 OR phone_number = ?1) AND name != '' LIMIT 1",
-                params![identifier],
+                "SELECT name FROM participants WHERE (member_id = ?1 OR phone_number = ?1 OR LTRIM(phone_number, '+') = ?2) AND name != '' LIMIT 1",
+                params![identifier, clean],
                 |r| r.get::<_, String>(0),
             )
             .optional()
@@ -286,7 +302,17 @@ impl Storage {
                 last_message_text, last_message_sender, last_message_time, unread_count, is_muted, is_pinned, member_count
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
-                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                name = CASE
+                    WHEN excluded.name != ''
+                     AND NOT (
+                         chats.name != ''
+                         AND chats.name NOT LIKE 'Group #%'
+                         AND chats.name NOT LIKE 'Community #%'
+                         AND (excluded.name LIKE 'Group #%' OR excluded.name LIKE 'Community #%')
+                     )
+                    THEN excluded.name
+                    ELSE chats.name
+                END,
                 avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE chats.avatar_download_id END,
                 avatar_local_path = CASE WHEN excluded.avatar_local_path != '' THEN excluded.avatar_local_path ELSE chats.avatar_local_path END,
                 last_message_text = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_text != '' THEN excluded.last_message_text ELSE chats.last_message_text END,
@@ -346,6 +372,14 @@ impl Storage {
     }
 
     pub fn upsert_message(&self, m: &MessageRecord) -> Result<(), StorageError> {
+        self.upsert_message_with_options(m, true)
+    }
+
+    pub fn upsert_message_with_options(
+        &self,
+        m: &MessageRecord,
+        increment_unread: bool,
+    ) -> Result<(), StorageError> {
         let resolved_sender = self.resolve_display_name(&m.sender_id, &m.sender_name);
         self.conn.execute(
             r#"
@@ -356,7 +390,12 @@ impl Storage {
             ON CONFLICT(token) DO UPDATE SET
                 body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
                 sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                media_type = CASE WHEN excluded.media_type != 0 THEN excluded.media_type ELSE messages.media_type END,
+                download_id = CASE WHEN excluded.download_id != '' THEN excluded.download_id ELSE messages.download_id END,
+                bucket = CASE WHEN excluded.bucket != '' THEN excluded.bucket ELSE messages.bucket END,
                 local_path = CASE WHEN excluded.local_path != '' THEN excluded.local_path ELSE messages.local_path END,
+                timestamp = CASE WHEN excluded.timestamp > 0 THEN excluded.timestamp ELSE messages.timestamp END,
+                is_outgoing = excluded.is_outgoing,
                 status = MAX(messages.status, excluded.status)
             "#,
             params![
@@ -382,6 +421,11 @@ impl Storage {
         } else {
             media_preview_label(m.media_type).to_string()
         };
+        let unread_delta = if increment_unread && !m.is_outgoing {
+            1
+        } else {
+            0
+        };
         self.conn.execute(
             r#"
             UPDATE chats
@@ -396,7 +440,7 @@ impl Storage {
                 preview,
                 resolved_sender,
                 m.timestamp,
-                if m.is_outgoing { 0 } else { 1 },
+                unread_delta,
             ],
         )?;
         Ok(())
@@ -442,7 +486,13 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT c.id, c.is_group, c.group_id, c.peer_number,
-                   COALESCE(NULLIF(c.name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = c.peer_number OR member_id = c.peer_number LIMIT 1), ''), c.peer_number, c.id),
+                   COALESCE(
+                       NULLIF(c.name, ''),
+                       NULLIF((SELECT name FROM contacts WHERE phone_number = c.peer_number OR member_id = c.peer_number OR LTRIM(phone_number, '+') = LTRIM(c.peer_number, '+') LIMIT 1), ''),
+                       CASE WHEN c.is_group != 0 AND c.group_id != 0 THEN 'Group #' || c.group_id ELSE NULL END,
+                       NULLIF(c.peer_number, ''),
+                       c.id
+                   ),
                    c.avatar_download_id, c.avatar_local_path,
                    c.last_message_text, c.last_message_sender, c.last_message_time,
                    c.unread_count, c.is_muted, c.is_pinned,

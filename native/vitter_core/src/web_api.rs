@@ -234,21 +234,34 @@ impl WebApiClient {
             urls.push(format!("https://share.viber.com/download.php?dlid={download_id}"));
             urls.push(format!("https://media.viber.com/share/download?dlid={download_id}"));
         }
-        let mut last_err = None;
-        for url in urls {
-            match self.http.get(&url).send().await {
-                Ok(resp) => match resp.error_for_status() {
-                    Ok(ok_resp) => match ok_resp.bytes().await {
-                        Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
-                        Ok(_) => {}
-                        Err(e) => last_err = Some(WebApiError::Http(e)),
-                    },
-                    Err(e) => last_err = Some(WebApiError::Http(e)),
-                },
-                Err(e) => last_err = Some(WebApiError::Http(e)),
+        let mut errors = Vec::new();
+        for (idx, url) in urls.iter().enumerate() {
+            // Retry first CDN URL briefly in case edge propagation takes ~1-2s right after Completed.
+            let attempts = if idx == 0 { 3 } else { 1 };
+            for attempt in 0..attempts {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                }
+                match self.http.get(url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            match resp.bytes().await {
+                                Ok(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
+                                Ok(_) => errors.push(format!("url#{idx}: empty body")),
+                                Err(e) => errors.push(format!("url#{idx}: read err {e}")),
+                            }
+                        } else {
+                            let body_snip = resp.text().await.unwrap_or_default();
+                            let short: String = body_snip.chars().take(120).collect();
+                            errors.push(format!("url#{idx}: HTTP {status} ({short})"));
+                        }
+                    }
+                    Err(e) => errors.push(format!("url#{idx}: req err {e}")),
+                }
             }
         }
-        Err(last_err.unwrap_or_else(|| WebApiError::Xml("empty download response".into())))
+        Err(WebApiError::Xml(errors.join(" | ")))
     }
 }
 

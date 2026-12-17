@@ -249,4 +249,62 @@ mod live_tests {
         send_483(&mut sn, &mut e2ee, &e2ee_path, &udid, &cancel_json, 1, "Cleanup-Canceled").await;
         wait_485(&mut sn, &mut e2ee, &e2ee_path, &udid, &udid_hex, 2).await;
     }
+
+    /// Full end-to-end live test using the real production `VitterEngine`:
+    /// connects with saved credentials, performs `Canceled -> Handshake -> Request -> Accepted -> Completed`,
+    /// downloads the encrypted history ZIP from `media.cdn.viber.com`, decrypts it with `DownloadEP`,
+    /// and imports all messages into `vitter.db` (never logs secrets or PII).
+    #[test]
+    #[ignore]
+    fn live_e2e_vitter_engine_sync() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        use crate::engine::{CoreEvent, VitterEngine};
+
+        let appdata = std::env::var("APPDATA").expect("APPDATA env");
+        let data_dir = PathBuf::from(appdata).join("dev.gitveu").join("vitter").join("vitter");
+        let engine = VitterEngine::start(data_dir).expect("init VitterEngine");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            while let Some(ev) = engine.poll_event() {
+                match &ev {
+                    CoreEvent::SyncProgress { stage, percent } => {
+                        println!("EVENT SyncProgress: {percent}% - {stage}");
+                        if *percent == 100 && stage.starts_with("Imported ") {
+                            let chats = engine.list_chats();
+                            let named = chats
+                                .iter()
+                                .filter(|c| {
+                                    !c.name.starts_with("Group #")
+                                        && !c.name.starts_with("Community #")
+                                })
+                                .count();
+                            let with_preview = chats
+                                .iter()
+                                .filter(|c| !c.last_message_text.is_empty())
+                                .count();
+                            println!(
+                                "E2E SUCCESS: chats={} named={} with_preview={}",
+                                chats.len(),
+                                named,
+                                with_preview
+                            );
+                            engine.shutdown();
+                            return;
+                        }
+                    }
+                    CoreEvent::StateChanged { state, error, .. } => {
+                        println!("EVENT StateChanged: state={state} err={error}");
+                    }
+                    CoreEvent::Error { message } => {
+                        println!("EVENT Error: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        engine.shutdown();
+        panic!("E2E sync timed out before reaching 100% Imported");
+    }
 }
