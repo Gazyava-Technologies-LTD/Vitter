@@ -662,15 +662,18 @@ async fn connect_authenticated(
     let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq_g3, 0, &encode_recover_public_accounts(udid)).await;
     let seq_p = sn.alloc_seq();
     let r4 = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
+    let seq_ct = sn.alloc_seq();
+    let r_ct = sn.send_packet(OP_CLIENT_TOKEN_REQUEST, seq_ct, 0, &seq_ct.to_le_bytes()).await;
     trace_log(
         shared,
         &format!(
-            "TX_INIT: ka={} 184={} 449={} 451={} 728={}",
+            "TX_INIT: ka={} 184={} 449={} 451={} 728={} 834={}",
             r_ka.is_ok(),
             r1.is_ok(),
             r2.is_ok(),
             r3.is_ok(),
-            r4.is_ok()
+            r4.is_ok(),
+            r_ct.is_ok()
         ),
     );
 

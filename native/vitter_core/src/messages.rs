@@ -61,12 +61,14 @@ pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
 pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
 pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
 pub const OP_GET_PERSONAL_DETAILS_REPLY: u16 = 729;
+pub const OP_CLIENT_TOKEN_REQUEST: u16 = 834;
+pub const OP_CLIENT_TOKEN_REPLY: u16 = 835;
 
 /// Desktop platform constants verified in `sub_14022E190` & `sub_141146DC0`.
 pub const SYSTEM_TYPE_WINDOWS_DESKTOP: u16 = 4;
 pub const SYSTEM_TYPE_MACOS_DESKTOP: u16 = 5;
 pub const SYSTEM_TYPE_LINUX_DESKTOP: u16 = 6;
-pub const DEFAULT_LOGIN_FLAGS: u8 = 3;
+pub const DEFAULT_LOGIN_FLAGS: u8 = 6;
 pub const DEFAULT_CLIENT_FLAGS: u64 = 0x2000;
 /// `(patch + 10 * (minor + 10 * major)) | 0x3000` for 29.9.2 -> `(2 + 10*(9 + 10*29)) | 0x3000` = `0x3BBA`
 pub const APP_VER_PACKED: u16 = (2 + 10 * (9 + 10 * 29)) | 0x3000;
@@ -169,6 +171,14 @@ impl LoginChallengeMsg {
     }
 }
 
+/// Client capability tags sent by Viber Desktop 29.9.2 in `CLoginResponseMsg` (`sub_14109E960`).
+pub const DESKTOP_CAPABILITIES: &[&str] = &[
+    "AD", "AG", "AL", "AR", "BD", "BL", "BV", "BzMC", "BzMS", "BzS1", "BzSM", "CC", "CH", "CM",
+    "CN", "CoAR", "CoCS", "CoCT", "CoDI", "CoMR", "CoNI", "CoNL", "CoRC", "CoTN", "CoTU", "D2",
+    "D3", "D4", "DA", "DI", "DL", "EM", "GF", "HT", "IH", "L1", "M2", "MM", "MN", "O1", "ON",
+    "P7", "P8", "PY", "RC", "RT", "SA", "SB", "SMA", "SN", "SSC", "TC",
+];
+
 /// `CLoginResponseMsg` (opcode 91, complete chain `sub_14115F9E0` -> `sub_141164170` +
 /// `sub_141164D90` -> `sub_141168C50` -> `sub_14116E280` -> `sub_14116F370` -> `sub_14116F770`).
 pub fn encode_login_response(
@@ -188,18 +198,18 @@ pub fn encode_login_response(
 
     // Base `sub_14116F770`:
     w.write_raw(mac);
-    w.write_u8(DEFAULT_LOGIN_FLAGS); // v75 = 3 (2 | 1: desktop active/foreground, [rsi+0x908]==1)
+    w.write_u8(DEFAULT_LOGIN_FLAGS); // v75 = 6 (2 | 4: desktop secondary + E2EE enabled)
     // device_info (`sub_141170560` -> `sub_141170400` -> `sub_141170290` -> `sub_14116FFD0`):
     w.write_u8(1); // network_type = 1
-    w.write_string("Vitter"); // str1 (device model)
-    w.write_string(current_os_name()); // str2 (OS name)
-    w.write_string(current_os_version()); // str3 (OS version)
+    w.write_string(""); // s1
+    w.write_string(""); // s2
+    w.write_string(VIBER_DESKTOP_VERSION); // s3 (viber version, e.g. "29.9.2")
     w.write_u16(0); // u16_val
     w.write_u8(0); // byte_val
-    w.write_string(VIBER_DESKTOP_VERSION); // str4 (viber version)
-    w.write_string("en-US"); // str5 (language)
-    w.write_string(""); // str6
-    w.write_string(""); // str7
+    w.write_string(""); // s4
+    w.write_string("Desktop"); // s5
+    w.write_string(current_os_name()); // s6 (e.g. "Windows")
+    w.write_string(current_os_version()); // s7 (e.g. "NT10.0")
     w.write_u32(0); // device_info tail u32 (`sub_14116FB50` +0x130)
     w.write_u64(0); // last_received_message_token (`sub_14116F770` +0x138, `sub_14132E9D0`)
     w.write_u32(DEFAULT_SYS_FEATURES); // sys_features (`sub_14116F770` +0x140 <- `[rdi+0x8d0]`)
@@ -210,15 +220,18 @@ pub fn encode_login_response(
     w.write_string("");
 
     // `sub_14116E280`:
-    w.write_u16(0);
-    w.write_u16(0);
+    w.write_u16(4);
+    w.write_u16(80);
     w.write_string("");
 
-    // `sub_141168C50`: E2EE identity public key (32B) + flags/ver (u32) + prekey pair (64B)
+    // `sub_141168C50`: E2EE identity public key (32B) + flags/ver (u32=0) + prekey pair (64B) + capabilities
     w.write_raw(e2ee_identity_pub);
-    w.write_u32(if e2ee_identity_pub.iter().any(|&b| b != 0) { 1 } else { 0 });
+    w.write_u32(0);
     w.write_raw(e2ee_prekey_pair);
-    w.write_u16(0); // `sub_14109E960` string array count = 0
+    w.write_u16(DESKTOP_CAPABILITIES.len() as u16);
+    for cap in DESKTOP_CAPABILITIES {
+        w.write_string(cap);
+    }
 
     // `sub_141164D90`:
     w.write_u64(0);
