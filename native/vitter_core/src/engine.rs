@@ -832,6 +832,14 @@ async fn run_engine_loop(
                             trace_log(&shared, &format!("RECV_ERR: {e}"));
                             conn = None;
                             if let Ok(mut s) = shared.lock() {
+                                if let Ok(failed_chats) = s
+                                    .storage
+                                    .mark_stale_pending_messages_failed(now_unix_millis() as i64 + 1)
+                                {
+                                    for cid in failed_chats {
+                                        s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
+                                    }
+                                }
                                 if s.status.activated {
                                     s.set_state("reconnecting", false, &e.to_string());
                                 } else {
@@ -842,6 +850,20 @@ async fn run_engine_loop(
                     }
                 }
                 _ = ka_interval.tick() => {
+                    if let Ok(mut s) = shared.lock() {
+                        let cutoff = now_unix_millis().saturating_sub(15_000) as i64;
+                        if let Ok(failed_chats) = s.storage.mark_stale_pending_messages_failed(cutoff) {
+                            if !failed_chats.is_empty() {
+                                for cid in failed_chats {
+                                    s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
+                                }
+                                s.push_event(CoreEvent::ChatsUpdated);
+                                s.push_event(CoreEvent::Error {
+                                    message: "Message not confirmed by Viber server (timeout)".into(),
+                                });
+                            }
+                        }
+                    }
                     let seq = sn.alloc_seq();
                     if let Err(e) = sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive()).await {
                         trace_log(&shared, &format!("KA_TX_ERR: {e}"));
@@ -1223,7 +1245,7 @@ async fn handle_command(
                     local_path: String::new(),
                     timestamp: now_ms,
                     is_outgoing: true,
-                    status: 0,
+                    status: if send_res.is_ok() { 0 } else { -1 },
                     thumb_path: String::new(),
                     enc_params_hex: String::new(),
                     msg_info: String::new(),
@@ -1532,7 +1554,8 @@ async fn handle_command(
                 lat,
                 lon,
                 duration,
-                thumbnail: &inline_thumb,
+                thumbnail: &[],
+                large_thumbnail: &inline_thumb,
                 flags: 0,
                 ex_flags: ex_flags as u64,
                 ..Default::default()
@@ -1596,7 +1619,7 @@ async fn handle_command(
                     local_path,
                     timestamp: now_ms,
                     is_outgoing: true,
-                    status: 0,
+                    status: if send_res.is_ok() { 0 } else { -1 },
                     thumb_path,
                     enc_params_hex,
                     msg_info: msg_info_str,
@@ -2451,26 +2474,32 @@ async fn handle_incoming_packet(
                             s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                         }
                         s.push_event(CoreEvent::ChatsUpdated);
-                    } else if rep.status == 8 || rep.status == 9 {
-                        s.push_event(CoreEvent::Error {
-                            message: format!(
-                                "E2EE session sync required (status {}); retry or resync keys",
-                                rep.status
-                            ),
-                        });
                     } else {
-                        let reason = match rep.status {
-                            0 => "NOT_REG",
-                            2 => "TIMEOUT",
-                            3 => "INVALID_TEXT",
-                            4 => "THUMBNAIL_SIZE_TOO_BIG",
-                            5 => "TEXT_SIZE_TOO_BIG",
-                            6 => "LARGE_THUMBNAIL_SIZE_TOO_BIG",
-                            _ => "REJECTED",
-                        };
-                        s.push_event(CoreEvent::Error {
-                            message: format!("Send rejected by Viber ({reason}, status {})", rep.status),
-                        });
+                        if let Ok(Some(cid)) = s.storage.mark_message_failed_by_seq(rep.seq) {
+                            s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
+                            s.push_event(CoreEvent::ChatsUpdated);
+                        }
+                        if rep.status == 8 || rep.status == 9 {
+                            s.push_event(CoreEvent::Error {
+                                message: format!(
+                                    "E2EE session sync required (status {}); retry or resync keys",
+                                    rep.status
+                                ),
+                            });
+                        } else {
+                            let reason = match rep.status {
+                                0 => "NOT_REG",
+                                2 => "TIMEOUT",
+                                3 => "INVALID_TEXT",
+                                4 => "THUMBNAIL_SIZE_TOO_BIG",
+                                5 => "TEXT_SIZE_TOO_BIG",
+                                6 => "LARGE_THUMBNAIL_SIZE_TOO_BIG",
+                                _ => "REJECTED",
+                            };
+                            s.push_event(CoreEvent::Error {
+                                message: format!("Send rejected by Viber ({reason}, status {})", rep.status),
+                            });
+                        }
                     }
                 }
             }

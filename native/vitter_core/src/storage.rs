@@ -90,7 +90,7 @@ pub struct MessageRecord {
     pub local_path: String,
     pub timestamp: i64,
     pub is_outgoing: bool,
-    pub status: u8, // 0=sending, 1=sent, 2=delivered, 3=read
+    pub status: i8, // -1=failed, 0=sending, 1=sent, 2=delivered, 3=read
     #[serde(default)]
     pub thumb_path: String,
     #[serde(default)]
@@ -262,6 +262,11 @@ impl Storage {
         let storage = Self { conn };
         let _ = storage.backfill_chat_types();
         let _ = storage.run_one_time_data_fixes();
+        // Any outgoing message still in status=0 from a previous process never got OP 74 confirmation.
+        let _ = storage.conn.execute(
+            "UPDATE messages SET status = -1 WHERE status = 0 AND is_outgoing = 1",
+            [],
+        );
         Ok(storage)
     }
 
@@ -715,7 +720,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn update_message_status(&self, token: u64, status: u8) -> Result<(), StorageError> {
+    pub fn update_message_status(&self, token: u64, status: i8) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE messages SET status = MAX(status, ?2) WHERE token = ?1",
             params![token as i64, status as i64],
@@ -741,6 +746,44 @@ impl Storage {
             params![seq as i64, real_token as i64],
         )?;
         Ok(())
+    }
+
+    pub fn mark_message_failed_by_seq(&self, seq: u32) -> Result<Option<String>, StorageError> {
+        let chat_id = self
+            .conn
+            .query_row(
+                "SELECT chat_id FROM messages WHERE seq = ?1 AND status = 0 LIMIT 1",
+                params![seq as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if chat_id.is_some() {
+            self.conn.execute(
+                "UPDATE messages SET status = -1 WHERE seq = ?1 AND status = 0",
+                params![seq as i64],
+            )?;
+        }
+        Ok(chat_id)
+    }
+
+    pub fn mark_stale_pending_messages_failed(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT chat_id FROM messages WHERE status = 0 AND is_outgoing = 1 AND timestamp > 0 AND timestamp < ?1",
+        )?;
+        let chats: Vec<String> = stmt
+            .query_map(params![older_than_ms], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        if !chats.is_empty() {
+            self.conn.execute(
+                "UPDATE messages SET status = -1 WHERE status = 0 AND is_outgoing = 1 AND timestamp > 0 AND timestamp < ?1",
+                params![older_than_ms],
+            )?;
+        }
+        Ok(chats)
     }
 
     pub fn get_message_media_meta(&self, download_id: &str) -> Option<(u8, String)> {
@@ -899,7 +942,7 @@ impl Storage {
             local_path: r.get(9)?,
             timestamp: r.get(10)?,
             is_outgoing: r.get::<_, i64>(11)? != 0,
-            status: r.get::<_, i64>(12)? as u8,
+            status: r.get::<_, i64>(12)? as i8,
             thumb_path: r.get(13)?,
             enc_params_hex: r.get(14)?,
             msg_info: r.get(15)?,

@@ -313,4 +313,6 @@ class AppStrings {
       isRu ? 'Вставьте ссылку invite.viber.com/…' : 'Paste invite.viber.com/… link';
   String get openLabel => isRu ? 'Открыть' : 'Open';
   String get saveLabel => isRu ? 'Сохранить' : 'Save';
+  String get notSentLabel => isRu ? 'Не отправлено' : 'Not sent';
+  String get sendingLabel => isRu ? 'Отправка…' : 'Sending…';
 }

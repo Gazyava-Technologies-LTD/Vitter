@@ -407,6 +407,7 @@ pub struct SendMessageOptions<'a> {
     pub lat: i32,
     pub duration: u32,
     pub thumbnail: &'a [u8],
+    pub large_thumbnail: &'a [u8],
     pub chat_type: u16,
     pub replied_mid: &'a str,
     pub mentioned_mids: &'a [String],
@@ -433,7 +434,7 @@ pub fn encode_send_message_with_options(
     w.write_u64(opts.object_id); // ObjectID
     w.write_bytes_u16(opts.thumbnail);
     w.write_u8(opts.flags);
-    w.write_bytes_u16(&[]); // LargeThumbnail
+    w.write_bytes_u16(opts.large_thumbnail); // LargeThumbnail
     w.write_u32(opts.duration);
     w.write_u32(0); // UploadDuration
     w.write_string(opts.msg_info);
@@ -492,7 +493,7 @@ pub fn encode_send_group_message_with_options(
     w.write_u64(opts.object_id); // ObjectID
     w.write_bytes_u16(opts.thumbnail);
     w.write_u8(opts.flags);
-    w.write_bytes_u16(&[]); // LargeThumbnail
+    w.write_bytes_u16(opts.large_thumbnail); // LargeThumbnail
     w.write_u32(opts.duration);
     w.write_u32(0); // UploadDuration
     w.write_string(opts.msg_info);
@@ -673,7 +674,13 @@ impl GroupMessageReceivedMsg {
         let media_type = r.read_u8_or_default();
         let bucket_name = r.read_string_or_default();
         let download_id = r.read_string_or_default();
-        let thumbnail = r.read_bytes_u16_or_default();
+        let small_thumb = r.read_bytes_u16_or_default();
+        let large_thumb = r.read_bytes_u16_or_default();
+        let thumbnail = if !large_thumb.is_empty() {
+            large_thumb
+        } else {
+            small_thumb
+        };
         let duration = r.read_u32_or_default();
         let _upload_dur = r.read_u32_or_default();
         let msg_info = r.read_string_or_default();

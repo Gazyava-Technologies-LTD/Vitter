@@ -2278,6 +2278,13 @@ class _MessengerPageState extends State<MessengerPage> {
                                           ? cs.primaryContainer
                                           : cs.surfaceContainerHigh,
                                       borderRadius: BorderRadius.circular(16),
+                                      border: msg.isOutgoing && msg.status < 0
+                                          ? Border.all(
+                                              color: cs.error
+                                                  .withValues(alpha: 0.8),
+                                              width: 1.2,
+                                            )
+                                          : null,
                                     ),
                                     child: Column(
                                       crossAxisAlignment:
@@ -2366,15 +2373,45 @@ class _MessengerPageState extends State<MessengerPage> {
                                                   ),
                                                 if (msg.isOutgoing) ...[
                                                   const SizedBox(width: 4),
-                                                  Icon(
-                                                    msg.status >= 2
-                                                        ? Icons.done_all_rounded
-                                                        : Icons.done_rounded,
-                                                    size: 14,
-                                                    color: msg.status >= 3
-                                                        ? cs.primary
-                                                        : cs.onSurfaceVariant,
-                                                  ),
+                                                  if (msg.status < 0) ...[
+                                                    Icon(
+                                                      Icons
+                                                          .error_outline_rounded,
+                                                      size: 14,
+                                                      color: cs.error,
+                                                    ),
+                                                    const SizedBox(width: 3),
+                                                    Text(
+                                                      tr.notSentLabel,
+                                                      style: theme
+                                                          .textTheme.labelSmall
+                                                          ?.copyWith(
+                                                        color: cs.error,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                  ] else if (msg.status == 0)
+                                                    Tooltip(
+                                                      message: tr.sendingLabel,
+                                                      child: Icon(
+                                                        Icons.schedule_rounded,
+                                                        size: 13,
+                                                        color:
+                                                            cs.onSurfaceVariant,
+                                                      ),
+                                                    )
+                                                  else
+                                                    Icon(
+                                                      msg.status >= 2
+                                                          ? Icons
+                                                              .done_all_rounded
+                                                          : Icons.done_rounded,
+                                                      size: 14,
+                                                      color: msg.status >= 3
+                                                          ? cs.primary
+                                                          : cs.onSurfaceVariant,
+                                                    ),
                                                 ],
                                               ],
                                             ),
@@ -2500,6 +2537,47 @@ class _MessengerPageState extends State<MessengerPage> {
                     _editingMessage = null;
                   }),
                   icon: const Icon(Icons.close_rounded, size: 17),
+                ),
+              ],
+            ),
+          ),
+        // Dismissible server/send error banner (e.g. OP 74 rejection or upload failure)
+        if ((widget.controller.statusError ?? '').isNotEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+            decoration: BoxDecoration(
+              color: cs.errorContainer,
+              border: Border(
+                top: BorderSide(color: cs.error.withValues(alpha: 0.35)),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.error_outline_rounded,
+                  size: 16,
+                  color: cs.onErrorContainer,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    widget.controller.statusError!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onErrorContainer,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.controller.clearStatusError,
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: cs.onErrorContainer,
+                  ),
                 ),
               ],
             ),
