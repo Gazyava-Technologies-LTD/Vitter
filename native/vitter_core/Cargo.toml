@@ -16,6 +16,7 @@ bytes = "1.7"
 cipher = "0.4"
 hex = "0.4"
 hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 quick-xml = "0.36"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

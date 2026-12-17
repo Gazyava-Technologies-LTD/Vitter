@@ -570,8 +570,11 @@ pub struct MessageReceivedMsg {
     pub flags: u32,
     pub message_seq: u32,
     pub media_type: u8,
+    pub lon: i32,
+    pub lat: i32,
     pub bucket_name: String,
     pub download_id: String,
+    pub thumbnail: Vec<u8>,
     pub client_name: String,
     pub server_time: u64,
     pub duration: u32,
@@ -589,12 +592,12 @@ impl MessageReceivedMsg {
         let time_sent = r.read_u64_or_default();
         let flags = r.read_u32_or_default();
         let message_seq = r.read_u32_or_default();
-        let _lon = r.read_i32_or_default();
-        let _lat = r.read_i32_or_default();
+        let lon = r.read_i32_or_default();
+        let lat = r.read_i32_or_default();
         let media_type = r.read_u8_or_default();
         let bucket_name = r.read_string_or_default();
         let download_id = r.read_string_or_default();
-        let _thumb = r.read_bytes_u16_or_default();
+        let thumbnail = r.read_bytes_u16_or_default();
         let client_name = r.read_string_or_default();
         let server_time = r.read_u64_or_default();
         let duration = r.read_u32_or_default();
@@ -613,8 +616,11 @@ impl MessageReceivedMsg {
             flags,
             message_seq,
             media_type,
+            lon,
+            lat,
             bucket_name,
             download_id,
+            thumbnail,
             client_name,
             server_time,
             duration,
@@ -638,9 +644,12 @@ pub struct GroupMessageReceivedMsg {
     pub message_seq: u32,
     pub client_name: String,
     pub server_time: u64,
+    pub lon: i32,
+    pub lat: i32,
     pub media_type: u8,
     pub bucket_name: String,
     pub download_id: String,
+    pub thumbnail: Vec<u8>,
     pub duration: u32,
     pub msg_info: String,
 }
@@ -659,12 +668,12 @@ impl GroupMessageReceivedMsg {
         let message_seq = r.read_u32_or_default();
         let client_name = r.read_string_or_default();
         let server_time = r.read_u64_or_default();
-        let _lon = r.read_i32_or_default();
-        let _lat = r.read_i32_or_default();
+        let lon = r.read_i32_or_default();
+        let lat = r.read_i32_or_default();
         let media_type = r.read_u8_or_default();
         let bucket_name = r.read_string_or_default();
         let download_id = r.read_string_or_default();
-        let _thumb = r.read_bytes_u16_or_default();
+        let thumbnail = r.read_bytes_u16_or_default();
         let duration = r.read_u32_or_default();
         let _upload_dur = r.read_u32_or_default();
         let msg_info = r.read_string_or_default();
@@ -680,9 +689,12 @@ impl GroupMessageReceivedMsg {
             message_seq,
             client_name,
             server_time,
+            lon,
+            lat,
             media_type,
             bucket_name,
             download_id,
+            thumbnail,
             duration,
             msg_info,
         })

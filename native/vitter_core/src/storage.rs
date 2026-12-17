@@ -293,7 +293,38 @@ impl Storage {
             );
             let _ = self.set_meta("clean_media_filename_body_v1", "1");
         }
+        // 3. Messages in My Notes (chat_type = 4) are always outgoing (sent by self on phone or desktop).
+        if self.get_meta("notes_outgoing_fix_v1").as_deref() != Some("1") {
+            let _ = self.conn.execute(
+                r#"
+                UPDATE messages
+                SET is_outgoing = 1,
+                    sender_name = 'You'
+                WHERE is_outgoing = 0
+                  AND chat_id IN (SELECT id FROM chats WHERE chat_type = 4)
+                "#,
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE chats SET unread_count = 0 WHERE chat_type = 4",
+                [],
+            );
+            let _ = self.set_meta("notes_outgoing_fix_v1", "1");
+        }
         Ok(())
+    }
+
+    pub fn get_chat_type(&self, chat_id: &str) -> Option<u8> {
+        self.conn
+            .query_row(
+                "SELECT chat_type FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v as u8)
     }
 
     pub fn get_meta(&self, key: &str) -> Option<String> {

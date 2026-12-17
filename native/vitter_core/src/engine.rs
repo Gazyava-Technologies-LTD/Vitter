@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::runtime::Runtime;
@@ -1277,6 +1278,7 @@ async fn handle_command(
                 .to_string();
             let enc_params_hex = String::new();
             let mut local_path = String::new();
+            let mut thumb_path = String::new();
             let mut inline_thumb: Vec<u8> = Vec::new();
             let lat = payload.get("lat").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let lon = payload.get("lon").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -1374,10 +1376,21 @@ async fn handle_command(
                                 return false;
                             }
                         }
-                        if media_type == 1 && raw_bytes.len() <= 24 * 1024 {
+                        let img_preview = if media_type == 1 || media_type == 6 {
+                            build_viber_image_preview(&raw_bytes)
+                        } else {
+                            None
+                        };
+                        let img_dims = img_preview.as_ref().map(|(w, h, _)| (*w, *h));
+                        if let Some((_, _, thumb_bytes)) = img_preview {
+                            if !thumb_bytes.is_empty() {
+                                inline_thumb = thumb_bytes;
+                            }
+                        }
+                        if inline_thumb.is_empty() && media_type == 1 && raw_bytes.len() <= 24 * 1024 {
                             inline_thumb = raw_bytes.clone();
                         }
-                        // Persist local copy in media cache so our own bubble shows it immediately
+                        // Persist local copy + thumbnail in media cache so our own bubble shows it immediately
                         let _ = std::fs::create_dir_all(&media_dir);
                         let local_name = if object_id > 0 {
                             format!("{object_id}.{ext}")
@@ -1388,16 +1401,49 @@ async fn handle_command(
                         if std::fs::write(&cached, &raw_bytes).is_ok() {
                             local_path = cached.to_string_lossy().into_owned();
                         }
+                        if !inline_thumb.is_empty() {
+                            let thumb_name = if object_id > 0 {
+                                format!("thumb_{object_id}.jpg")
+                            } else {
+                                format!("thumb_out_{}.jpg", now_unix_millis())
+                            };
+                            let cached_thumb = media_dir.join(thumb_name);
+                            if std::fs::write(&cached_thumb, &inline_thumb).is_ok() {
+                                thumb_path = cached_thumb.to_string_lossy().into_owned();
+                            }
+                        }
                         if let Some(obj) = msg_info_val.as_object_mut() {
-                            obj.insert(
-                                "fileInfo".to_string(),
-                                serde_json::json!({
-                                    "FileName": file_name,
-                                    "FileSize": raw_bytes.len(),
-                                    "FileExt": ext,
-                                    "ContentType": ext,
-                                }),
-                            );
+                            let file_hash = base64::engine::general_purpose::STANDARD
+                                .encode(crate::web_api::md5_rfc1321(&raw_bytes));
+                            let content_type = match media_type {
+                                1 => "PIC",
+                                3 | 14 => "VIDEO",
+                                6 => "GIF",
+                                2 | 9 => "AUDIO",
+                                _ => "FILE",
+                            };
+                            let mut file_info = serde_json::json!({
+                                "ContentType": content_type,
+                                "FileName": file_name,
+                                "FileSize": raw_bytes.len(),
+                                "OrigSize": raw_bytes.len(),
+                                "FileExt": ext,
+                                "FileHash": file_hash,
+                            });
+                            if let Some((w, h)) = img_dims {
+                                if let Some(fi) = file_info.as_object_mut() {
+                                    fi.insert(
+                                        "mediaInfo".to_string(),
+                                        serde_json::json!({
+                                            "Width": w,
+                                            "Height": h,
+                                            "MediaType": if media_type == 6 { "gif" } else { "image" },
+                                            "isSendImageInHd": false,
+                                        }),
+                                    );
+                                }
+                            }
+                            obj.insert("fileInfo".to_string(), file_info);
                         }
                     }
                     Err(e) => {
@@ -1551,7 +1597,7 @@ async fn handle_command(
                     timestamp: now_ms,
                     is_outgoing: true,
                     status: 0,
-                    thumb_path: String::new(),
+                    thumb_path,
                     enc_params_hex,
                     msg_info: msg_info_str,
                     lat,
@@ -2445,7 +2491,12 @@ async fn handle_incoming_packet(
                 };
 
                 if let Ok(mut s) = shared.lock() {
-                    if !msg.client_name.is_empty() {
+                    let my_phone = s.status.phone_number.clone();
+                    let my_mid = s.status.member_id.clone();
+                    let is_outgoing = same_phone_str(&msg.origin_phone_number, &my_phone)
+                        || (!my_mid.is_empty()
+                            && (msg.origin_phone_number == my_mid || msg.peer_emid == my_mid));
+                    if !is_outgoing && !msg.client_name.is_empty() {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: msg.origin_phone_number.clone(),
                             phone_number: msg.origin_phone_number.clone(),
@@ -2454,9 +2505,20 @@ async fn handle_incoming_packet(
                             ..Default::default()
                         });
                     }
-                    let display_name = s
-                        .storage
-                        .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
+                    let display_name = if is_outgoing {
+                        "You".to_string()
+                    } else {
+                        s.storage
+                            .resolve_display_name(&msg.origin_phone_number, &msg.client_name)
+                    };
+                    let mut thumb_path = String::new();
+                    if !msg.thumbnail.is_empty() {
+                        let _ = std::fs::create_dir_all(&s.media_dir);
+                        let tp = s.media_dir.join(format!("thumb_{}.jpg", msg.message_token));
+                        if std::fs::write(&tp, &msg.thumbnail).is_ok() {
+                            thumb_path = tp.to_string_lossy().into_owned();
+                        }
+                    }
                     let _ = s.storage.upsert_chat(&ChatRecord {
                         id: chat_id.clone(),
                         is_group: false,
@@ -2484,15 +2546,22 @@ async fn handle_incoming_packet(
                         download_id: msg.download_id,
                         bucket: msg.bucket_name,
                         timestamp: ts,
-                        is_outgoing: false,
+                        is_outgoing,
                         status: 2,
+                        thumb_path,
+                        msg_info: msg.msg_info,
+                        lat: msg.lat,
+                        lon: msg.lon,
+                        duration: msg.duration,
                         ..Default::default()
                     });
-                    s.push_event(CoreEvent::IncomingMessageNotification {
-                        chat_id: chat_id.clone(),
-                        sender_name: display_name,
-                        preview,
-                    });
+                    if !is_outgoing {
+                        s.push_event(CoreEvent::IncomingMessageNotification {
+                            chat_id: chat_id.clone(),
+                            sender_name: display_name,
+                            preview,
+                        });
+                    }
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
@@ -2523,7 +2592,17 @@ async fn handle_incoming_packet(
                 };
 
                 if let Ok(mut s) = shared.lock() {
-                    if !msg.client_name.is_empty() && !msg.origin_phone_number.is_empty() {
+                    let my_phone = s.status.phone_number.clone();
+                    let my_mid = s.status.member_id.clone();
+                    let existing_chat_type = s.storage.get_chat_type(&chat_id);
+                    let is_my_notes = existing_chat_type == Some(4)
+                        || msg.msg_info.contains("\"checkedToken\"")
+                        || msg.group_name.eq_ignore_ascii_case("My Notes");
+                    let is_self_sender = same_phone_str(&msg.origin_phone_number, &my_phone)
+                        || (!my_mid.is_empty() && msg.origin_phone_number == my_mid);
+                    let is_outgoing = is_my_notes || is_self_sender;
+
+                    if !is_outgoing && !msg.client_name.is_empty() && !msg.origin_phone_number.is_empty() {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: msg.origin_phone_number.clone(),
                             phone_number: msg.origin_phone_number.clone(),
@@ -2531,27 +2610,44 @@ async fn handle_incoming_packet(
                             ..Default::default()
                         });
                     }
-                    let sender_name = s
-                        .storage
-                        .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
+                    let sender_name = if is_outgoing {
+                        "You".to_string()
+                    } else {
+                        s.storage
+                            .resolve_display_name(&msg.origin_phone_number, &msg.client_name)
+                    };
+                    let mut thumb_path = String::new();
+                    if !msg.thumbnail.is_empty() {
+                        let _ = std::fs::create_dir_all(&s.media_dir);
+                        let tp = s.media_dir.join(format!("thumb_{}.jpg", msg.message_token));
+                        if std::fs::write(&tp, &msg.thumbnail).is_ok() {
+                            thumb_path = tp.to_string_lossy().into_owned();
+                        }
+                    }
                     let group_title = msg.group_name.clone();
                     let _ = s.storage.upsert_chat(&ChatRecord {
                         id: chat_id.clone(),
                         is_group: true,
                         group_id: msg.group_id,
-                        name: msg.group_name,
+                        name: if is_my_notes {
+                            "My Notes".to_string()
+                        } else {
+                            msg.group_name
+                        },
                         last_message_time: ts,
-                        chat_type: 1,
+                        chat_type: if is_my_notes { 4 } else { 1 },
                         ..Default::default()
                     });
-                    let _ = s.storage.upsert_participant(&ParticipantRecord {
-                        chat_id: chat_id.clone(),
-                        member_id: msg.origin_phone_number.clone(),
-                        phone_number: msg.origin_phone_number.clone(),
-                        name: sender_name.clone(),
-                        role: 0,
-                        ..Default::default()
-                    });
+                    if !is_my_notes && !msg.origin_phone_number.is_empty() {
+                        let _ = s.storage.upsert_participant(&ParticipantRecord {
+                            chat_id: chat_id.clone(),
+                            member_id: msg.origin_phone_number.clone(),
+                            phone_number: msg.origin_phone_number.clone(),
+                            name: sender_name.clone(),
+                            role: 0,
+                            ..Default::default()
+                        });
+                    }
                     let preview = if !msg.text.is_empty() {
                         msg.text.clone()
                     } else {
@@ -2573,15 +2669,22 @@ async fn handle_incoming_packet(
                         download_id: msg.download_id,
                         bucket: msg.bucket_name,
                         timestamp: ts,
-                        is_outgoing: false,
+                        is_outgoing,
                         status: 2,
+                        thumb_path,
+                        msg_info: msg.msg_info,
+                        lat: msg.lat,
+                        lon: msg.lon,
+                        duration: msg.duration,
                         ..Default::default()
                     });
-                    s.push_event(CoreEvent::IncomingMessageNotification {
-                        chat_id: chat_id.clone(),
-                        sender_name: notif_sender,
-                        preview,
-                    });
+                    if !is_outgoing {
+                        s.push_event(CoreEvent::IncomingMessageNotification {
+                            chat_id: chat_id.clone(),
+                            sender_name: notif_sender,
+                            preview,
+                        });
+                    }
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
@@ -4100,4 +4203,98 @@ fn parse_enc_params_hex(enc_hex: &str) -> Option<([u8; 16], [u8; 16])> {
         return None;
     }
     Some((key, tag))
+}
+
+fn same_phone_str(a: &str, b: &str) -> bool {
+    let na: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+    let nb: String = b.chars().filter(|c| c.is_ascii_digit()).collect();
+    !na.is_empty() && na == nb
+}
+
+/// Decodes an image and builds Viber's native 400px-wide proportional JPEG thumbnail
+/// so mobile clients preserve the exact aspect ratio in chat previews instead of square-cropping.
+fn build_viber_image_preview(raw_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+    use image::{GenericImageView, Rgb, RgbImage};
+
+    let img = image::load_from_memory(raw_bytes).ok()?;
+    let (orig_w, orig_h) = img.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+
+    let mut max_w = orig_w.min(400);
+    let mut max_h = 800u32;
+    let qualities = [75u8, 60u8, 45u8];
+    let mut best_thumb = Vec::new();
+
+    for (attempt, &q) in qualities.iter().enumerate() {
+        if attempt == 2 {
+            max_w = orig_w.min(320);
+            max_h = 640;
+        }
+        let resized = if orig_w > max_w || orig_h > max_h {
+            img.resize(max_w, max_h, FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let rgba = resized.to_rgba8();
+        let (rw, rh) = rgba.dimensions();
+        let mut rgb = RgbImage::new(rw, rh);
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let a = px[3] as u16;
+            let inv = 255 - a;
+            let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
+            let g = ((px[1] as u16 * a + 255 * inv) / 255) as u8;
+            let b = ((px[2] as u16 * a + 255 * inv) / 255) as u8;
+            rgb.put_pixel(x, y, Rgb([r, g, b]));
+        }
+        let mut buf = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut buf, q);
+        if enc.encode_image(&rgb).is_ok() && !buf.is_empty() {
+            best_thumb = buf;
+            if best_thumb.len() <= 22 * 1024 {
+                break;
+            }
+        }
+    }
+    if best_thumb.len() > 48 * 1024 {
+        best_thumb.clear();
+    }
+    Some((orig_w, orig_h, best_thumb))
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn wide_image_preview_preserves_aspect_ratio() {
+        let mut img = image::RgbImage::new(1200, 400);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x % 255) as u8, (y % 255) as u8, 128]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let (orig_w, orig_h, thumb) =
+            build_viber_image_preview(&png_bytes).expect("build preview");
+        assert_eq!((orig_w, orig_h), (1200, 400));
+        assert!(!thumb.is_empty());
+        assert!(thumb.len() <= 22 * 1024);
+
+        let decoded_thumb = image::load_from_memory(&thumb).expect("decode jpeg thumb");
+        assert_eq!(decoded_thumb.width(), 400);
+        assert!((decoded_thumb.height() as i32 - 133).abs() <= 2);
+    }
+
+    #[test]
+    fn same_phone_str_normalizes_plus() {
+        assert!(same_phone_str("+375291112233", "375291112233"));
+        assert!(!same_phone_str("+375291112233", "+375291112234"));
+        assert!(!same_phone_str("", ""));
+    }
 }
