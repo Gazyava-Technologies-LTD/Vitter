@@ -147,3 +147,19 @@ class ViberSyncState {
   final bool active;
   final double progress;
 }
+
+class ViberMember {
+  const ViberMember({
+    required this.contactId,
+    required this.name,
+    this.phone = '',
+    this.avatarPath = '',
+    this.isAdmin = false,
+  });
+
+  final String contactId;
+  final String name;
+  final String phone;
+  final String avatarPath;
+  final bool isAdmin;
+}

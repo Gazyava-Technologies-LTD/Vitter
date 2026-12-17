@@ -30,6 +30,7 @@ class VitterController extends ChangeNotifier {
   List<ViberChat> _chats = const [];
   String? _selectedChatId;
   List<ViberMessage> _messages = const [];
+  List<ViberMember> _members = const [];
   ViberCallState _callState = const ViberCallState();
   ViberSettingsData _settings = const ViberSettingsData();
   ViberSyncState _syncState = const ViberSyncState();
@@ -50,6 +51,7 @@ class VitterController extends ChangeNotifier {
   List<ViberChat> get chats => _chats;
   String? get selectedChatId => _selectedChatId;
   List<ViberMessage> get messages => _messages;
+  List<ViberMember> get members => _members;
   ViberCallState get callState => _callState;
   ViberSettingsData get settings => _settings;
   ViberSyncState get syncState => _syncState;
@@ -342,10 +344,29 @@ class VitterController extends ChangeNotifier {
 (function(root) {
   var chats = [];
   var msgs = [];
+  var members = [];
+  var contactMap = {};
   try {
     function cleanStr(v) {
       if (v === undefined || v === null) return "";
       return String(v).replace(/[\u2066-\u2069]/g, "").trim();
+    }
+
+    function fmtDate(d) {
+      if (!d) return "";
+      try {
+        var dt = (d instanceof Date) ? d : new Date(d);
+        if (isNaN(dt.getTime())) return "";
+        var now = new Date();
+        var hh = ("0" + dt.getHours()).slice(-2);
+        var mm = ("0" + dt.getMinutes()).slice(-2);
+        if (dt.getFullYear() === now.getFullYear() && dt.getMonth() === now.getMonth() && dt.getDate() === now.getDate()) {
+          return hh + ":" + mm;
+        }
+        var dd = ("0" + dt.getDate()).slice(-2);
+        var mo = ("0" + (dt.getMonth() + 1)).slice(-2);
+        return dd + "." + mo;
+      } catch (e) { return ""; }
     }
 
     function findModelBFS(start, nameHint) {
@@ -367,8 +388,36 @@ class VitterController extends ChangeNotifier {
       return null;
     }
 
-    var convModel = findModelBFS(root, "ConversationProxyModel") || findModelBFS(root, "ConversationModel");
+    // 1. Read active chat members first so we can resolve contactID -> real sender name!
+    if (Viber && Viber.Chat && Viber.Chat.Members) {
+      var mm = Viber.Chat.Members.membersModel || Viber.Chat.Members.participantsModel;
+      if (mm && typeof mm.rowCount === "function") {
+        var mcnt = mm.rowCount();
+        if (mcnt > 250) mcnt = 250;
+        for (var k = 0; k < mcnt; k++) {
+          var midx = mm.index(k, 0);
+          var cid = cleanStr(mm.data(midx, 269));
+          var mname = cleanStr(mm.data(midx, 258));
+          var mphone = cleanStr(mm.data(midx, 259));
+          var mavatar = cleanStr(mm.data(midx, 257));
+          var madmin = !!mm.data(midx, 260);
+          var label = mname || mphone || (cid ? ("#" + cid) : "");
+          if (cid && label) contactMap[cid] = label;
+          if (label) {
+            members.push({
+              contactId: cid || String(k),
+              name: label,
+              phone: mphone,
+              avatarPath: mavatar,
+              isAdmin: madmin
+            });
+          }
+        }
+      }
+    }
 
+    // 2. Read chats from ConversationProxyModel (roles 259, 260, 263, 264, 1025, 1053, 1055, 1056)
+    var convModel = findModelBFS(root, "ConversationProxyModel") || findModelBFS(root, "ConversationModel");
     if (convModel && typeof convModel.rowCount === "function") {
       var n = convModel.rowCount();
       if (n > 150) n = 150;
@@ -379,14 +428,22 @@ class VitterController extends ChangeNotifier {
         var phone = cleanStr(convModel.data(idx, 262));
         var name = cleanStr(convModel.data(idx, 263)) || phone || ("Chat #" + (i + 1));
         var avatar = cleanStr(convModel.data(idx, 264));
-        var lastMsg = cleanStr(convModel.data(idx, 265)) || cleanStr(convModel.data(idx, 268)) || phone;
         var isMuted = !!convModel.data(idx, 266);
-        var isGroup = !!convModel.data(idx, 267);
+        var isGroup = !!convModel.data(idx, 1025) || !!convModel.data(idx, 267);
+        var lastSender = cleanStr(convModel.data(idx, 1053));
+        var lastText = cleanStr(convModel.data(idx, 1055));
+        var lastTs = fmtDate(convModel.data(idx, 1056));
+        var preview = lastText;
+        if (isGroup && lastSender && lastText) {
+          preview = lastSender + ": " + lastText;
+        } else if (!preview && lastSender) {
+          preview = lastSender;
+        }
         chats.push({
           id: chatId || String(i),
           name: name,
-          lastMessage: lastMsg,
-          timestamp: "",
+          lastMessage: preview,
+          timestamp: lastTs,
           unreadCount: isNaN(unread) ? 0 : unread,
           avatarPath: avatar,
           isMuted: isMuted,
@@ -399,20 +456,18 @@ class VitterController extends ChangeNotifier {
       }
     }
 
+    // 3. Read messages from ChatModel (newest-first -> reverse to oldest-first)
     var chatModel = findModelBFS(root, "ChatModel") || findModelBFS(root, "ChatItemsModel");
-
     if (chatModel && typeof chatModel.rowCount === "function") {
       var mn = chatModel.rowCount();
-      // ChatModel is ordered newest-first (0 = newest), so walk backwards to render oldest -> newest
       var limit = mn > 120 ? 120 : mn;
+      var activeChatName = cleanStr(Viber && Viber.Chat ? Viber.Chat.name : "");
+      var activeIsGroup = !!(Viber && Viber.Chat && (Viber.Chat.isGrouped || Viber.Chat.isCommunity || Viber.Chat.isChannel));
       for (var j = limit - 1; j >= 0; j--) {
         var mi = (typeof chatModel.getItem === "function") ? chatModel.getItem(j) : null;
         if (!mi || typeof mi !== "object") continue;
         var cls = String(mi);
-        if (cls.indexOf("LoadMoreMessages") !== -1 || cls.indexOf("Section") !== -1 || cls.indexOf("LoadingIndicator") !== -1) {
-          continue;
-        }
-        if (cls.indexOf("QmlChat::Date") !== -1) {
+        if (cls.indexOf("LoadMoreMessages") !== -1 || cls.indexOf("Section") !== -1 || cls.indexOf("LoadingIndicator") !== -1 || cls.indexOf("QmlChat::Date") !== -1) {
           continue;
         }
         var body = cleanStr(mi.text || mi.clipboardText || mi.body || mi.formattedText || mi.messageText || mi.caption);
@@ -420,22 +475,38 @@ class VitterController extends ChangeNotifier {
           var shortCls = cls.replace(/^QmlChat::/, "").replace(/\(0x[0-9a-fA-F]+\)$/, "");
           body = "[" + (shortCls || ("Type " + String(mi.type))) + "]";
         }
+        var isOut = (mi.isIncoming !== undefined) ? !mi.isIncoming : !!(mi.isOutgoing || mi.outgoing || mi.isOwn);
+        var cidStr = cleanStr(mi.contactID);
+        var sender = "";
+        if (!isOut) {
+          sender = (cidStr && contactMap[cidStr]) ? contactMap[cidStr] : (activeIsGroup ? "" : activeChatName);
+        }
         msgs.push({
           id: cleanStr(mi.eventID || mi.pgMessageID) || String(j),
           text: body,
-          senderName: cleanStr(mi.sharedContactName || mi.senderName || mi.authorName || mi.contactName),
+          senderName: sender,
           timestamp: cleanStr(mi.time || mi.date),
-          isOutgoing: (mi.isIncoming !== undefined) ? !mi.isIncoming : !!(mi.isOutgoing || mi.outgoing || mi.isOwn),
+          isOutgoing: isOut,
           mediaPath: cleanStr(mi.mediaPath || mi.filePath || mi.localPath),
           type: cleanStr(mi.type) || "text"
         });
       }
     }
   } catch (e) {}
-  return { chats: chats, msgs: msgs };
+  return { chats: chats, msgs: msgs, members: members };
 })(this)
 ''');
     if (res == null) return;
+    final rawMembers = res['members'] as List<dynamic>? ?? const [];
+    _members = rawMembers.whereType<Map<String, dynamic>>().map((m) {
+      return ViberMember(
+        contactId: m['contactId'] as String? ?? '',
+        name: m['name'] as String? ?? '',
+        phone: m['phone'] as String? ?? '',
+        avatarPath: m['avatarPath'] as String? ?? '',
+        isAdmin: m['isAdmin'] == true,
+      );
+    }).toList();
     final rawChats = res['chats'] as List<dynamic>? ?? const [];
     if (rawChats.isNotEmpty) {
       _chats = rawChats.whereType<Map<String, dynamic>>().map((c) {

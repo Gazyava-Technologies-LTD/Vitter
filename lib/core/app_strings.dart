@@ -70,6 +70,12 @@ class AppStrings {
   String get videoCall => isRu ? 'Видеозвонок' : 'Video call';
   String get endCall => isRu ? 'Завершить' : 'End call';
   String get attachFile => isRu ? 'Прикрепить файл' : 'Attach file';
+  String get participants => isRu ? 'Участники' : 'Participants';
+  String participantsCount(int n) =>
+      isRu ? '$n участников' : '$n participants';
+  String get adminBadge => isRu ? 'Админ' : 'Admin';
+  String get noParticipants =>
+      isRu ? 'Список участников пуст' : 'No participants found';
 
   // Settings
   String get settingsAccount => isRu ? 'Аккаунт Viber' : 'Viber Account';

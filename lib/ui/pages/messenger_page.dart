@@ -285,64 +285,101 @@ class _MessengerPageState extends State<MessengerPage> {
       itemBuilder: (context, index) {
         final chat = chats[index];
         final selected = chat.id == widget.controller.selectedChatId;
+        final radius = BorderRadius.circular(ExpressiveShape.medium);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 2),
-          child: ListTile(
-            selected: selected,
-            selectedTileColor: cs.secondaryContainer.withValues(alpha: 0.7),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(ExpressiveShape.medium),
-            ),
-            leading: _buildAvatar(chat, cs),
-            title: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    chat.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall,
-                  ),
-                ),
-                if (chat.timestamp.isNotEmpty)
-                  Text(
-                    chat.timestamp,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-              ],
-            ),
-            subtitle: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    chat.lastMessage,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                if (chat.unreadCount > 0)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: cs.primary,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      '${chat.unreadCount}',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: cs.onPrimary,
-                        fontWeight: FontWeight.w600,
+          child: Material(
+            color: selected
+                ? cs.secondaryContainer.withValues(alpha: 0.75)
+                : Colors.transparent,
+            borderRadius: radius,
+            child: InkWell(
+              borderRadius: radius,
+              hoverColor: cs.onSurface.withValues(alpha: 0.07),
+              splashColor: cs.primary.withValues(alpha: 0.12),
+              onTap: () => widget.controller.openChat(chat.id),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                child: Row(
+                  children: [
+                    _buildAvatar(chat, cs),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  chat.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: chat.unreadCount > 0
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              if (chat.timestamp.isNotEmpty) ...[
+                                const SizedBox(width: 6),
+                                Text(
+                                  chat.timestamp,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: chat.unreadCount > 0
+                                        ? cs.primary
+                                        : cs.onSurfaceVariant,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  chat.lastMessage.isNotEmpty
+                                      ? chat.lastMessage
+                                      : ' ',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              if (chat.unreadCount > 0) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.primary,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Text(
+                                    '${chat.unreadCount}',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: cs.onPrimary,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-              ],
+                  ],
+                ),
+              ),
             ),
-            onTap: () => widget.controller.openChat(chat.id),
           ),
         );
       },
@@ -360,6 +397,108 @@ class _MessengerPageState extends State<MessengerPage> {
       backgroundColor: cs.primaryContainer,
       foregroundColor: cs.onPrimaryContainer,
       child: Text(initial),
+    );
+  }
+
+  void _showParticipantsDialog(
+    BuildContext context,
+    ViberChat chat,
+    AppStrings tr,
+  ) {
+    final members = widget.controller.members;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            _buildAvatar(chat, cs),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(chat.name, style: theme.textTheme.titleMedium),
+                  Text(
+                    tr.participantsCount(members.length),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 400,
+          height: 420,
+          child: members.isEmpty
+              ? Center(
+                  child: Text(
+                    tr.noParticipants,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  itemCount: members.length,
+                  itemBuilder: (_, i) {
+                    final m = members[i];
+                    final hasImg = m.avatarPath.isNotEmpty &&
+                        File(m.avatarPath).existsSync();
+                    return ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      leading: hasImg
+                          ? CircleAvatar(
+                              backgroundImage: FileImage(File(m.avatarPath)),
+                            )
+                          : CircleAvatar(
+                              backgroundColor: cs.primaryContainer,
+                              foregroundColor: cs.onPrimaryContainer,
+                              child: Text(
+                                m.name.isNotEmpty
+                                    ? m.name.characters.first.toUpperCase()
+                                    : '?',
+                              ),
+                            ),
+                      title: Text(m.name),
+                      subtitle: m.phone.isNotEmpty && m.phone != m.name
+                          ? Text(m.phone)
+                          : null,
+                      trailing: m.isAdmin
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.primaryContainer,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                tr.adminBadge,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: cs.onPrimaryContainer,
+                                ),
+                              ),
+                            )
+                          : null,
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -382,12 +521,13 @@ class _MessengerPageState extends State<MessengerPage> {
     }
 
     final messages = widget.controller.messages;
+    final membersCount = widget.controller.members.length;
 
     return Column(
       children: [
-        // Conversation header
+        // Conversation header (clickable to view participants)
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
             color: cs.surface,
             border: Border(
@@ -396,24 +536,48 @@ class _MessengerPageState extends State<MessengerPage> {
           ),
           child: Row(
             children: [
-              _buildAvatar(chat, cs),
-              const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(chat.name, style: theme.textTheme.titleMedium),
-                    if (chat.isGroup || chat.isChannel || chat.isCommunity)
-                      Text(
-                        chat.isChannel
-                            ? 'Channel'
-                            : (chat.isCommunity ? 'Community' : 'Group'),
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: cs.onSurfaceVariant,
-                        ),
+                child: Material(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    hoverColor: cs.onSurface.withValues(alpha: 0.06),
+                    onTap: () => _showParticipantsDialog(context, chat, tr),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
                       ),
-                  ],
+                      child: Row(
+                        children: [
+                          _buildAvatar(chat, cs),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(chat.name, style: theme.textTheme.titleMedium),
+                                if (membersCount > 0)
+                                  Text(
+                                    tr.participantsCount(membersCount),
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
+              ),
+              IconButton(
+                tooltip: tr.participants,
+                onPressed: () => _showParticipantsDialog(context, chat, tr),
+                icon: const Icon(Icons.group_rounded),
               ),
               IconButton(
                 tooltip: tr.audioCall,
