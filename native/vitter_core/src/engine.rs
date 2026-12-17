@@ -133,6 +133,7 @@ struct SharedState {
     e2ee: E2eeState,
     download_url: String,
     last_sync_request_ts: u64,
+    sync_history_in_flight: bool,
 }
 
 impl SharedState {
@@ -198,6 +199,7 @@ impl VitterEngine {
             e2ee,
             download_url: String::new(),
             last_sync_request_ts: 0,
+            sync_history_in_flight: false,
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -561,7 +563,17 @@ async fn run_engine_loop(
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        None | Some(Command::Shutdown) => break,
+                        None | Some(Command::Shutdown) => {
+                            let in_flight = shared.lock().map(|s| s.sync_history_in_flight).unwrap_or(false);
+                            if in_flight {
+                                let cancel_json = sync_history_canceled_json(&active_udid);
+                                let _ = send_sync_history_json(&shared, sn, &active_udid, &cancel_json).await;
+                                if let Ok(mut s) = shared.lock() {
+                                    s.sync_history_in_flight = false;
+                                }
+                            }
+                            break;
+                        }
                         Some(c) => {
                             if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
                                 ka_interval = new_ka_interval(keep_alive_secs);
@@ -656,11 +668,32 @@ async fn send_sync_history_json(
     }
 }
 
-async fn send_sync_history_handshake(
+/// Starts a clean `SyncHistory` handshake: sends `Action: "Canceled"` first to clear any
+/// stale pending approval session on the phone (which otherwise causes instant `Status: "Rejected"`),
+/// waits briefly, then sends `Action: "Handshake"`.
+async fn start_sync_history_clean(
     shared: &Arc<Mutex<SharedState>>,
     sn: &mut SnConnection,
     active_udid: &[u8; 20],
 ) -> (bool, bool) {
+    let has_e2ee_peer = shared
+        .lock()
+        .map(|s| !s.e2ee.own_device_sessions.is_empty())
+        .unwrap_or(false);
+    if has_e2ee_peer {
+        let cancel_json = sync_history_canceled_json(active_udid);
+        let (c_ok, c_enc) = send_sync_history_json(shared, sn, active_udid, &cancel_json).await;
+        trace_log(shared, &format!("TX_SYNC_CANCEL_483: ok={c_ok} enc={c_enc}"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.sync_history_in_flight = true;
+        s.last_sync_request_ts = 0;
+        s.push_event(CoreEvent::SyncProgress {
+            stage: "Contacting phone for chat history sync...".into(),
+            percent: 30,
+        });
+    }
     let json = sync_history_handshake_json(active_udid);
     send_sync_history_json(shared, sn, active_udid, &json).await
 }
@@ -925,7 +958,7 @@ async fn handle_command(
                 let r2 = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
                 let seq3 = sn.alloc_seq();
                 let r3 = sn.send_packet(OP_RECOVER_PUBLIC_ACCOUNTS, seq3, 0, &encode_recover_public_accounts(active_udid)).await;
-                let (r5, enc5) = send_sync_history_handshake(shared, sn, active_udid).await;
+                let (r5, enc5) = start_sync_history_clean(shared, sn, active_udid).await;
                 trace_log(
                     shared,
                     &format!(
@@ -1615,10 +1648,12 @@ async fn handle_incoming_packet(
                     }
                     s.push_event(CoreEvent::ParticipantsUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
-                    s.push_event(CoreEvent::SyncProgress {
-                        stage: "Synced".into(),
-                        percent: 100,
-                    });
+                    if !s.sync_history_in_flight {
+                        s.push_event(CoreEvent::SyncProgress {
+                            stage: "Synced".into(),
+                            percent: 100,
+                        });
+                    }
                 }
             }
             None
@@ -1633,7 +1668,7 @@ async fn handle_incoming_packet(
                         OP_GROUP_CHANGED_ACK,
                         ack_seq,
                         0,
-                        &encode_group_changed_ack(gc.group_id, gc.message_token, gc.flags),
+                        &encode_group_changed_ack(gc.group_id, gc.message_token, gc.flags as u16),
                     )
                     .await;
             }
@@ -1746,11 +1781,17 @@ async fn handle_incoming_packet(
                     ),
                 );
                 if status == 0 && is_own_device {
-                    let (hs_ok, hs_enc) = send_sync_history_handshake(shared, sn, active_udid).await;
-                    trace_log(
-                        shared,
-                        &format!("TX_POST305_483: ok={hs_ok} enc={hs_enc}"),
-                    );
+                    let should_auto_sync = shared
+                        .lock()
+                        .map(|s| !s.sync_history_in_flight && s.storage.total_message_count() == 0)
+                        .unwrap_or(false);
+                    if should_auto_sync {
+                        let (hs_ok, hs_enc) = start_sync_history_clean(shared, sn, active_udid).await;
+                        trace_log(
+                            shared,
+                            &format!("TX_POST305_483: ok={hs_ok} enc={hs_enc}"),
+                        );
+                    }
                 }
             } else {
                 trace_log(shared, "DECODE 305: parse_err");
@@ -1857,15 +1898,22 @@ async fn handle_incoming_packet(
                 .and_then(|v| v.as_object())
                 .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
                 .unwrap_or_default();
+            let udid_hex_local = hex::encode(active_udid);
+            let sec_eq = json_val
+                .as_ref()
+                .and_then(|v| v.get("SecondaryID").and_then(|x| x.as_str()))
+                .map(|sid| sid.eq_ignore_ascii_case(&udid_hex_local))
+                .unwrap_or(false);
             trace_log(
                 shared,
                 &format!(
-                    "DECODE 485: enc_len={} from_cid={} op={} flags={} decrypted={} type={msg_type} action={action} has_dl={} keys=[{json_keys}]",
+                    "DECODE 485: enc_len={} from_cid={} op={} flags={} decrypted={} sec_eq={} type={msg_type} action={action} has_dl={} keys=[{json_keys}]",
                     msg.encrypted_data.len(),
                     msg.from_cid,
                     msg.op_code,
                     msg.sync_flags,
                     plain_bytes.is_some(),
+                    sec_eq,
                     !msg.download_id.is_empty()
                 ),
             );
@@ -1875,28 +1923,29 @@ async fn handle_incoming_packet(
                     "Handshake" => {
                         // Phone echoed back Handshake -> send Action: "Request" (0x1404fc4d0)
                         // which triggers the "Sync chat history?" approval prompt on the phone!
-                        let should_send = if let Ok(mut s) = shared.lock() {
+                        let (should_send, from_token) = if let Ok(mut s) = shared.lock() {
                             let now = now_unix_secs();
                             if now.saturating_sub(s.last_sync_request_ts) >= 3 {
                                 s.last_sync_request_ts = now;
+                                s.sync_history_in_flight = true;
                                 s.push_event(CoreEvent::SyncProgress {
-                                    stage: "Approve chat history sync on your phone...".into(),
+                                    stage: "Approve chat history sync on your phone (open Viber on phone)...".into(),
                                     percent: 35,
                                 });
-                                true
+                                (true, s.storage.latest_message_token())
                             } else {
-                                false
+                                (false, None)
                             }
                         } else {
-                            false
+                            (false, None)
                         };
                         if should_send {
-                            let req_json = sync_history_request_json(active_udid, None);
+                            let req_json = sync_history_request_json(active_udid, from_token);
                             let (req_ok, req_enc) =
                                 send_sync_history_json(shared, sn, active_udid, &req_json).await;
                             trace_log(
                                 shared,
-                                &format!("TX_SYNC_REQUEST_483: ok={req_ok} enc={req_enc}"),
+                                &format!("TX_SYNC_REQUEST_483: ok={req_ok} enc={req_enc} has_from_tok={}", from_token.is_some()),
                             );
                         }
                     }
@@ -1908,13 +1957,15 @@ async fn handle_incoming_packet(
                         trace_log(shared, &format!("SYNC_HISTORY_REPLY: status={st}"));
                         if let Ok(mut s) = shared.lock() {
                             if st.eq_ignore_ascii_case("Accepted") || st == "1" {
+                                s.sync_history_in_flight = true;
                                 s.push_event(CoreEvent::SyncProgress {
                                     stage: "Phone accepted sync, preparing history...".into(),
                                     percent: 45,
                                 });
                             } else {
+                                s.sync_history_in_flight = false;
                                 s.push_event(CoreEvent::SyncProgress {
-                                    stage: format!("Phone sync reply: {st}"),
+                                    stage: format!("Phone sync {st} — click Sync to retry"),
                                     percent: 100,
                                 });
                             }
@@ -1922,6 +1973,7 @@ async fn handle_incoming_packet(
                     }
                     "Accepted" => {
                         if let Ok(mut s) = shared.lock() {
+                            s.sync_history_in_flight = true;
                             s.push_event(CoreEvent::SyncProgress {
                                 stage: "Phone accepted sync, preparing history...".into(),
                                 percent: 45,
@@ -1936,6 +1988,7 @@ async fn handle_incoming_packet(
                             .clamp(0, 100);
                         let ui_p = (45 + (p * 25) / 100).clamp(45, 70) as u8;
                         if let Ok(mut s) = shared.lock() {
+                            s.sync_history_in_flight = true;
                             s.push_event(CoreEvent::SyncProgress {
                                 stage: format!("Preparing chat history on phone ({p}%)..."),
                                 percent: ui_p,
@@ -1960,6 +2013,7 @@ async fn handle_incoming_packet(
                     }
                     "Canceled" | "Error" => {
                         if let Ok(mut s) = shared.lock() {
+                            s.sync_history_in_flight = false;
                             s.push_event(CoreEvent::SyncProgress {
                                 stage: format!("History sync {action}"),
                                 percent: 100,
@@ -2006,6 +2060,14 @@ async fn handle_incoming_packet(
                             };
                             match web.download_history_archive(&dl_id, tpl_opt, None).await {
                                 Ok(raw_bytes) => {
+                                    trace_log(
+                                        shared,
+                                        &format!(
+                                            "HISTORY_DL_OK: bytes={} is_zip={}",
+                                            raw_bytes.len(),
+                                            raw_bytes.starts_with(b"PK\x03\x04")
+                                        ),
+                                    );
                                     let zip_bytes = if raw_bytes.starts_with(b"PK\x03\x04") {
                                         Ok(raw_bytes)
                                     } else if !dl_ep.is_empty() {
@@ -2041,6 +2103,7 @@ async fn handle_incoming_packet(
                                                                 stats.chats_touched
                                                             ),
                                                         );
+                                                        s.sync_history_in_flight = false;
                                                         s.push_event(CoreEvent::ChatsUpdated);
                                                         s.push_event(CoreEvent::SyncProgress {
                                                             stage: format!(
@@ -2056,6 +2119,7 @@ async fn handle_incoming_packet(
                                                             shared,
                                                             &format!("HISTORY_IMPORT_ERR: {e}"),
                                                         );
+                                                        s.sync_history_in_flight = false;
                                                         s.push_event(CoreEvent::SyncProgress {
                                                             stage: "History import failed".into(),
                                                             percent: 100,
@@ -2069,13 +2133,33 @@ async fn handle_incoming_packet(
                                                 shared,
                                                 &format!("HISTORY_DECRYPT_ERR: {e}"),
                                             );
+                                            if let Ok(mut s) = shared.lock() {
+                                                s.sync_history_in_flight = false;
+                                                s.push_event(CoreEvent::SyncProgress {
+                                                    stage: "History decrypt failed".into(),
+                                                    percent: 100,
+                                                });
+                                            }
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     trace_log(shared, &format!("HISTORY_DL_ERR: {e}"));
+                                    if let Ok(mut s) = shared.lock() {
+                                        s.sync_history_in_flight = false;
+                                        s.push_event(CoreEvent::SyncProgress {
+                                            stage: "History download failed".into(),
+                                            percent: 100,
+                                        });
+                                    }
                                 }
                             }
+                        } else if let Ok(mut s) = shared.lock() {
+                            s.sync_history_in_flight = false;
+                            s.push_event(CoreEvent::SyncProgress {
+                                stage: "History sync completed (empty)".into(),
+                                percent: 100,
+                            });
                         }
                     }
                     _ => {}
@@ -2106,7 +2190,19 @@ async fn handle_incoming_packet(
                     &encode_recover_groups(active_udid),
                 )
                 .await;
-            let (r_hs, enc_hs) = send_sync_history_handshake(shared, sn, active_udid).await;
+            let should_auto_sync = shared
+                .lock()
+                .map(|s| {
+                    !s.sync_history_in_flight
+                        && !s.e2ee.own_device_sessions.is_empty()
+                        && s.storage.total_message_count() == 0
+                })
+                .unwrap_or(false);
+            let (r_hs, enc_hs) = if should_auto_sync {
+                start_sync_history_clean(shared, sn, active_udid).await
+            } else {
+                (false, false)
+            };
             trace_log(
                 shared,
                 &format!(

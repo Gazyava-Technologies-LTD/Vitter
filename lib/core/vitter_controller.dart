@@ -243,13 +243,25 @@ class VitterController extends ChangeNotifier {
         );
         _syncSafetyTimer?.cancel();
         if (pct < 100) {
-          _syncSafetyTimer = Timer(const Duration(seconds: 8), () {
+          final timeout = pct >= 30
+              ? const Duration(minutes: 3)
+              : const Duration(seconds: 12);
+          _syncSafetyTimer = Timer(timeout, () {
             if (_disposed || !_syncState.active) return;
             _syncState = const ViberSyncState(active: false, progress: 1.0);
             _reloadContacts();
             _reloadChats();
+            if (_selectedChatId != null) {
+              _reloadMessages(_selectedChatId!);
+            }
             notifyListeners();
           });
+        } else {
+          _reloadContacts();
+          _reloadChats();
+          if (_selectedChatId != null) {
+            _reloadMessages(_selectedChatId!);
+          }
         }
         break;
 

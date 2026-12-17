@@ -865,11 +865,17 @@ pub fn sync_history_handshake_json(udid: &[u8; 20]) -> String {
     format!(r#"{{"Action":"Handshake","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#)
 }
 
+/// Builds the exact `RestoreHistoryManager::cancel` JSON payload (`0x1404fc770`).
+pub fn sync_history_canceled_json(udid: &[u8; 20]) -> String {
+    let udid_hex = hex::encode(udid);
+    format!(r#"{{"Action":"Canceled","SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#)
+}
+
 /// Builds the exact `RestoreHistoryManager::onMobileHandshake` JSON `Request` payload (`0x1404fc4d0`):
 /// sent immediately after the phone echoes back `Action: "Handshake"`, triggering the approval prompt on phone.
 pub fn sync_history_request_json(udid: &[u8; 20], from_token: Option<u64>) -> String {
     let udid_hex = hex::encode(udid);
-    if let Some(tok) = from_token.filter(|&t| t > 1) {
+    if let Some(tok) = from_token.filter(|&t| t == 1 || (t >> 32) != 0) {
         format!(
             r#"{{"Action":"Request","FromToken":"{tok}","MyNotes":true,"SecondaryID":"{udid_hex}","Type":"SyncHistory"}}"#
         )
@@ -1035,12 +1041,12 @@ impl GroupChangedHeader {
     }
 }
 
-/// `CGroupChangedAckMsg` (opcode 115, `0x1411dffb0`): `GroupID(u64) + MessageToken(u64) + Flags(u32)`.
-pub fn encode_group_changed_ack(group_id: u64, message_token: u64, flags: u32) -> Vec<u8> {
+/// `CGroupChangedAckMsg` (opcode 115, `0x1411dffb0`): `GroupID(u64) + MessageToken(u64) + Flags(u16)`.
+pub fn encode_group_changed_ack(group_id: u64, message_token: u64, flags: u16) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u64(group_id);
     w.write_u64(message_token);
-    w.write_u32(flags);
+    w.write_u16(flags);
     w.into_bytes()
 }
 
@@ -1702,9 +1708,9 @@ mod tests {
         assert_eq!(v["SecondaryID"], hex::encode(udid));
         assert!(v.get("FromToken").is_none());
 
-        let inc = sync_history_request_json(&udid, Some(123456789));
+        let inc = sync_history_request_json(&udid, Some(6_314_423_432_644_938_732));
         let vi: serde_json::Value = serde_json::from_str(&inc).unwrap();
-        assert_eq!(vi["FromToken"], "123456789");
+        assert_eq!(vi["FromToken"], "6314423432644938732");
     }
 
     #[test]
@@ -1780,5 +1786,32 @@ mod tests {
         assert_eq!(decoded.groups[0].group_name, "Test Channel");
         assert_eq!(decoded.groups[1].group_id, 67890);
         assert_eq!(decoded.groups[1].group_name, "Community 2");
+    }
+
+    #[test]
+    fn sync_history_json_and_group_changed_ack_match_wire_spec() {
+        let udid = [0xABu8; 20];
+        let hex_u = "ab".repeat(20);
+        assert_eq!(
+            sync_history_handshake_json(&udid),
+            format!(r#"{{"Action":"Handshake","SecondaryID":"{hex_u}","Type":"SyncHistory"}}"#)
+        );
+        assert_eq!(
+            sync_history_canceled_json(&udid),
+            format!(r#"{{"Action":"Canceled","SecondaryID":"{hex_u}","Type":"SyncHistory"}}"#)
+        );
+        assert_eq!(
+            sync_history_request_json(&udid, None),
+            format!(r#"{{"Action":"Request","MyNotes":true,"SecondaryID":"{hex_u}","Type":"SyncHistory"}}"#)
+        );
+        assert_eq!(
+            sync_history_request_json(&udid, Some(1)),
+            format!(r#"{{"Action":"Request","FromToken":"1","MyNotes":true,"SecondaryID":"{hex_u}","Type":"SyncHistory"}}"#)
+        );
+        let ack = encode_group_changed_ack(123, 456, 7);
+        assert_eq!(ack.len(), 18);
+        assert_eq!(u64::from_le_bytes(ack[0..8].try_into().unwrap()), 123);
+        assert_eq!(u64::from_le_bytes(ack[8..16].try_into().unwrap()), 456);
+        assert_eq!(u16::from_le_bytes(ack[16..18].try_into().unwrap()), 7);
     }
 }

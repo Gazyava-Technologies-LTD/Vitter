@@ -571,6 +571,28 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn total_message_count(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn latest_message_token(&self) -> Option<u64> {
+        let tok = self
+            .conn
+            .query_row("SELECT MAX(token) FROM messages", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .ok()
+            .flatten()? as u64;
+        if tok == 1 || (tok >> 32) != 0 {
+            Some(tok)
+        } else {
+            None
+        }
+    }
+
     pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, phone_number, member_id, name, avatar_download_id FROM contacts ORDER BY name COLLATE NOCASE ASC",
