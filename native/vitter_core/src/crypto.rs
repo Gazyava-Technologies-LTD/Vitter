@@ -316,9 +316,13 @@ impl QrKeyPair {
         self.secret.to_bytes()
     }
 
-    /// Decrypts `CSecureActivationCodeReceiveMsg.encrypted_blob` (opcode 296, `sub_141178900`):
+    /// Decrypts a QR X25519 + SHA256 + HMAC-SHA256 + Salsa20 blob with an explicit 8-byte nonce:
     /// `blob = [ephemeral_pub: 32][ciphertext: N][mac: 32]`
-    pub fn decrypt_activation_blob(&self, blob: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    pub fn decrypt_with_nonce(
+        &self,
+        blob: &[u8],
+        nonce: &[u8; 8],
+    ) -> Result<Vec<u8>, CryptoError> {
         if blob.len() < 65 {
             return Err(CryptoError::TooShort(blob.len()));
         }
@@ -341,9 +345,15 @@ impl QrKeyPair {
         }
 
         let mut plain = ciphertext.to_vec();
-        let mut cipher = Salsa20::new(&sym_key.into(), QR_SALSA_NONCE_RX.into());
+        let mut cipher = Salsa20::new(&sym_key.into(), nonce.into());
         cipher.apply_keystream(&mut plain);
         Ok(plain)
+    }
+
+    /// Decrypts `CSecureActivationCodeReceiveMsg.encrypted_blob` (opcode 296, `sub_141178900`):
+    /// uses `QR_SALSA_NONCE_RX` (`"hTWZKT3E"`).
+    pub fn decrypt_activation_blob(&self, blob: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.decrypt_with_nonce(blob, QR_SALSA_NONCE_RX)
     }
 
     /// Encrypts outgoing QR payload (opcode 289) using `QR_SALSA_NONCE_TX`.

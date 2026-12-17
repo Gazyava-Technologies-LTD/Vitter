@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::crypto::{hmac_sha256, sha256, CryptoError, QrKeyPair};
+use crate::crypto::{hmac_sha256, sha256, CryptoError, QrKeyPair, QR_SALSA_NONCE_TX};
 
 /// Nonce for `CSyncDataToMyDevicesMsg (483)` / `CSyncDataFromMyOtherDeviceMsg (485)` (`0x1410c853f`).
 pub const SYNC_DATA_NONCE: u64 = 0x6461_7461; // "data"
@@ -65,7 +65,8 @@ pub fn x25519_dh(priv_raw: &[u8; 32], peer_pub: &[u8; 32]) -> [u8; 32] {
     *secret.diffie_hellman(&pub_key).as_bytes()
 }
 
-/// Decrypts the 32-byte Account Identity Private Key from `CSecureSecretSyncIndMsg (291)` (`0x141178a50`).
+/// Decrypts the 32-byte Account Identity Private Key from `CSecureSecretSyncIndMsg (291)` (`0x1411791e0`).
+/// Unlike `296` (`"hTWZKT3E"`), `291` uses Salsa20 nonce `"Ah9L2x74"` (`0x141179323`).
 /// Accepts either the raw 96-byte blob `[eph_pub(32) || ct(32) || hmac(32)]` or a `u16`/`u32`
 /// length-prefixed wrapper (e.g. 98 bytes = `u16(96) + 96B`).
 pub fn decrypt_secret_sync_291(qr_priv: &[u8; 32], raw_blob: &[u8]) -> Result<[u8; 32], E2eeError> {
@@ -77,7 +78,7 @@ pub fn decrypt_secret_sync_291(qr_priv: &[u8; 32], raw_blob: &[u8]) -> Result<[u
     ];
     for cand in candidates {
         if cand.len() >= 65 {
-            if let Ok(plain) = qr.decrypt_activation_blob(cand) {
+            if let Ok(plain) = qr.decrypt_with_nonce(cand, QR_SALSA_NONCE_TX) {
                 if plain.len() >= 32 {
                     let mut out = [0u8; 32];
                     out.copy_from_slice(&plain[..32]);
@@ -550,6 +551,19 @@ mod tests {
         assert_eq!(flags, 3);
         assert_eq!(key, [0xAAu8; 16]);
         assert_eq!(tag, [0xBBu8; 16]);
+    }
+
+    #[test]
+    fn secret_sync_291_uses_ah9l2x74_nonce() {
+        let desktop_qr = QrKeyPair::generate();
+        let account_priv = [0x5Au8; 32];
+        let blob96 = QrKeyPair::encrypt_qr_payload(&desktop_qr.public_bytes(), &account_priv);
+        assert_eq!(blob96.len(), 96);
+        let mut wire98 = Vec::with_capacity(98);
+        wire98.extend_from_slice(&96u16.to_le_bytes());
+        wire98.extend_from_slice(&blob96);
+        let recovered = decrypt_secret_sync_291(&desktop_qr.secret_bytes(), &wire98).unwrap();
+        assert_eq!(recovered, account_priv);
     }
 
     #[test]

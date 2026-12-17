@@ -691,6 +691,12 @@ async fn connect_authenticated(
             !reply.member_id.is_empty()
         ),
     );
+    if reply.login_status != 0 || reply.cid == 0 {
+        return Err(EngineError::Protocol(format!(
+            "SN login rejected: status={} cid={}",
+            reply.login_status, reply.cid
+        )));
+    }
 
     if let Ok(mut s) = shared.lock() {
         if !reply.member_id.is_empty() {
@@ -1666,6 +1672,8 @@ async fn handle_incoming_packet(
                     ),
                 );
                 if decrypted_ok {
+                    // Let SN process TX 292 before reconnecting with the newly unlocked E2EE identity key.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     return reconnect_creds;
                 }
             }
@@ -1675,7 +1683,7 @@ async fn handle_incoming_packet(
         // End2EndRecvStartSession (305) -> initialize Double Ratchet session & ACK 324 (`0x144`)
         OP_END2END_RECV_START_SESSION => {
             if let Ok(msg) = End2EndRecvStartSessionMsg::decode(body) {
-                let (status, is_own_device) = if let Ok(mut s) = shared.lock() {
+                let (status, is_own_device, detail) = if let Ok(mut s) = shared.lock() {
                     let my_mid = s.status.member_id.clone();
                     let own = my_mid.is_empty() || msg.sender_mid == my_mid;
                     if own {
@@ -1690,15 +1698,19 @@ async fn handle_incoming_packet(
                             Ok(()) => {
                                 let path = s.e2ee_path.clone();
                                 s.e2ee.save(&path);
-                                (0u32, true)
+                                (0u32, true, "ok".to_string())
                             }
-                            Err(_) => (1u32, true),
+                            Err(e) => (
+                                1u32,
+                                true,
+                                format!("err={e} pk_cnt={} mid_eq={}", s.e2ee.prekeys.len(), msg.sender_mid == my_mid),
+                            ),
                         }
                     } else {
-                        (1u32, false)
+                        (1u32, false, format!("other_mid_len={}", msg.sender_mid.len()))
                     }
                 } else {
-                    (1u32, false)
+                    (1u32, false, "lock_err".to_string())
                 };
                 let ack_seq = sn.alloc_seq();
                 let ack_ok = sn
@@ -1713,7 +1725,7 @@ async fn handle_incoming_packet(
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 305: cid={} own={} status={} -> TX 324 ok={}",
+                        "DECODE 305: cid={} own={} status={} ({detail}) -> TX 324 ok={}",
                         msg.sender_cid, is_own_device, status, ack_ok
                     ),
                 );
@@ -1724,6 +1736,8 @@ async fn handle_incoming_packet(
                         &format!("TX_POST305_483: ok={hs_ok} enc={hs_enc}"),
                     );
                 }
+            } else {
+                trace_log(shared, "DECODE 305: parse_err");
             }
             None
         }
@@ -1822,10 +1836,15 @@ async fn handle_incoming_packet(
                 .as_ref()
                 .and_then(|v| v.get("Action").and_then(|x| x.as_str()))
                 .unwrap_or("");
+            let json_keys: String = json_val
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
+                .unwrap_or_default();
             trace_log(
                 shared,
                 &format!(
-                    "DECODE 485: enc_len={} from_cid={} op={} flags={} decrypted={} type={msg_type} action={action} has_dl={}",
+                    "DECODE 485: enc_len={} from_cid={} op={} flags={} decrypted={} type={msg_type} action={action} has_dl={} keys=[{json_keys}]",
                     msg.encrypted_data.len(),
                     msg.from_cid,
                     msg.op_code,
