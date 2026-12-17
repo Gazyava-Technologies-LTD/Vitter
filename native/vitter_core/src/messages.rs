@@ -23,27 +23,38 @@ pub const OP_SECURE_LOGIN: u16 = 89;
 pub const OP_LOGIN_CHALLENGE: u16 = 90;
 pub const OP_LOGIN_RESPONSE: u16 = 91;
 pub const OP_LOGIN_DONE: u16 = 92;
+pub const OP_CREATE_GROUP: u16 = 97;
+pub const OP_CREATE_GROUP_REPLY: u16 = 98;
 pub const OP_SEND_GROUP_MSG: u16 = 99;
 pub const OP_GROUP_MESSAGE_RECEIVED: u16 = 101;
 pub const OP_SEND_GROUP_USER_IS_TYPING: u16 = 102;
 pub const OP_GROUP_USER_IS_TYPING: u16 = 103;
 pub const OP_GET_GROUP_INFO: u16 = 104;
 pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
+pub const OP_GROUP_LEAVE: u16 = 108;
 pub const OP_GROUP_CHANGED: u16 = 114;
 pub const OP_GROUP_CHANGED_ACK: u16 = 115;
 pub const OP_SYNC_GROUP: u16 = 129;
 pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
 pub const OP_GROUP_SYNCHED: u16 = 138;
 pub const OP_GROUP_SYNCHED_ACK: u16 = 131;
+pub const OP_GET_LAST_ONLINE: u16 = 158;
+pub const OP_GET_LAST_ONLINE_REPLY: u16 = 159;
 pub const OP_SYNC_CONVERSATION: u16 = 163;
+pub const OP_CONVERSATION_SYNCHED: u16 = 164;
+pub const OP_CONVERSATION_SYNCHED_ACK: u16 = 165;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
 pub const OP_RECOVER_GROUPS: u16 = 184;
 pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
+pub const OP_GROUP_ADD_MEMBERS: u16 = 204;
 pub const OP_UPDATE_PUBLIC_GROUPS: u16 = 217;
+pub const OP_UPDATE_BLOCK_LIST: u16 = 218;
+pub const OP_CHANGE_GROUP_ATTRIBUTES: u16 = 220;
 pub const OP_GET_PUBLIC_GROUP_INFO: u16 = 226;
 pub const OP_GET_PUBLIC_GROUP_INFO_REPLY: u16 = 227;
 pub const OP_SECURE_SECRET_SYNC_IND: u16 = 291;
 pub const OP_SECURE_SECRET_SYNC_ACK: u16 = 292;
+pub const OP_GROUP_REMOVE_MEMBERS: u16 = 295;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS: u16 = 301;
@@ -52,6 +63,10 @@ pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
 pub const OP_END2END_RECV_START_SESSION_ACK: u16 = 324;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
+pub const OP_DELETE_MESSAGE: u16 = 360;
+pub const OP_DELETE_MESSAGE_REPLY: u16 = 361;
+pub const OP_DELETED_MESSAGE: u16 = 362;
+pub const OP_DELETED_MESSAGE_ACK: u16 = 363;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
 pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
 pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
@@ -63,10 +78,12 @@ pub const OP_SYNC_DATA_TO_MY_DEVICES: u16 = 483;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_1: u16 = 484;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_2: u16 = 485;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_3: u16 = 486;
+pub const OP_SEND_ACTION_TO_BOT: u16 = 515;
 pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
 pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
 pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
 pub const OP_GET_PERSONAL_DETAILS_REPLY: u16 = 729;
+pub const OP_UPDATE_MUTE_GROUPS: u16 = 734;
 pub const OP_CLIENT_TOKEN_REQUEST: u16 = 834;
 pub const OP_CLIENT_TOKEN_REPLY: u16 = 835;
 
@@ -376,7 +393,61 @@ pub fn encode_activation_code_ack(token: u64) -> Vec<u8> {
 // Messaging (73, 74, 75, 76, 85, 86, 99, 101, 42, 43)
 // =========================================================================
 
+/// Extended options for `CSendMessageMsg` (73) and `CSendGroupMsg` (99).
+#[derive(Debug, Clone, Default)]
+pub struct SendMessageOptions<'a> {
+    pub media_type: u8,
+    pub download_id: &'a str,
+    pub bucket: &'a str,
+    pub msg_info: &'a str,
+    pub flags: u8,
+    pub ex_flags: u64,
+    pub lon: i32,
+    pub lat: i32,
+    pub duration: u32,
+    pub thumbnail: &'a [u8],
+    pub chat_type: u16,
+    pub replied_mid: &'a str,
+    pub mentioned_mids: &'a [String],
+    pub message_extra_data: &'a str,
+}
+
 /// `CSendMessageMsg` (opcode 73, verified 1:1 against `0x140269cf0` / `0x1411b65a0`).
+pub fn encode_send_message_with_options(
+    udid: &[u8; 20],
+    to_number: &str,
+    text: &str,
+    seq: u32,
+    opts: &SendMessageOptions<'_>,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(to_number);
+    w.write_string(text);
+    w.write_u32(seq);
+    w.write_u64(now_unix_millis());
+    w.write_i32(opts.lon);
+    w.write_i32(opts.lat);
+    w.write_u8(opts.media_type);
+    w.write_u64(0); // ObjectID
+    w.write_bytes_u16(opts.thumbnail);
+    w.write_u8(opts.flags);
+    w.write_bytes_u16(&[]); // LargeThumbnail
+    w.write_u32(opts.duration);
+    w.write_u32(0); // UploadDuration
+    w.write_string(opts.msg_info);
+    w.write_string(opts.download_id);
+    w.write_string(opts.bucket);
+    w.write_u16(opts.chat_type);
+    w.write_u32(0); // TimebombInSec
+    w.write_u64(opts.ex_flags);
+    w.write_u64(0); // ClientMediaType
+    w.write_string(""); // MediaTypeExtraData
+    w.write_string(opts.message_extra_data);
+    w.write_string(""); // BusinessInfo
+    w.into_bytes()
+}
+
 pub fn encode_send_message(
     udid: &[u8; 20],
     to_number: &str,
@@ -386,35 +457,59 @@ pub fn encode_send_message(
     download_id: &str,
     bucket: &str,
 ) -> Vec<u8> {
-    let mut w = Writer::new();
-    w.write_raw(udid);
-    w.write_string(to_number);
-    w.write_string(text);
-    w.write_u32(seq);
-    w.write_u64(now_unix_millis());
-    w.write_i32(0); // longitude
-    w.write_i32(0); // latitude
-    w.write_u8(media_type);
-    w.write_u64(0); // ObjectID
-    w.write_bytes_u16(&[]); // Thumbnail
-    w.write_u8(0); // Flags
-    w.write_bytes_u16(&[]); // LargeThumbnail
-    w.write_u32(0); // Duration
-    w.write_u32(0); // UploadDuration
-    w.write_string(""); // MsgInfo
-    w.write_string(download_id);
-    w.write_string(bucket);
-    w.write_u16(0); // ChatType
-    w.write_u32(0); // TimebombInSec
-    w.write_u64(0); // ExFlags
-    w.write_u64(0); // ClientMediaType
-    w.write_string(""); // MediaTypeExtraData
-    w.write_string(""); // MessageExtraData
-    w.write_string(""); // BusinessInfo
-    w.into_bytes()
+    encode_send_message_with_options(
+        udid,
+        to_number,
+        text,
+        seq,
+        &SendMessageOptions {
+            media_type,
+            download_id,
+            bucket,
+            ..Default::default()
+        },
+    )
 }
 
 /// `CSendGroupMsg` (opcode 99, verified 1:1 against `0x1401fb730` / `0x1411b6900`).
+pub fn encode_send_group_message_with_options(
+    udid: &[u8; 20],
+    group_id: u64,
+    seq: u32,
+    text: &str,
+    opts: &SendMessageOptions<'_>,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_string(text);
+    w.write_u64(now_unix_millis());
+    w.write_i32(opts.lon);
+    w.write_i32(opts.lat);
+    w.write_u8(opts.media_type);
+    w.write_u64(0); // ObjectID
+    w.write_bytes_u16(opts.thumbnail);
+    w.write_u8(opts.flags);
+    w.write_bytes_u16(&[]); // LargeThumbnail
+    w.write_u32(opts.duration);
+    w.write_u32(0); // UploadDuration
+    w.write_string(opts.msg_info);
+    w.write_string(opts.download_id);
+    w.write_string(opts.bucket);
+    w.write_u16(opts.chat_type);
+    w.write_u32(0); // TimebombInSec
+    w.write_u64(opts.ex_flags);
+    w.write_u64(0); // ClientMediaType
+    w.write_string(""); // MediaTypeExtraData
+    w.write_string(opts.replied_mid);
+    w.write_string_array_u16(opts.mentioned_mids);
+    w.write_string(opts.message_extra_data);
+    w.write_u64(0); // ScheduledMessageToken
+    w.write_u32(0); // CommentThreadID
+    w.into_bytes()
+}
+
 pub fn encode_send_group_message(
     udid: &[u8; 20],
     group_id: u64,
@@ -424,35 +519,18 @@ pub fn encode_send_group_message(
     download_id: &str,
     bucket: &str,
 ) -> Vec<u8> {
-    let mut w = Writer::new();
-    w.write_raw(udid);
-    w.write_u64(group_id);
-    w.write_u32(seq);
-    w.write_string(text);
-    w.write_u64(now_unix_millis());
-    w.write_i32(0); // longitude
-    w.write_i32(0); // latitude
-    w.write_u8(media_type);
-    w.write_u64(0); // ObjectID
-    w.write_bytes_u16(&[]); // Thumbnail
-    w.write_u8(0); // Flags
-    w.write_bytes_u16(&[]); // LargeThumbnail
-    w.write_u32(0); // Duration
-    w.write_u32(0); // UploadDuration
-    w.write_string(""); // MsgInfo
-    w.write_string(download_id);
-    w.write_string(bucket);
-    w.write_u16(0); // ChatType
-    w.write_u32(0); // TimebombInSec
-    w.write_u64(0); // ExFlags
-    w.write_u64(0); // ClientMediaType
-    w.write_string(""); // MediaTypeExtraData
-    w.write_string(""); // RepliedMid
-    w.write_u16(0); // MentionedMids count
-    w.write_string(""); // MessageExtraData
-    w.write_u64(0); // ScheduledMessageToken
-    w.write_u32(0); // CommentThreadID
-    w.into_bytes()
+    encode_send_group_message_with_options(
+        udid,
+        group_id,
+        seq,
+        text,
+        &SendMessageOptions {
+            media_type,
+            download_id,
+            bucket,
+            ..Default::default()
+        },
+    )
 }
 
 /// `CSendMessageReplyMsg` (opcode 74).
@@ -1927,6 +2005,293 @@ impl GetDownloadDetailsReplyMsg {
         }
         Ok(Self { seq, status, items })
     }
+}
+
+/// `CDeleteMessageMsg` (opcode 360 / `0x168`).
+pub fn encode_delete_message(
+    udid: &[u8; 20],
+    seq: u32,
+    peer_phone: &str,
+    group_id: u64,
+    message_token: u64,
+    chat_type: u16,
+    is_silent: bool,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u32(seq);
+    w.write_string(peer_phone);
+    w.write_u64(group_id);
+    w.write_u64(message_token);
+    w.write_u16(chat_type);
+    w.write_u8(if is_silent { 1 } else { 0 });
+    w.into_bytes()
+}
+
+/// `CDeleteMessageReplyMsg` (opcode 361 / `0x169`).
+#[derive(Debug, Clone)]
+pub struct DeleteMessageReplyMsg {
+    pub seq: u32,
+    pub message_token: u64,
+    pub status: u8,
+}
+
+impl DeleteMessageReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let _udid = r.read_fixed::<20>()?;
+        let seq = r.read_u32()?;
+        let message_token = r.read_u64_or_default();
+        let status = r.read_u8_or_default();
+        Ok(Self {
+            seq,
+            message_token,
+            status,
+        })
+    }
+}
+
+/// `CDeletedMessageMsg` (opcode 362 / `0x16a`).
+#[derive(Debug, Clone)]
+pub struct DeletedMessageMsg {
+    pub message_token: u64,
+    pub group_id: u64,
+}
+
+impl DeletedMessageMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let _udid = r.read_fixed::<20>()?;
+        let message_token = r.read_u64()?;
+        let group_id = r.read_u64_or_default();
+        Ok(Self {
+            message_token,
+            group_id,
+        })
+    }
+}
+
+/// `CDeletedMessageAckMsg` (opcode 363 / `0x16b`).
+pub fn encode_deleted_message_ack(udid: &[u8; 20], message_token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(message_token);
+    w.into_bytes()
+}
+
+/// `CConversationSynchedMsg` (opcode 164) — incoming read-receipt sync.
+#[derive(Debug, Clone)]
+pub struct ConversationSynchedMsg {
+    pub peer_number: String,
+    pub last_message_token: u64,
+}
+
+impl ConversationSynchedMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let _udid = r.read_fixed::<20>()?;
+        let peer_number = r.read_string_or_default();
+        let last_message_token = r.read_u64_or_default();
+        Ok(Self {
+            peer_number,
+            last_message_token,
+        })
+    }
+}
+
+/// `CGetLastOnlineMsg` (opcode 158 / `0x9e`).
+pub fn encode_get_last_online(udid: &[u8; 20], phones: &[String], seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string_array_u16(phones);
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+pub struct LastOnlineEntry {
+    pub phone: String,
+    pub is_online: bool,
+    pub last_online_ms: i64,
+}
+
+/// `CGetLastOnlineReplyMsg` (opcode 159 / `0x9f`).
+#[derive(Debug, Clone)]
+pub struct GetLastOnlineReplyMsg {
+    pub entries: Vec<LastOnlineEntry>,
+    pub seq: u32,
+    pub status: u8,
+}
+
+impl GetLastOnlineReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let _udid = r.read_fixed::<20>()?;
+        let count = r.read_u16_or_default() as usize;
+        let mut entries = Vec::with_capacity(count.min(256));
+        for _ in 0..count.min(256) {
+            if r.is_eof() {
+                break;
+            }
+            let phone = r.read_string_or_default();
+            let is_online = r.read_u8_or_default() != 0;
+            let raw_ts = r.read_u64_or_default();
+            let last_online_ms = if raw_ts > 100_000_000_000 {
+                raw_ts as i64
+            } else {
+                (raw_ts.saturating_mul(1000)) as i64
+            };
+            if !phone.is_empty() {
+                entries.push(LastOnlineEntry {
+                    phone,
+                    is_online,
+                    last_online_ms,
+                });
+            }
+        }
+        let seq = r.read_u32_or_default();
+        let status = r.read_u8_or_default();
+        Ok(Self {
+            entries,
+            seq,
+            status,
+        })
+    }
+}
+
+/// `CUpdateMuteGroupsMsg` (opcode 734 / `0x2de`).
+pub fn encode_update_mute_groups(seq: u32, muted_group_ids: &[u64]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u32(seq);
+    w.write_u64_array_u16(muted_group_ids);
+    w.into_bytes()
+}
+
+/// `CCreateGroupMsg` (opcode 97 / `0x61`).
+pub fn encode_create_group(udid: &[u8; 20], name: &str, members: &[String], seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(name);
+    w.write_string_array_u16(members);
+    w.write_u32(seq);
+    w.write_u8(1); // GroupType = regular group
+    w.into_bytes()
+}
+
+/// `CCreateGroupReplyMsg` (opcode 98 / `0x62`).
+#[derive(Debug, Clone)]
+pub struct CreateGroupReplyMsg {
+    pub group_id: u64,
+    pub seq: u32,
+    pub status: u8,
+}
+
+impl CreateGroupReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let _udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64_or_default();
+        let seq = r.read_u32_or_default();
+        let status = r.read_u8_or_default();
+        Ok(Self {
+            group_id,
+            seq,
+            status,
+        })
+    }
+}
+
+/// `CGroupAddMembersMsg` (opcode 204 / `0xcc`).
+pub fn encode_group_add_members(
+    udid: &[u8; 20],
+    group_id: u64,
+    seq: u32,
+    phones: &[String],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_u16(phones.len().min(u16::MAX as usize) as u16);
+    for p in phones.iter().take(u16::MAX as usize) {
+        w.write_string(p);
+        w.write_u32(1); // member role
+    }
+    w.write_u16(0); // ChatType
+    w.into_bytes()
+}
+
+/// `CGroupRemoveMembersMsg` (opcode 295 / `0x127`).
+pub fn encode_group_remove_members(
+    udid: &[u8; 20],
+    group_id: u64,
+    seq: u32,
+    phones: &[String],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_string_array_u16(phones);
+    w.into_bytes()
+}
+
+/// `CGroupLeaveMsg` (opcode 108 / `0x6c`).
+pub fn encode_group_leave(udid: &[u8; 20], group_id: u64, seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_u8(0); // isSilent
+    w.into_bytes()
+}
+
+/// `CChangeGroupAttributesMsg` (opcode 220 / `0xdc`) — rename group.
+pub fn encode_change_group_name(
+    udid: &[u8; 20],
+    group_id: u64,
+    new_name: &str,
+    seq: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_string(new_name);
+    w.write_string(""); // GroupUri
+    w.write_string(""); // IconDownloadID
+    w.write_string(""); // BackgroundDownloadID
+    w.write_string(""); // TagLine
+    w.write_u16(0); // Tags
+    w.write_i32(0); // lon
+    w.write_i32(0); // lat
+    w.write_string(""); // Country
+    w.write_u32(1); // flags: name changed
+    w.into_bytes()
+}
+
+/// `CUpdateBlockListMsg` (opcode 218 / `0xda`).
+pub fn encode_update_block_list(udid: &[u8; 20], seq: u32, blocked_numbers: &[String]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u32(seq);
+    w.write_string_array_u16(blocked_numbers);
+    w.write_u16(blocked_numbers.len().min(u16::MAX as usize) as u16);
+    for num in blocked_numbers.iter().take(u16::MAX as usize) {
+        w.write_string(num);
+        w.write_u8(1);
+    }
+    w.into_bytes()
+}
+
+/// `CSendActionToBotMsg` (opcode 515 / `0x203`).
+pub fn encode_send_action_to_bot(pa_id: &str, seq: u32, msg_info: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_string(pa_id);
+    w.write_u32(0); // Flags
+    w.write_u32(seq);
+    w.write_string(msg_info);
+    w.into_bytes()
 }
 
 #[cfg(test)]

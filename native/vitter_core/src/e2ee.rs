@@ -207,6 +207,20 @@ pub fn decrypt_viber_file(
     decrypt_viber_payload(key, ciphertext, tag, FILE_CRYPTO_NONCE)
 }
 
+/// Encrypts a file for Viber CDN upload (`FILE_CRYPTO_NONCE`) and returns
+/// `(ciphertext, key, tag, enc_params_hex)` where `enc_params_hex` is the 34-byte
+/// `key[16] || tag[16] || flags(1u16_le)` hex representation.
+pub fn encrypt_viber_file(plaintext: &[u8]) -> (Vec<u8>, [u8; 16], [u8; 16], String) {
+    let mut key = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut key);
+    let (ct, tag) = encrypt_viber_payload(&key, plaintext, FILE_CRYPTO_NONCE);
+    let mut ep = Vec::with_capacity(34);
+    ep.extend_from_slice(&key);
+    ep.extend_from_slice(&tag);
+    ep.extend_from_slice(&1u16.to_le_bytes());
+    (ct, key, tag, hex::encode(ep))
+}
+
 /// Per-device Double Ratchet session (`Viber.exe` `0x141318270` / `0x1413185d0` / `0x141318840`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RatchetSession {

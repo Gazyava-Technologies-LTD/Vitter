@@ -381,6 +381,185 @@ impl WebApiClient {
         }
         Err(WebApiError::Xml(errors.join(" | ")))
     }
+
+    /// Uploads encrypted media bytes to Viber CDN (`media.cdn.viber.com` / `media.viber.com/share/upload`)
+    /// and returns the resulting `download_id` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_viber_media(
+        &self,
+        ciphertext: &[u8],
+        udid_hex: &str,
+        phone_number: &str,
+        system_type: u16,
+        seq: u32,
+        media_type: u8,
+        ext: &str,
+    ) -> Result<String, WebApiError> {
+        let trace_seq = seq.max(1) as u64;
+        let xuat = format!(
+            "{:x}",
+            0x8000_0000_0000_0000u64 | (trace_seq << 32) | trace_seq
+        );
+        let sdcc = infer_numeric_country_code(phone_number);
+        let (path, fltp) = match media_type {
+            1 | 6 => ("share_file", if ext.is_empty() { "jpg" } else { ext }),
+            3 | 14 => ("share_file", if ext.is_empty() { "mp4" } else { ext }),
+            2 => ("audio_file", if ext.is_empty() { "m4a" } else { ext }),
+            _ => ("generic_file", if ext.is_empty() { "bin" } else { ext }),
+        };
+        let flsz = ciphertext.len().to_string();
+        let mut params: Vec<(&str, String)> = vec![
+            ("flsz", flsz),
+            ("fltp", fltp.to_string()),
+            ("rqvr", "1".to_string()),
+            ("sdcc", sdcc),
+            ("styp", system_type.to_string()),
+            ("udid", udid_hex.to_string()),
+            ("vcpv", PROTOCOL_VERSION.to_string()),
+        ];
+        if path == "generic_file" {
+            params.push(("ispg", "false".to_string()));
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let qs = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let candidates = [
+            format!("https://media.cdn.viber.com/media/{path}?{qs}&xuat={xuat}&xuav={VIBER_MEDIA_XUAV}"),
+            format!("https://media.viber.com/share/upload?{qs}"),
+        ];
+
+        let mut errs = Vec::new();
+        for (idx, url) in candidates.iter().enumerate() {
+            match self
+                .http
+                .post(url)
+                .header("Content-Type", "application/octet-stream")
+                .body(ciphertext.to_vec())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let hdr_dlid = resp
+                        .headers()
+                        .get("x-viber-dlid")
+                        .or_else(|| resp.headers().get("dlid"))
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let text = resp.text().await.unwrap_or_default();
+                    if let Some(id) = hdr_dlid {
+                        return Ok(id);
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(id) = v
+                            .get("dlid")
+                            .or_else(|| v.get("download_id"))
+                            .or_else(|| v.get("DownloadID"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Ok(id.to_string());
+                        }
+                    }
+                    if let Some(id) = extract_html_tag(&text, "DownloadID")
+                        .or_else(|| extract_html_tag(&text, "dlid"))
+                    {
+                        if !id.is_empty() {
+                            return Ok(id);
+                        }
+                    }
+                    errs.push(format!("u{idx}: 200 without dlid"));
+                }
+                Ok(resp) => errs.push(format!("u{idx}: HTTP {}", resp.status().as_u16())),
+                Err(e) => errs.push(format!("u{idx}: {e}")),
+            }
+        }
+        Err(WebApiError::Xml(format!(
+            "media upload failed ({})",
+            errs.join(", ")
+        )))
+    }
+
+    /// Fetches OpenGraph / `<title>` metadata for link previews (`MsgInfo`).
+    pub async fn fetch_link_preview(&self, url: &str) -> Option<(String, String, String)> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return None;
+        }
+        let resp = self
+            .http
+            .get(url)
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.text().await.ok()?;
+        let head: String = body.chars().take(32_768).collect();
+        let title = extract_meta_content(&head, "og:title")
+            .or_else(|| extract_html_tag(&head, "title"))
+            .unwrap_or_default();
+        let desc = extract_meta_content(&head, "og:description")
+            .or_else(|| extract_meta_content(&head, "description"))
+            .unwrap_or_default();
+        let image = extract_meta_content(&head, "og:image").unwrap_or_default();
+        if title.is_empty() && desc.is_empty() {
+            None
+        } else {
+            Some((title, desc, image))
+        }
+    }
+}
+
+fn extract_html_tag(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let start = lower.find(&open)?;
+    let gt = lower[start..].find('>')? + start + 1;
+    let close = format!("</{tag}>");
+    let end = lower[gt..].find(&close)? + gt;
+    let text = html[gt..end].trim().replace('\n', " ").replace('\r', "");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(200).collect())
+    }
+}
+
+fn extract_meta_content(html: &str, name_or_prop: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let needle = name_or_prop.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(m) = lower[pos..].find("<meta") {
+        let start = pos + m;
+        let end = lower[start..].find('>')? + start + 1;
+        let tag_l = &lower[start..end];
+        if tag_l.contains(&needle) {
+            let tag_orig = &html[start..end];
+            if let Some(cidx) = tag_l.find("content=") {
+                let after = &tag_orig[cidx + 8..];
+                let quote = after.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let rest = &after[1..];
+                    if let Some(qend) = rest.find(quote) {
+                        let val = rest[..qend].trim();
+                        if !val.is_empty() {
+                            return Some(val.chars().take(300).collect());
+                        }
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    None
 }
 
 /// Extracts numeric IDD country code for Viber's `sdcc` query param (`0x1404a6750`).

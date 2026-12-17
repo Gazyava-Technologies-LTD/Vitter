@@ -370,6 +370,161 @@ pub unsafe extern "C" fn vitter_set_chat_pinned(chat_id: *const c_char, pinned: 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn vitter_command(
+    action: *const c_char,
+    payload_json: *const c_char,
+) -> c_int {
+    let act = cstr_to_string(action);
+    let raw = cstr_to_string(payload_json);
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return -1,
+    };
+    let Some(eng) = guard.as_ref() else {
+        return -2;
+    };
+    let str_field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let u64_field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(0)
+    };
+    let bool_field = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let str_vec_field = |k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    match act.as_str() {
+        "send_rich_message" => {
+            let cid = str_field("chat_id");
+            if cid.is_empty() {
+                return -3;
+            }
+            eng.send_rich_message(cid, raw);
+            0
+        }
+        "edit_message" => {
+            eng.edit_message(str_field("chat_id"), u64_field("token"), str_field("text"));
+            0
+        }
+        "delete_message" => {
+            eng.delete_message(
+                str_field("chat_id"),
+                u64_field("token"),
+                bool_field("for_everyone"),
+            );
+            0
+        }
+        "forward_message" => {
+            eng.forward_message(u64_field("from_token"), str_field("target_chat_id"));
+            0
+        }
+        "toggle_reaction" => {
+            eng.toggle_reaction(u64_field("token"), str_field("emoji"));
+            0
+        }
+        "pin_message" => {
+            eng.pin_message(str_field("chat_id"), u64_field("token"), bool_field("pinned"));
+            0
+        }
+        "toggle_note_checked" => {
+            eng.toggle_note_checked(u64_field("token"));
+            0
+        }
+        "vote_poll" => {
+            eng.vote_poll(u64_field("token"), u64_field("option_index") as usize);
+            0
+        }
+        "send_bot_action" => {
+            eng.send_bot_action(str_field("chat_id"), str_field("payload"));
+            0
+        }
+        "request_last_online" => {
+            eng.request_last_online(str_vec_field("phones"));
+            0
+        }
+        "create_group" => {
+            eng.create_group(str_field("name"), str_vec_field("members"));
+            0
+        }
+        "group_add_members" => {
+            eng.group_add_members(u64_field("group_id"), str_vec_field("members"));
+            0
+        }
+        "group_remove_members" => {
+            eng.group_remove_members(u64_field("group_id"), str_vec_field("members"));
+            0
+        }
+        "group_leave" => {
+            eng.group_leave(u64_field("group_id"));
+            0
+        }
+        "group_rename" => {
+            eng.group_rename(u64_field("group_id"), str_field("name"));
+            0
+        }
+        "set_chat_archived" => {
+            eng.set_chat_archived(&str_field("chat_id"), bool_field("archived"));
+            0
+        }
+        "clear_chat_history" => {
+            eng.clear_chat_history(&str_field("chat_id"));
+            0
+        }
+        "delete_chat" => {
+            eng.delete_chat(&str_field("chat_id"));
+            0
+        }
+        "add_contact" => {
+            eng.add_contact(str_field("phone"), str_field("name"));
+            0
+        }
+        "rename_contact" => {
+            eng.rename_contact(&str_field("id"), &str_field("name"));
+            0
+        }
+        "set_contact_blocked" => {
+            eng.set_contact_blocked(str_field("id"), bool_field("blocked"));
+            0
+        }
+        _ => -4,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vitter_query(
+    action: *const c_char,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    let act = cstr_to_string(action);
+    let raw = cstr_to_string(payload_json);
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let guard = match engine_slot().lock() {
+        Ok(g) => g,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let Some(eng) = guard.as_ref() else {
+        return to_c_json(&Vec::<()>::new());
+    };
+    match act.as_str() {
+        "search_all_messages" => {
+            let q = v.get("query").and_then(|x| x.as_str()).unwrap_or("");
+            let limit = v.get("limit").and_then(|x| x.as_i64()).unwrap_or(100);
+            to_c_json(&eng.search_all_messages(q, limit.clamp(1, 200)))
+        }
+        _ => to_c_json(&Vec::<()>::new()),
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn vitter_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         let _ = CString::from_raw(ptr);

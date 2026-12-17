@@ -26,7 +26,7 @@ pub struct AccountState {
     pub activated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContactRecord {
     pub id: String,
     pub phone_number: String,
@@ -35,9 +35,11 @@ pub struct ContactRecord {
     pub avatar_download_id: String,
     #[serde(default)]
     pub avatar_local_path: String,
+    #[serde(default)]
+    pub is_blocked: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatRecord {
     pub id: String,
     pub is_group: bool,
@@ -56,9 +58,13 @@ pub struct ChatRecord {
     /// 0 = direct, 1 = group, 2 = community/channel, 3 = business/public account, 4 = my notes
     #[serde(default)]
     pub chat_type: u8,
+    #[serde(default)]
+    pub pinned_message_token: u64,
+    #[serde(default)]
+    pub is_archived: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParticipantRecord {
     pub chat_id: String,
     pub member_id: String,
@@ -70,7 +76,7 @@ pub struct ParticipantRecord {
     pub avatar_local_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MessageRecord {
     pub token: u64,
     pub seq: u32,
@@ -97,6 +103,14 @@ pub struct MessageRecord {
     pub lon: i32,
     #[serde(default)]
     pub duration: u32,
+    #[serde(default)]
+    pub is_edited: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub reactions: String,
+    #[serde(default)]
+    pub note_checked: bool,
 }
 
 pub struct Storage {
@@ -215,6 +229,34 @@ impl Storage {
         );
         let _ = conn.execute(
             "ALTER TABLE contacts ADD COLUMN avatar_local_path TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE contacts ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE chats ADD COLUMN pinned_message_token INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN note_checked INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let storage = Self { conn };
@@ -777,7 +819,9 @@ impl Storage {
                    c.last_message_text, c.last_message_sender, c.last_message_time,
                    c.unread_count, c.is_muted, c.is_pinned,
                    MAX(c.member_count, (SELECT COUNT(*) FROM participants p WHERE p.chat_id = c.id)),
-                   c.chat_type
+                   c.chat_type,
+                   c.pinned_message_token,
+                   c.is_archived
             FROM chats c
             ORDER BY CASE WHEN c.chat_type = 4 THEN 1 ELSE 0 END DESC, c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
             "#,
@@ -799,6 +843,8 @@ impl Storage {
                 is_pinned: r.get::<_, i64>(12)? != 0,
                 member_count: r.get(13)?,
                 chat_type: r.get::<_, i64>(14)? as u8,
+                pinned_message_token: r.get::<_, i64>(15)? as u64,
+                is_archived: r.get::<_, i64>(16)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -806,6 +852,34 @@ impl Storage {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+        Ok(MessageRecord {
+            token: r.get::<_, i64>(0)? as u64,
+            seq: r.get::<_, i64>(1)? as u32,
+            chat_id: r.get(2)?,
+            sender_id: r.get(3)?,
+            sender_name: r.get(4)?,
+            body: r.get(5)?,
+            media_type: r.get::<_, i64>(6)? as u8,
+            download_id: r.get(7)?,
+            bucket: r.get(8)?,
+            local_path: r.get(9)?,
+            timestamp: r.get(10)?,
+            is_outgoing: r.get::<_, i64>(11)? != 0,
+            status: r.get::<_, i64>(12)? as u8,
+            thumb_path: r.get(13)?,
+            enc_params_hex: r.get(14)?,
+            msg_info: r.get(15)?,
+            lat: r.get::<_, i64>(16)? as i32,
+            lon: r.get::<_, i64>(17)? as i32,
+            duration: r.get::<_, i64>(18)? as u32,
+            is_edited: r.get::<_, i64>(19).unwrap_or(0) != 0,
+            is_pinned: r.get::<_, i64>(20).unwrap_or(0) != 0,
+            reactions: r.get::<_, String>(21).unwrap_or_default(),
+            note_checked: r.get::<_, i64>(22).unwrap_or(0) != 0,
+        })
     }
 
     pub fn list_messages(
@@ -819,7 +893,8 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration,
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
                 FROM messages m
                 WHERE m.chat_id = ?1 AND m.timestamp < ?2
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -831,7 +906,8 @@ impl Storage {
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
-                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration,
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
                 FROM messages m
                 WHERE m.chat_id = ?1
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -840,38 +916,14 @@ impl Storage {
             )?
         };
 
-        let mapper = |r: &rusqlite::Row<'_>| {
-            Ok(MessageRecord {
-                token: r.get::<_, i64>(0)? as u64,
-                seq: r.get::<_, i64>(1)? as u32,
-                chat_id: r.get(2)?,
-                sender_id: r.get(3)?,
-                sender_name: r.get(4)?,
-                body: r.get(5)?,
-                media_type: r.get::<_, i64>(6)? as u8,
-                download_id: r.get(7)?,
-                bucket: r.get(8)?,
-                local_path: r.get(9)?,
-                timestamp: r.get(10)?,
-                is_outgoing: r.get::<_, i64>(11)? != 0,
-                status: r.get::<_, i64>(12)? as u8,
-                thumb_path: r.get(13)?,
-                enc_params_hex: r.get(14)?,
-                msg_info: r.get(15)?,
-                lat: r.get::<_, i64>(16)? as i32,
-                lon: r.get::<_, i64>(17)? as i32,
-                duration: r.get::<_, i64>(18)? as u32,
-            })
-        };
-
         let mut out = Vec::new();
         if let Some(before) = before_timestamp {
-            let rows = stmt.query_map(params![chat_id, before, limit], mapper)?;
+            let rows = stmt.query_map(params![chat_id, before, limit], Self::map_message_row)?;
             for row in rows {
                 out.push(row?);
             }
         } else {
-            let rows = stmt.query_map(params![chat_id, limit], mapper)?;
+            let rows = stmt.query_map(params![chat_id, limit], Self::map_message_row)?;
             for row in rows {
                 out.push(row?);
             }
@@ -898,7 +950,8 @@ impl Storage {
             SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
                    m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                    m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
-                   m.msg_info, m.lat, m.lon, m.duration
+                   m.msg_info, m.lat, m.lon, m.duration,
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
             FROM messages m
             WHERE m.chat_id = ?1 AND {filter_sql}
             ORDER BY m.timestamp DESC, m.token DESC
@@ -906,29 +959,7 @@ impl Storage {
             "#
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![chat_id, limit.clamp(1, 200)], |r| {
-            Ok(MessageRecord {
-                token: r.get::<_, i64>(0)? as u64,
-                seq: r.get::<_, i64>(1)? as u32,
-                chat_id: r.get(2)?,
-                sender_id: r.get(3)?,
-                sender_name: r.get(4)?,
-                body: r.get(5)?,
-                media_type: r.get::<_, i64>(6)? as u8,
-                download_id: r.get(7)?,
-                bucket: r.get(8)?,
-                local_path: r.get(9)?,
-                timestamp: r.get(10)?,
-                is_outgoing: r.get::<_, i64>(11)? != 0,
-                status: r.get::<_, i64>(12)? as u8,
-                thumb_path: r.get(13)?,
-                enc_params_hex: r.get(14)?,
-                msg_info: r.get(15)?,
-                lat: r.get::<_, i64>(16)? as i32,
-                lon: r.get::<_, i64>(17)? as i32,
-                duration: r.get::<_, i64>(18)? as u32,
-            })
-        })?;
+        let rows = stmt.query_map(params![chat_id, limit.clamp(1, 200)], Self::map_message_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -953,42 +984,398 @@ impl Storage {
             SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
                    m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                    m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
-                   m.msg_info, m.lat, m.lon, m.duration
+                   m.msg_info, m.lat, m.lon, m.duration,
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
             FROM messages m
             WHERE m.chat_id = ?1 AND (m.body LIKE ?2 OR m.msg_info LIKE ?2)
             ORDER BY m.timestamp DESC, m.token DESC
             LIMIT ?3
             "#,
         )?;
-        let rows = stmt.query_map(params![chat_id, like, limit.clamp(1, 200)], |r| {
-            Ok(MessageRecord {
-                token: r.get::<_, i64>(0)? as u64,
-                seq: r.get::<_, i64>(1)? as u32,
-                chat_id: r.get(2)?,
-                sender_id: r.get(3)?,
-                sender_name: r.get(4)?,
-                body: r.get(5)?,
-                media_type: r.get::<_, i64>(6)? as u8,
-                download_id: r.get(7)?,
-                bucket: r.get(8)?,
-                local_path: r.get(9)?,
-                timestamp: r.get(10)?,
-                is_outgoing: r.get::<_, i64>(11)? != 0,
-                status: r.get::<_, i64>(12)? as u8,
-                thumb_path: r.get(13)?,
-                enc_params_hex: r.get(14)?,
-                msg_info: r.get(15)?,
-                lat: r.get::<_, i64>(16)? as i32,
-                lon: r.get::<_, i64>(17)? as i32,
-                duration: r.get::<_, i64>(18)? as u32,
-            })
-        })?;
+        let rows = stmt.query_map(params![chat_id, like, limit.clamp(1, 200)], Self::map_message_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Searches messages across ALL chats.
+    pub fn search_all_messages(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let like = format!("%{q}%");
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
+                   m.body, m.media_type, m.download_id, m.bucket, m.local_path,
+                   m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
+                   m.msg_info, m.lat, m.lon, m.duration,
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
+            FROM messages m
+            WHERE m.body LIKE ?1 OR m.msg_info LIKE ?1
+            ORDER BY m.timestamp DESC, m.token DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![like, limit.clamp(1, 200)], Self::map_message_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message_by_token(&self, token: u64) -> Option<MessageRecord> {
+        self.conn
+            .query_row(
+                r#"
+                SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path,
+                       m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
+                       m.msg_info, m.lat, m.lon, m.duration,
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                FROM messages m
+                WHERE m.token = ?1
+                LIMIT 1
+                "#,
+                params![token as i64],
+                Self::map_message_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn find_chat_id_by_message_token(&self, token: u64) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT chat_id FROM messages WHERE token = ?1 LIMIT 1",
+                params![token as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn get_last_message_token(&self, chat_id: &str) -> Option<u64> {
+        self.conn
+            .query_row(
+                "SELECT token FROM messages WHERE chat_id = ?1 ORDER BY timestamp DESC, token DESC LIMIT 1",
+                params![chat_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v as u64)
+    }
+
+    pub fn mark_chat_messages_seen(
+        &self,
+        chat_id: &str,
+        up_to_token: u64,
+    ) -> Result<(), StorageError> {
+        if up_to_token > 0 {
+            self.conn.execute(
+                "UPDATE messages SET status = 3 WHERE chat_id = ?1 AND is_outgoing = 1 AND status < 3 AND token <= ?2",
+                params![chat_id, up_to_token as i64],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE messages SET status = 3 WHERE chat_id = ?1 AND is_outgoing = 1 AND status < 3",
+                params![chat_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn refresh_chat_last_message(&self, chat_id: &str) -> Result<(), StorageError> {
+        let latest = self
+            .conn
+            .query_row(
+                "SELECT body, media_type, sender_name, timestamp FROM messages WHERE chat_id = ?1 ORDER BY timestamp DESC, token DESC LIMIT 1",
+                params![chat_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u8,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((body, mt, sender, ts)) = latest {
+            let preview = if !body.is_empty() {
+                body
+            } else {
+                media_preview_label(mt).to_string()
+            };
+            self.conn.execute(
+                "UPDATE chats SET last_message_text = ?2, last_message_sender = ?3, last_message_time = ?4 WHERE id = ?1",
+                params![chat_id, preview, sender, ts],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE chats SET last_message_text = '', last_message_sender = '', last_message_time = 0 WHERE id = ?1",
+                params![chat_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn edit_message(&self, token: u64, new_body: &str) -> Result<Option<String>, StorageError> {
+        let chat_id = self.find_chat_id_by_message_token(token);
+        if let Some(ref cid) = chat_id {
+            self.conn.execute(
+                "UPDATE messages SET body = ?2, is_edited = 1 WHERE token = ?1",
+                params![token as i64, new_body],
+            )?;
+            let _ = self.refresh_chat_last_message(cid);
+        }
+        Ok(chat_id)
+    }
+
+    pub fn delete_message(&self, token: u64) -> Result<Option<String>, StorageError> {
+        let chat_id = self.find_chat_id_by_message_token(token);
+        if let Some(ref cid) = chat_id {
+            self.conn.execute("DELETE FROM messages WHERE token = ?1", params![token as i64])?;
+            let _ = self.conn.execute(
+                "UPDATE chats SET pinned_message_token = 0 WHERE id = ?1 AND pinned_message_token = ?2",
+                params![cid, token as i64],
+            );
+            let _ = self.refresh_chat_last_message(cid);
+        }
+        Ok(chat_id)
+    }
+
+    pub fn toggle_message_reaction(
+        &self,
+        token: u64,
+        emoji: &str,
+        actor: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let Some(msg) = self.get_message_by_token(token) else {
+            return Ok(None);
+        };
+        let mut map: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(&msg.reactions).unwrap_or_default();
+        let entry = map.entry(emoji.to_string()).or_default();
+        if let Some(pos) = entry.iter().position(|x| x == actor) {
+            entry.remove(pos);
+        } else {
+            entry.push(actor.to_string());
+        }
+        map.retain(|_, v| !v.is_empty());
+        let json = if map.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&map).unwrap_or_default()
+        };
+        self.conn.execute(
+            "UPDATE messages SET reactions = ?2 WHERE token = ?1",
+            params![token as i64, json],
+        )?;
+        Ok(Some(msg.chat_id))
+    }
+
+    pub fn set_message_pinned(
+        &self,
+        chat_id: &str,
+        token: u64,
+        pinned: bool,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET is_pinned = 0 WHERE chat_id = ?1",
+            params![chat_id],
+        )?;
+        if pinned && token > 0 {
+            self.conn.execute(
+                "UPDATE messages SET is_pinned = 1 WHERE token = ?1",
+                params![token as i64],
+            )?;
+            self.conn.execute(
+                "UPDATE chats SET pinned_message_token = ?2 WHERE id = ?1",
+                params![chat_id, token as i64],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE chats SET pinned_message_token = 0 WHERE id = ?1",
+                params![chat_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_note_checked(&self, token: u64) -> Result<Option<String>, StorageError> {
+        let Some(msg) = self.get_message_by_token(token) else {
+            return Ok(None);
+        };
+        let next = if msg.note_checked { 0 } else { 1 };
+        self.conn.execute(
+            "UPDATE messages SET note_checked = ?2 WHERE token = ?1",
+            params![token as i64, next],
+        )?;
+        Ok(Some(msg.chat_id))
+    }
+
+    pub fn vote_poll(
+        &self,
+        token: u64,
+        option_index: usize,
+        voter: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let Some(msg) = self.get_message_by_token(token) else {
+            return Ok(None);
+        };
+        let mut v: serde_json::Value =
+            serde_json::from_str(&msg.msg_info).unwrap_or_else(|_| serde_json::json!({}));
+        let poll_obj = if v.get("poll").and_then(|x| x.as_object()).is_some() {
+            v.get_mut("poll").unwrap()
+        } else {
+            &mut v
+        };
+        let options_key = if poll_obj.get("options").and_then(|x| x.as_array()).is_some() {
+            "options"
+        } else if poll_obj.get("Options").and_then(|x| x.as_array()).is_some() {
+            "Options"
+        } else {
+            return Ok(Some(msg.chat_id));
+        };
+        if let Some(arr) = poll_obj.get_mut(options_key).and_then(|x| x.as_array_mut()) {
+            if option_index < arr.len() {
+                // Toggle voter in `voters` list on the chosen option
+                for (idx, item) in arr.iter_mut().enumerate() {
+                    if let Some(obj) = item.as_object_mut() {
+                        let voters = obj
+                            .entry("voters".to_string())
+                            .or_insert_with(|| serde_json::json!([]));
+                        if let Some(va) = voters.as_array_mut() {
+                            if idx == option_index {
+                                if let Some(pos) = va.iter().position(|x| x.as_str() == Some(voter)) {
+                                    va.remove(pos);
+                                } else {
+                                    va.push(serde_json::Value::String(voter.to_string()));
+                                }
+                            } else if let Some(pos) = va.iter().position(|x| x.as_str() == Some(voter)) {
+                                va.remove(pos);
+                            }
+                            let count = va.len() as i64;
+                            obj.insert("votes".to_string(), serde_json::json!(count));
+                            obj.insert("count".to_string(), serde_json::json!(count));
+                        }
+                    }
+                }
+            }
+        }
+        let updated = serde_json::to_string(&v).unwrap_or(msg.msg_info);
+        self.conn.execute(
+            "UPDATE messages SET msg_info = ?2 WHERE token = ?1",
+            params![token as i64, updated],
+        )?;
+        Ok(Some(msg.chat_id))
+    }
+
+    pub fn list_muted_group_ids(&self) -> Vec<u64> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT group_id FROM chats WHERE is_group = 1 AND is_muted = 1 AND group_id > 0")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, i64>(0))
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).map(|v| v as u64).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn list_blocked_numbers(&self) -> Vec<String> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT COALESCE(NULLIF(phone_number, ''), id) FROM contacts WHERE is_blocked = 1")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_chat_history(&self, chat_id: &str) -> Result<(), StorageError> {
+        self.conn.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id])?;
+        self.conn.execute(
+            "UPDATE chats SET last_message_text = '', last_message_sender = '', unread_count = 0, pinned_message_token = 0 WHERE id = ?1",
+            params![chat_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chat(&self, chat_id: &str) -> Result<(), StorageError> {
+        self.conn.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id])?;
+        self.conn.execute("DELETE FROM participants WHERE chat_id = ?1", params![chat_id])?;
+        self.conn.execute("DELETE FROM chats WHERE id = ?1", params![chat_id])?;
+        Ok(())
+    }
+
+    pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET is_archived = ?2 WHERE id = ?1",
+            params![chat_id, if archived { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_chat(&self, chat_id: &str, new_name: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET name = ?2 WHERE id = ?1",
+            params![chat_id, new_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_participant(&self, chat_id: &str, member_id_or_phone: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM participants WHERE chat_id = ?1 AND (member_id = ?2 OR phone_number = ?2)",
+            params![chat_id, member_id_or_phone],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_contact(&self, id_or_phone: &str, new_name: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE contacts SET name = ?2 WHERE id = ?1 OR phone_number = ?1 OR member_id = ?1",
+            params![id_or_phone, new_name],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET name = ?2 WHERE is_group = 0 AND (peer_number = ?1 OR id = 'peer:' || ?1)",
+            params![id_or_phone, new_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_contact_blocked(&self, id_or_phone: &str, blocked: bool) -> Result<(), StorageError> {
+        let flag = if blocked { 1 } else { 0 };
+        let updated = self.conn.execute(
+            "UPDATE contacts SET is_blocked = ?2 WHERE id = ?1 OR phone_number = ?1 OR member_id = ?1",
+            params![id_or_phone, flag],
+        )?;
+        if updated == 0 && !id_or_phone.is_empty() {
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO contacts (id, phone_number, member_id, name, avatar_download_id, is_blocked) VALUES (?1, ?1, '', '', '', ?2)",
+                params![id_or_phone, flag],
+            );
+        }
+        Ok(())
     }
 
     pub fn list_participants(&self, chat_id: &str) -> Result<Vec<ParticipantRecord>, StorageError> {
@@ -1048,7 +1435,7 @@ impl Storage {
     pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, StorageError> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, phone_number, member_id, name, avatar_download_id, avatar_local_path
+            SELECT id, phone_number, member_id, name, avatar_download_id, avatar_local_path, is_blocked
             FROM contacts
             WHERE (name != '' AND name NOT LIKE '%=')
                OR (phone_number != '' AND phone_number NOT LIKE '%=')
@@ -1063,6 +1450,7 @@ impl Storage {
                 name: r.get(3)?,
                 avatar_download_id: r.get(4)?,
                 avatar_local_path: r.get(5)?,
+                is_blocked: r.get::<_, i64>(6).unwrap_or(0) != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -1114,5 +1502,85 @@ pub fn media_preview_label(media_type: u8) -> &'static str {
         13 => "[Viber Pay]",
         14 => "[Video note]",
         _ => "[Attachment]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_message_actions_and_global_search() {
+        let dir = std::env::temp_dir().join(format!("vitter_storage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Storage::open(&dir.join("test.db")).unwrap();
+
+        db.upsert_chat(&ChatRecord {
+            id: "peer:+375291112233".into(),
+            peer_number: "+375291112233".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message(&MessageRecord {
+            token: 1001,
+            chat_id: "peer:+375291112233".into(),
+            sender_id: "+375291112233".into(),
+            sender_name: "Alice".into(),
+            body: "Buy milk".into(),
+            timestamp: 1_700_000_001_000,
+            is_outgoing: true,
+            status: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message(&MessageRecord {
+            token: 1002,
+            chat_id: "peer:+375291112233".into(),
+            sender_id: "+375291112233".into(),
+            sender_name: "Alice".into(),
+            body: "Lunch poll".into(),
+            media_type: 7,
+            msg_info: r#"{"poll":{"question":"Lunch?","options":[{"text":"Pizza","votes":0},{"text":"Sushi","votes":0}]}}"#.into(),
+            timestamp: 1_700_000_002_000,
+            is_outgoing: true,
+            status: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Edit, Reaction, Pin, Note check, Poll vote
+        db.edit_message(1001, "Buy oat milk").unwrap();
+        db.toggle_message_reaction(1001, "👍", "You").unwrap();
+        db.set_message_pinned("peer:+375291112233", 1001, true).unwrap();
+        db.toggle_note_checked(1001).unwrap();
+        db.vote_poll(1002, 1, "You").unwrap();
+
+        let m1 = db.get_message_by_token(1001).unwrap();
+        assert_eq!(m1.body, "Buy oat milk");
+        assert!(m1.is_edited);
+        assert!(m1.is_pinned);
+        assert!(m1.note_checked);
+        assert!(m1.reactions.contains("👍"));
+
+        let m2 = db.get_message_by_token(1002).unwrap();
+        assert!(m2.msg_info.contains("\"votes\":1"));
+
+        // Global search
+        let hits = db.search_all_messages("oat milk", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].token, 1001);
+
+        // Seen & Archive & Delete
+        db.mark_chat_messages_seen("peer:+375291112233", 1002).unwrap();
+        assert_eq!(db.get_message_by_token(1002).unwrap().status, 3);
+        db.set_chat_archived("peer:+375291112233", true).unwrap();
+        assert!(db.list_chats().unwrap()[0].is_archived);
+        db.delete_message(1002).unwrap();
+        assert!(db.get_message_by_token(1002).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

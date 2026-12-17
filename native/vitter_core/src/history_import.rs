@@ -588,6 +588,7 @@ pub fn import_history_zip(
                             is_pinned: false,
                             member_count: 2,
                             chat_type,
+                            ..Default::default()
                         });
                         let _ = storage.upsert_message_with_options(
                             &MessageRecord {
@@ -614,6 +615,7 @@ pub fn import_history_zip(
                                 lat: m.lat,
                                 lon: m.lon,
                                 duration: m.duration,
+                                ..Default::default()
                             },
                             false,
                         );
@@ -698,7 +700,10 @@ pub fn import_history_zip(
                         is_pinned,
                         member_count: 0,
                         chat_type,
+                        ..Default::default()
                     });
+                    let note_checked = m.msg_info.contains("\"checked\":true")
+                        || m.msg_info.contains("\"isChecked\":true");
                     let _ = storage.upsert_message_with_options(
                         &MessageRecord {
                             token,
@@ -720,6 +725,8 @@ pub fn import_history_zip(
                             lat: m.lat,
                             lon: m.lon,
                             duration: m.duration,
+                            note_checked,
+                            ..Default::default()
                         },
                         false,
                     );
