@@ -1387,7 +1387,7 @@ async fn handle_command(
                                 inline_thumb = thumb_bytes;
                             }
                         }
-                        if inline_thumb.is_empty() && media_type == 1 && raw_bytes.len() <= 24 * 1024 {
+                        if inline_thumb.is_empty() && media_type == 1 && raw_bytes.len() <= 8 * 1024 {
                             inline_thumb = raw_bytes.clone();
                         }
                         // Persist local copy + thumbnail in media cache so our own bubble shows it immediately
@@ -2459,8 +2459,17 @@ async fn handle_incoming_packet(
                             ),
                         });
                     } else {
+                        let reason = match rep.status {
+                            0 => "NOT_REG",
+                            2 => "TIMEOUT",
+                            3 => "INVALID_TEXT",
+                            4 => "THUMBNAIL_SIZE_TOO_BIG",
+                            5 => "TEXT_SIZE_TOO_BIG",
+                            6 => "LARGE_THUMBNAIL_SIZE_TOO_BIG",
+                            _ => "REJECTED",
+                        };
                         s.push_event(CoreEvent::Error {
-                            message: format!("Send rejected by Viber (status {})", rep.status),
+                            message: format!("Send rejected by Viber ({reason}, status {})", rep.status),
                         });
                     }
                 }
@@ -4211,12 +4220,16 @@ fn same_phone_str(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
-/// Decodes an image and builds Viber's native 400px-wide proportional JPEG thumbnail
-/// so mobile clients preserve the exact aspect ratio in chat previews instead of square-cropping.
+/// Decodes an image and builds a proportional JPEG thumbnail that stays strictly within
+/// Viber SN's inline `Thumbnail` byte budget (SN returns `status=4 THUMBNAIL_SIZE_TOO_BIG`
+/// above ~10 KB), preserving the exact aspect ratio so mobile previews are not square-cropped.
 fn build_viber_image_preview(raw_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     use image::codecs::jpeg::JpegEncoder;
     use image::imageops::FilterType;
     use image::{GenericImageView, Rgb, RgbImage};
+
+    const TARGET_MAX_BYTES: usize = 8 * 1024;
+    const HARD_MAX_BYTES: usize = 9 * 1024;
 
     let img = image::load_from_memory(raw_bytes).ok()?;
     let (orig_w, orig_h) = img.dimensions();
@@ -4224,16 +4237,19 @@ fn build_viber_image_preview(raw_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let mut max_w = orig_w.min(400);
-    let mut max_h = 800u32;
-    let qualities = [75u8, 60u8, 45u8];
+    let steps: &[(u32, u32, u8)] = &[
+        (400, 600, 65),
+        (360, 540, 55),
+        (300, 450, 45),
+        (240, 360, 38),
+        (180, 270, 30),
+        (140, 210, 25),
+    ];
     let mut best_thumb = Vec::new();
 
-    for (attempt, &q) in qualities.iter().enumerate() {
-        if attempt == 2 {
-            max_w = orig_w.min(320);
-            max_h = 640;
-        }
+    for &(cap_w, cap_h, q) in steps {
+        let max_w = orig_w.min(cap_w);
+        let max_h = orig_h.min(cap_h);
         let resized = if orig_w > max_w || orig_h > max_h {
             img.resize(max_w, max_h, FilterType::Triangle)
         } else {
@@ -4254,12 +4270,12 @@ fn build_viber_image_preview(raw_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let mut enc = JpegEncoder::new_with_quality(&mut buf, q);
         if enc.encode_image(&rgb).is_ok() && !buf.is_empty() {
             best_thumb = buf;
-            if best_thumb.len() <= 22 * 1024 {
+            if best_thumb.len() <= TARGET_MAX_BYTES {
                 break;
             }
         }
     }
-    if best_thumb.len() > 48 * 1024 {
+    if best_thumb.len() > HARD_MAX_BYTES {
         best_thumb.clear();
     }
     Some((orig_w, orig_h, best_thumb))
@@ -4270,10 +4286,18 @@ mod preview_tests {
     use super::*;
 
     #[test]
-    fn wide_image_preview_preserves_aspect_ratio() {
+    fn wide_image_preview_preserves_aspect_ratio_within_sn_budget() {
         let mut img = image::RgbImage::new(1200, 400);
-        for (x, y, px) in img.enumerate_pixels_mut() {
-            *px = image::Rgb([(x % 255) as u8, (y % 255) as u8, 128]);
+        // High-frequency pseudo-random noise pattern (worst case for JPEG size)
+        let mut state: u32 = 0x1234_5678;
+        for px in img.pixels_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = (state >> 24) as u8;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let g = (state >> 24) as u8;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b = (state >> 24) as u8;
+            *px = image::Rgb([r, g, b]);
         }
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgb8(img)
@@ -4284,11 +4308,11 @@ mod preview_tests {
             build_viber_image_preview(&png_bytes).expect("build preview");
         assert_eq!((orig_w, orig_h), (1200, 400));
         assert!(!thumb.is_empty());
-        assert!(thumb.len() <= 22 * 1024);
+        assert!(thumb.len() <= 8 * 1024, "thumb len {} > 8KB", thumb.len());
 
         let decoded_thumb = image::load_from_memory(&thumb).expect("decode jpeg thumb");
-        assert_eq!(decoded_thumb.width(), 400);
-        assert!((decoded_thumb.height() as i32 - 133).abs() <= 2);
+        let ratio = decoded_thumb.width() as f64 / decoded_thumb.height() as f64;
+        assert!((ratio - 3.0).abs() < 0.1, "expected ~3:1 ratio, got {ratio}");
     }
 
     #[test]
