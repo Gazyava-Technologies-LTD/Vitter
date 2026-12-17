@@ -31,6 +31,8 @@ pub const OP_GET_GROUP_INFO: u16 = 104;
 pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
 pub const OP_SYNC_GROUP: u16 = 129;
 pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
+pub const OP_GROUP_SYNCHED: u16 = 138;
+pub const OP_GROUP_SYNCHED_ACK: u16 = 131;
 pub const OP_SYNC_CONVERSATION: u16 = 163;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
 pub const OP_RECOVER_GROUPS: u16 = 184;
@@ -186,7 +188,7 @@ pub fn encode_login_response(
 
     // Base `sub_14116F770`:
     w.write_raw(mac);
-    w.write_u8(2); // v75 flags (2 = desktop standard)
+    w.write_u8(DEFAULT_LOGIN_FLAGS); // v75 = 3 (2 | 1: desktop active/foreground, [rsi+0x908]==1)
     // device_info (`sub_141170560` -> `sub_141170400` -> `sub_141170290` -> `sub_14116FFD0`):
     w.write_u8(1); // network_type = 1
     w.write_string("Vitter"); // str1 (device model)
@@ -700,6 +702,80 @@ pub fn encode_address_book_for_secondary_ack(
 
 pub fn encode_get_personal_details(seq: u32) -> Vec<u8> {
     seq.to_le_bytes().to_vec()
+}
+
+/// `CGroupSynchedMsg` (opcode 138, `struct 0x1458c3f04`).
+#[derive(Debug, Clone)]
+pub struct GroupSynchedMsg {
+    pub udid: [u8; 20],
+    pub group_id: u64,
+    pub flags: u32,
+    pub last_message_token: u64,
+    pub seq_in_pg: u32,
+    pub time_sent: u64,
+    pub is_dm: i8,
+}
+
+impl GroupSynchedMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        Ok(Self {
+            udid: r.read_fixed::<20>()?,
+            group_id: r.read_u64()?,
+            flags: r.read_u32_or_default(),
+            last_message_token: r.read_u64_or_default(),
+            seq_in_pg: r.read_u32_or_default(),
+            time_sent: r.read_u64_or_default(),
+            is_dm: r.read_i8_or_default(),
+        })
+    }
+}
+
+/// `CGetPublicGroupInfoReplyMsg` (opcode 227, `sub_1411C83A0` -> `sub_1412BA090`).
+#[derive(Debug, Clone)]
+pub struct PublicGroupInfoReplyMsg {
+    pub group_id: u64,
+    pub group_type: u8,
+    pub seq: u32,
+    pub group_name: String,
+    pub icon_download_id: String,
+    pub watchers_count: u32,
+}
+
+impl PublicGroupInfoReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64()?;
+        let group_type = r.read_u8_or_default();
+        // Best-effort scan for GroupAttributes (GroupName, URI, IconDownloadID) after Members
+        let mcount = r.read_u16_or_default() as usize;
+        for _ in 0..mcount.min(4096) {
+            if r.is_eof() {
+                break;
+            }
+            let _phone = r.read_string_or_default();
+            let _name = r.read_string_or_default();
+            let _dlid = r.read_string_or_default();
+            let _role = r.read_u32_or_default();
+        }
+        let _group_role = r.read_u8_or_default();
+        let watchers_count = r.read_u32_or_default();
+        let _rev = r.read_u32_or_default();
+        let seq = r.read_u32_or_default();
+        let _flags = r.read_u8_or_default();
+        let group_name = r.read_string_or_default();
+        let _uri = r.read_string_or_default();
+        let icon_download_id = r.read_string_or_default();
+        Ok(Self {
+            group_id,
+            group_type,
+            seq,
+            group_name,
+            icon_download_id,
+            watchers_count,
+        })
+    }
 }
 
 /// `CGetPublicGroupInfoMsg` (opcode 226, `sub_1411C8060`): `UDID(20B) + GroupID(u64) + Seq(u32)`.

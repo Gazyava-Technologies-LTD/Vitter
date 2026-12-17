@@ -1635,18 +1635,104 @@ async fn handle_incoming_packet(
             None
         }
 
+        // GroupSynched (138) — notifies desktop of active group chat + last token
+        OP_GROUP_SYNCHED => {
+            if let Ok(gs) = GroupSynchedMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 138: gid={} flags={} udid_match={}",
+                        gs.group_id,
+                        gs.flags,
+                        gs.udid == *active_udid
+                    ),
+                );
+                if gs.group_id > 0 {
+                    let chat_id = format!("group:{}", gs.group_id);
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: chat_id,
+                            is_group: true,
+                            group_id: gs.group_id,
+                            peer_number: String::new(),
+                            name: format!("Group #{}", gs.group_id),
+                            avatar_download_id: String::new(),
+                            avatar_local_path: String::new(),
+                            last_message_text: String::new(),
+                            last_message_sender: String::new(),
+                            last_message_time: gs.time_sent as i64,
+                            unread_count: 0,
+                            is_muted: false,
+                            is_pinned: false,
+                            member_count: 0,
+                        });
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                    let seq = sn.alloc_seq();
+                    let _ = sn
+                        .send_packet(
+                            OP_GET_GROUP_INFO,
+                            seq,
+                            0,
+                            &encode_get_group_info(active_udid, gs.group_id, seq),
+                        )
+                        .await;
+                }
+            }
+            None
+        }
+
+        // GetPublicGroupInfoReply (227)
+        OP_GET_PUBLIC_GROUP_INFO_REPLY => {
+            if let Ok(info) = PublicGroupInfoReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 227: gid={} has_name={} watchers={}",
+                        info.group_id,
+                        !info.group_name.is_empty(),
+                        info.watchers_count
+                    ),
+                );
+                if info.group_id > 0 && !info.group_name.is_empty() {
+                    let chat_id = format!("group:{}", info.group_id);
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: chat_id,
+                            is_group: true,
+                            group_id: info.group_id,
+                            peer_number: String::new(),
+                            name: info.group_name,
+                            avatar_download_id: info.icon_download_id,
+                            avatar_local_path: String::new(),
+                            last_message_text: String::new(),
+                            last_message_sender: String::new(),
+                            last_message_time: 0,
+                            unread_count: 0,
+                            is_muted: false,
+                            is_pinned: false,
+                            member_count: info.watchers_count as i64,
+                        });
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
         // AddressBookForSecondaryV2 (410)
         OP_ADDRESS_BOOK_FOR_SECONDARY_V2 => {
             if let Ok(ab) = AddressBookForSecondaryV2Msg::decode(body) {
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 410: contacts={} gen={} last={} clear={} seq={}",
+                        "DECODE 410: contacts={} gen={} last={} clear={} seq={} udid_match={}",
                         ab.contacts.len(),
                         ab.gen_num,
                         ab.last_msg,
                         ab.clear_all,
-                        ab.seq
+                        ab.seq,
+                        ab.udid == *active_udid
                     ),
                 );
                 let ack_seq = sn.alloc_seq();
