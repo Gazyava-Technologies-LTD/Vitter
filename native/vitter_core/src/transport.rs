@@ -187,6 +187,8 @@ pub struct SnConnection {
     pub encrypted: bool,
     pub cid: u32,
     next_seq: u32,
+    /// Raw TCP bytes awaiting complete Fake-TLS record reassembly (keeps `recv_packet` 100% cancel-safe).
+    raw_rx_buf: Vec<u8>,
     /// Buffered inner bytes when multiple Viber packets arrive inside one TLS record
     /// or one Viber packet spans multiple TCP reads.
     rx_accum: Vec<u8>,
@@ -208,6 +210,7 @@ impl SnConnection {
             encrypted: false,
             cid: 0,
             next_seq: 1,
+            raw_rx_buf: Vec::new(),
             rx_accum: Vec::new(),
         })
     }
@@ -253,6 +256,10 @@ impl SnConnection {
     }
 
     /// Reads the next complete Viber packet (header + body) from the SN connection.
+    ///
+    /// 100% cancel-safe for `tokio::select!`: uses only `stream.read()` into a temporary buffer
+    /// and reassembles TLS records from `raw_rx_buf`, so dropping the future mid-read never
+    /// discards partial bytes or desynchronizes framing.
     pub async fn recv_packet(&mut self) -> Result<(PacketHeader, Vec<u8>), TransportError> {
         loop {
             if let Some(frame) = self.try_extract_frame()? {
@@ -265,33 +272,38 @@ impl SnConnection {
                 return Ok((hdr, body.to_vec()));
             }
 
-            if self.use_fake_tls {
-                // Read next 5-byte TLS record header
-                let mut tls_hdr = [0u8; 5];
-                match self.stream.read_exact(&mut tls_hdr).await {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Err(TransportError::Closed);
-                    }
-                    Err(e) => return Err(TransportError::Io(e)),
-                }
-                let rec_type = tls_hdr[0];
-                let rec_len = u16::from_be_bytes([tls_hdr[3], tls_hdr[4]]) as usize;
-                let mut rec_body = vec![0u8; rec_len];
-                self.stream.read_exact(&mut rec_body).await?;
+            if self.use_fake_tls && self.drain_fake_tls_records()? {
+                continue;
+            }
 
-                if let Some(payload) = unwrap_fake_tls_record(rec_type, &rec_body)? {
-                    self.rx_accum.extend_from_slice(&payload);
-                }
+            let mut chunk = [0u8; 8192];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(TransportError::Closed);
+            }
+            if self.use_fake_tls {
+                self.raw_rx_buf.extend_from_slice(&chunk[..n]);
             } else {
-                let mut chunk = [0u8; 4096];
-                let n = self.stream.read(&mut chunk).await?;
-                if n == 0 {
-                    return Err(TransportError::Closed);
-                }
                 self.rx_accum.extend_from_slice(&chunk[..n]);
             }
         }
+    }
+
+    fn drain_fake_tls_records(&mut self) -> Result<bool, TransportError> {
+        let mut progressed = false;
+        while self.raw_rx_buf.len() >= 5 {
+            let rec_type = self.raw_rx_buf[0];
+            let rec_len = u16::from_be_bytes([self.raw_rx_buf[3], self.raw_rx_buf[4]]) as usize;
+            if self.raw_rx_buf.len() < 5 + rec_len {
+                break;
+            }
+            let rec_body: Vec<u8> = self.raw_rx_buf.drain(..5 + rec_len).skip(5).collect();
+            if let Some(payload) = unwrap_fake_tls_record(rec_type, &rec_body)? {
+                self.rx_accum.extend_from_slice(&payload);
+                progressed = true;
+            }
+        }
+        Ok(progressed)
     }
 
     fn try_extract_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {

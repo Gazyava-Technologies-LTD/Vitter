@@ -48,28 +48,29 @@ mod live_tests {
         );
         assert!(reply.cid > 0, "expected non-zero CID");
 
-        // Send encrypted KeepAlive (opcode 6) and wait for encrypted KeepAliveReply (opcode 7)!
-        // (Server may push unsolicited encrypted packets such as opcode 134 before KeepAliveReply.)
-        let seq = sn.alloc_seq();
-        sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive())
-            .await
-            .expect("send encrypted KeepAlive");
-        let mut got_ka = false;
-        for _ in 0..8 {
-            let (hdr, _body) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), sn.recv_packet())
-                    .await
-                    .expect("timeout waiting for KeepAliveReply")
-                    .expect("decrypt SN packet");
-            println!(
-                "Encrypted RX -> opcode={}, cid={}, seq={}",
-                hdr.opcode, hdr.cid, hdr.seq
-            );
-            if hdr.opcode == OP_KEEP_ALIVE_REPLY {
-                got_ka = true;
-                break;
+        // Send TWO encrypted KeepAlive (opcode 6) packets in a row and verify BOTH get KeepAliveReply (7)!
+        for round in 1..=2 {
+            let seq = sn.alloc_seq();
+            sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive())
+                .await
+                .expect("send encrypted KeepAlive");
+            let mut got_ka = false;
+            for _ in 0..8 {
+                let (hdr, _body) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sn.recv_packet())
+                        .await
+                        .expect("timeout waiting for KeepAliveReply")
+                        .expect("decrypt SN packet");
+                println!(
+                    "Round {round} Encrypted RX -> opcode={}, cid={}, seq={}",
+                    hdr.opcode, hdr.cid, hdr.seq
+                );
+                if hdr.opcode == OP_KEEP_ALIVE_REPLY {
+                    got_ka = true;
+                    break;
+                }
             }
+            assert!(got_ka, "expected encrypted KeepAliveReply (opcode 7) on round {round}");
         }
-        assert!(got_ka, "expected encrypted KeepAliveReply (opcode 7)");
     }
 }

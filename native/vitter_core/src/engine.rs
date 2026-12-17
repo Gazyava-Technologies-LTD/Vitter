@@ -409,6 +409,29 @@ pub async fn perform_sn_handshake(
     Ok((conn, reply))
 }
 
+fn trace_log(shared: &Arc<Mutex<SharedState>>, line: &str) {
+    if let Ok(s) = shared.lock() {
+        if let Some(log_dir) = s.media_dir.parent() {
+            let log_path = log_dir.join("rx_opcodes.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{} {}", now_unix_secs(), line);
+            }
+        }
+    }
+}
+
+fn new_ka_interval(secs: u64) -> tokio::time::Interval {
+    let dur = Duration::from_secs(secs.clamp(15, 60));
+    let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    iv
+}
+
 async fn run_engine_loop(
     shared: Arc<Mutex<SharedState>>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
@@ -455,8 +478,7 @@ async fn run_engine_loop(
         }
     }
 
-    let mut ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
-    ka_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ka_interval = new_ka_interval(keep_alive_secs);
 
     loop {
         if let Some(ref mut sn) = conn {
@@ -480,7 +502,7 @@ async fn run_engine_loop(
                                 match connect_authenticated(&shared, &new_udid, &new_key).await {
                                     Ok((c, ka)) => {
                                         keep_alive_secs = ka.clamp(15, 60);
-                                        ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                        ka_interval = new_ka_interval(keep_alive_secs);
                                         conn = Some(c);
                                     }
                                     Err(e) => {
@@ -492,6 +514,7 @@ async fn run_engine_loop(
                             }
                         }
                         Err(e) => {
+                            trace_log(&shared, &format!("RECV_ERR: {e}"));
                             conn = None;
                             if let Ok(mut s) = shared.lock() {
                                 if s.status.activated {
@@ -506,6 +529,7 @@ async fn run_engine_loop(
                 _ = ka_interval.tick() => {
                     let seq = sn.alloc_seq();
                     if let Err(e) = sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive()).await {
+                        trace_log(&shared, &format!("KA_TX_ERR: {e}"));
                         conn = None;
                         if let Ok(mut s) = shared.lock() {
                             s.set_state("reconnecting", false, &e.to_string());
@@ -517,7 +541,7 @@ async fn run_engine_loop(
                         None | Some(Command::Shutdown) => break,
                         Some(c) => {
                             if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
-                                ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                ka_interval = new_ka_interval(keep_alive_secs);
                             }
                         }
                     }
@@ -533,7 +557,7 @@ async fn run_engine_loop(
                             None | Some(Command::Shutdown) => break,
                             Some(c) => {
                                 if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
-                                    ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                    ka_interval = new_ka_interval(keep_alive_secs);
                                 }
                             }
                         }
@@ -546,7 +570,7 @@ async fn run_engine_loop(
                                     active_udid = u;
                                     if let Ok((c, ka)) = connect_authenticated(&shared, &u, &k).await {
                                         keep_alive_secs = ka.clamp(15, 60);
-                                        ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                        ka_interval = new_ka_interval(keep_alive_secs);
                                         conn = Some(c);
                                     }
                                 }
@@ -559,7 +583,7 @@ async fn run_engine_loop(
                     None | Some(Command::Shutdown) => break,
                     Some(c) => {
                         if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
-                            ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                            ka_interval = new_ka_interval(keep_alive_secs);
                         }
                     }
                 }
@@ -875,19 +899,7 @@ async fn handle_incoming_packet(
     body: &[u8],
 ) -> Option<([u8; 20], [u8; 32])> {
     if opcode != OP_KEEP_ALIVE_REPLY {
-        if let Ok(s) = shared.lock() {
-            if let Some(log_dir) = s.media_dir.parent() {
-                let log_path = log_dir.join("rx_opcodes.log");
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(log_path)
-                {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{} opcode={} len={}", now_unix_secs(), opcode, body.len());
-                }
-            }
-        }
+        trace_log(shared, &format!("RX opcode={opcode} len={}", body.len()));
     }
     match opcode {
         OP_KEEP_ALIVE_REPLY => None,
@@ -1215,6 +1227,15 @@ async fn handle_incoming_packet(
         // RecoverGroupsReply (185)
         OP_RECOVER_GROUPS_REPLY => {
             if let Ok(rep) = RecoverGroupsReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 185: status={} groups={} users={}",
+                        rep.status,
+                        rep.groups.len(),
+                        rep.users.len()
+                    ),
+                );
                 let mut group_ids_to_fetch = Vec::new();
                 if let Ok(mut s) = shared.lock() {
                     for u in &rep.users {
@@ -1286,6 +1307,16 @@ async fn handle_incoming_packet(
         // RecoverGroupChatsReply (450)
         OP_RECOVER_GROUP_CHATS_REPLY => {
             if let Ok(rep) = RecoverGroupChatsReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 450: status={} last={} groups={} users={}",
+                        rep.status,
+                        rep.last,
+                        rep.groups.len(),
+                        rep.users.len()
+                    ),
+                );
                 let mut group_ids_to_fetch = Vec::new();
                 if let Ok(mut s) = shared.lock() {
                     for (mid, u) in &rep.users {
