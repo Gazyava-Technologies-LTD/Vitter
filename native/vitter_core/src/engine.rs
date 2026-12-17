@@ -1,0 +1,1374 @@
+//! Autonomous async Viber protocol engine (`VitterEngine`).
+//!
+//! Runs completely standalone on Tokio with ZERO dependency on `Viber.exe`.
+//! Handles SN handshake, QR secondary activation, KeepAlive, contacts/groups recovery,
+//! participant resolution, real-time messaging, typing indicators, and media downloads.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use thiserror::Error;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+use crate::crypto::{
+    decode_device_key_hex, decode_udid_hex, generate_udid, QrKeyPair, SecureChannel,
+    PREREG_USER_KEY,
+};
+use crate::messages::*;
+use crate::storage::{
+    AccountState, ChatRecord, ContactRecord, MessageRecord, ParticipantRecord, Storage,
+};
+use crate::transport::{SnConnection, TransportError, DEFAULT_SN_HOST, DEFAULT_SN_PORT};
+use crate::web_api::{WebApiClient, WebApiError, PROTOCOL_VERSION};
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
+    #[error("web api error: {0}")]
+    WebApi(#[from] WebApiError),
+    #[error("storage error: {0}")]
+    Storage(#[from] crate::storage::StorageError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] crate::crypto::CryptoError),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoreEvent {
+    StateChanged {
+        state: String,
+        phone_number: String,
+        member_id: String,
+        display_name: String,
+        error: String,
+    },
+    QrReady {
+        qr_uri: String,
+        udid_hex: String,
+        ttl_seconds: i32,
+    },
+    SyncProgress {
+        stage: String,
+        percent: u8,
+    },
+    ChatsUpdated,
+    MessagesUpdated {
+        chat_id: String,
+    },
+    ParticipantsUpdated {
+        chat_id: String,
+    },
+    Typing {
+        chat_id: String,
+        sender: String,
+        active: bool,
+    },
+    MediaDownloaded {
+        download_id: String,
+        local_path: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+enum Command {
+    StartQrLogin,
+    SendMessage {
+        chat_id: String,
+        text: String,
+    },
+    SendTyping {
+        chat_id: String,
+        active: bool,
+    },
+    RequestGroupInfo {
+        group_id: u64,
+    },
+    RequestUsersDetails {
+        user_ids: Vec<String>,
+        input_type: u8,
+    },
+    SyncAll,
+    MarkChatRead {
+        chat_id: String,
+    },
+    DownloadMedia {
+        download_id: String,
+        bucket: String,
+        is_photo: bool,
+    },
+    Logout,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineStatus {
+    pub state: String,
+    pub connected: bool,
+    pub activated: bool,
+    pub phone_number: String,
+    pub member_id: String,
+    pub display_name: String,
+    pub qr_uri: String,
+    pub last_error: String,
+}
+
+struct SharedState {
+    status: EngineStatus,
+    events: VecDeque<CoreEvent>,
+    storage: Storage,
+    media_dir: PathBuf,
+}
+
+impl SharedState {
+    fn push_event(&mut self, ev: CoreEvent) {
+        if self.events.len() >= 1024 {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
+
+    fn set_state(&mut self, state: &str, connected: bool, err: &str) {
+        self.status.state = state.to_string();
+        self.status.connected = connected;
+        self.status.last_error = err.to_string();
+        let ev = CoreEvent::StateChanged {
+            state: self.status.state.clone(),
+            phone_number: self.status.phone_number.clone(),
+            member_id: self.status.member_id.clone(),
+            display_name: self.status.display_name.clone(),
+            error: self.status.last_error.clone(),
+        };
+        self.push_event(ev);
+    }
+}
+
+pub struct VitterEngine {
+    runtime: Runtime,
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    shared: Arc<Mutex<SharedState>>,
+}
+
+impl VitterEngine {
+    pub fn start(data_dir: PathBuf) -> Result<Self, EngineError> {
+        let db_path = data_dir.join("vitter.db");
+        let media_dir = data_dir.join("media");
+        std::fs::create_dir_all(&media_dir).ok();
+        let storage = Storage::open(&db_path)?;
+        let saved_acc = storage.load_account()?.unwrap_or_default();
+
+        let status = EngineStatus {
+            state: if saved_acc.activated {
+                "connecting".into()
+            } else {
+                "logged_out".into()
+            },
+            connected: false,
+            activated: saved_acc.activated,
+            phone_number: saved_acc.phone_number.clone(),
+            member_id: saved_acc.member_id.clone(),
+            display_name: saved_acc.display_name.clone(),
+            qr_uri: String::new(),
+            last_error: String::new(),
+        };
+
+        let shared = Arc::new(Mutex::new(SharedState {
+            status,
+            events: VecDeque::new(),
+            storage,
+            media_dir,
+        }));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| EngineError::Protocol(format!("tokio init failed: {e}")))?;
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let shared_bg = Arc::clone(&shared);
+
+        runtime.spawn(async move {
+            run_engine_loop(shared_bg, cmd_rx).await;
+        });
+
+        Ok(Self {
+            runtime,
+            cmd_tx,
+            shared,
+        })
+    }
+
+    pub fn poll_event(&self) -> Option<CoreEvent> {
+        self.shared.lock().ok()?.events.pop_front()
+    }
+
+    pub fn get_status(&self) -> EngineStatus {
+        self.shared
+            .lock()
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|_| EngineStatus {
+                state: "error".into(),
+                connected: false,
+                activated: false,
+                phone_number: String::new(),
+                member_id: String::new(),
+                display_name: String::new(),
+                qr_uri: String::new(),
+                last_error: "lock poisoned".into(),
+            })
+    }
+
+    pub fn start_qr_login(&self) {
+        let _ = self.cmd_tx.send(Command::StartQrLogin);
+    }
+
+    pub fn send_message(&self, chat_id: String, text: String) {
+        let _ = self.cmd_tx.send(Command::SendMessage { chat_id, text });
+    }
+
+    pub fn send_typing(&self, chat_id: String, active: bool) {
+        let _ = self.cmd_tx.send(Command::SendTyping { chat_id, active });
+    }
+
+    pub fn request_group_info(&self, group_id: u64) {
+        let _ = self.cmd_tx.send(Command::RequestGroupInfo { group_id });
+    }
+
+    pub fn request_users_details(&self, user_ids: Vec<String>, input_type: u8) {
+        let _ = self
+            .cmd_tx
+            .send(Command::RequestUsersDetails { user_ids, input_type });
+    }
+
+    pub fn sync_all(&self) {
+        let _ = self.cmd_tx.send(Command::SyncAll);
+    }
+
+    pub fn mark_chat_read(&self, chat_id: String) {
+        let _ = self.cmd_tx.send(Command::MarkChatRead { chat_id });
+    }
+
+    pub fn download_media(&self, download_id: String, bucket: String, is_photo: bool) {
+        let _ = self.cmd_tx.send(Command::DownloadMedia {
+            download_id,
+            bucket,
+            is_photo,
+        });
+    }
+
+    pub fn logout(&self) {
+        let _ = self.cmd_tx.send(Command::Logout);
+    }
+
+    pub fn list_chats(&self) -> Vec<ChatRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.list_chats().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn list_messages(&self, chat_id: &str, limit: i64, before_ts: Option<i64>) -> Vec<MessageRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.list_messages(chat_id, limit, before_ts).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn list_participants(&self, chat_id: &str) -> Vec<ParticipantRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.list_participants(chat_id).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn list_contacts(&self) -> Vec<ContactRecord> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.storage.list_contacts().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn shutdown(self) {
+        let _ = self.cmd_tx.send(Command::Shutdown);
+        self.runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+/// Performs the complete SN handshake (`89 -> 90 -> 91 -> 92 -> 2`) and activates encryption.
+/// Automatically falls back to raw TCP port 5242 if Fake-TLS port 443 cannot connect.
+pub async fn perform_sn_handshake(
+    host: &str,
+    port: u16,
+    udid: &[u8; 20],
+    user_key: &[u8; 32],
+) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
+    let channel = SecureChannel::new(udid, user_key);
+    let mut conn = match SnConnection::connect(host, port, channel.clone()).await {
+        Ok(c) => c,
+        Err(_) if port == DEFAULT_SN_PORT => {
+            SnConnection::connect(host, crate::transport::FALLBACK_SN_PORT, channel).await?
+        }
+        Err(e) => return Err(EngineError::Transport(e)),
+    };
+
+    let sys_type = current_system_type();
+    // 1. Send CSecureLoginMsg (opcode 89)
+    let login_body = encode_secure_login(0, udid, sys_type);
+    let seq1 = conn.alloc_seq();
+    conn.send_packet(OP_SECURE_LOGIN, seq1, 0, &login_body).await?;
+
+    // 2. Receive CLoginChallengeMsg (opcode 90)
+    let (ch_hdr, ch_body) = tokio::time::timeout(Duration::from_secs(15), conn.recv_packet())
+        .await
+        .map_err(|_| EngineError::Protocol("timeout waiting for CLoginChallengeMsg".into()))??;
+    if ch_hdr.opcode != OP_LOGIN_CHALLENGE {
+        return Err(EngineError::Protocol(format!(
+            "expected opcode {OP_LOGIN_CHALLENGE}, got {}",
+            ch_hdr.opcode
+        )));
+    }
+    let challenge = LoginChallengeMsg::decode(&ch_body)
+        .map_err(|e| EngineError::Protocol(format!("decode challenge failed: {e}")))?;
+
+    // 3. Compute MAC, send CLoginResponseMsg (opcode 91), derive transport session keys
+    let mac = conn.channel.compute_login_response_mac(
+        udid,
+        PROTOCOL_VERSION,
+        sys_type,
+        APP_VER_PACKED,
+        1,
+        &challenge.challenge,
+    );
+    let resp_body = encode_login_response(udid, sys_type, &mac);
+    let seq2 = conn.alloc_seq();
+    conn.send_packet(OP_LOGIN_RESPONSE, seq2, 0, &resp_body).await?;
+    conn.channel.derive_session_keys(&challenge.challenge);
+
+    // 4. Receive CLoginDoneMsg (opcode 92) — signals switch to CSecureEncoder2/CSecureDecoder2
+    let (done_hdr, done_body) = tokio::time::timeout(Duration::from_secs(15), conn.recv_packet())
+        .await
+        .map_err(|_| EngineError::Protocol("timeout waiting for CLoginDoneMsg".into()))??;
+    if done_hdr.opcode == OP_LOGIN_DONE {
+        let mode = if done_body.len() >= 2 {
+            u16::from_le_bytes([done_body[0], done_body[1]])
+        } else {
+            1
+        };
+        if mode == 0 {
+            return Err(EngineError::Protocol(
+                "server requested legacy Huffman cipher (mode 0)".into(),
+            ));
+        }
+        conn.enable_encryption();
+    } else if done_hdr.opcode == OP_LOGIN_REPLY {
+        // Fallback in case a server ever replies directly with plaintext CLoginReplyMsg
+        let reply = LoginReplyMsg::decode(&done_body)
+            .map_err(|e| EngineError::Protocol(format!("decode login reply failed: {e}")))?;
+        conn.cid = reply.cid;
+        conn.enable_encryption();
+        return Ok((conn, reply));
+    } else {
+        return Err(EngineError::Protocol(format!(
+            "expected CLoginDoneMsg ({OP_LOGIN_DONE}), got {} (len={}, body={})",
+            done_hdr.opcode,
+            done_body.len(),
+            hex::encode(&done_body[..done_body.len().min(64)])
+        )));
+    }
+
+    // 5. Receive encrypted CLoginReplyMsg (opcode 2) via CSecureDecoder2
+    let (rep_hdr, rep_body) = tokio::time::timeout(Duration::from_secs(15), conn.recv_packet())
+        .await
+        .map_err(|_| EngineError::Protocol("timeout waiting for CLoginReplyMsg".into()))??;
+    if rep_hdr.opcode != OP_LOGIN_REPLY {
+        return Err(EngineError::Protocol(format!(
+            "expected CLoginReplyMsg ({OP_LOGIN_REPLY}), got {} (len={}, body={})",
+            rep_hdr.opcode,
+            rep_body.len(),
+            hex::encode(&rep_body[..rep_body.len().min(64)])
+        )));
+    }
+    let reply = LoginReplyMsg::decode(&rep_body)
+        .map_err(|e| EngineError::Protocol(format!("decode login reply failed: {e}")))?;
+
+    conn.cid = reply.cid;
+    Ok((conn, reply))
+}
+
+async fn run_engine_loop(
+    shared: Arc<Mutex<SharedState>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+) {
+    let web = match WebApiClient::new() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut s) = shared.lock() {
+                s.set_state("error", false, &format!("WebApi init failed: {e}"));
+            }
+            return;
+        }
+    };
+
+    let mut conn: Option<SnConnection> = None;
+    let mut active_udid: [u8; 20] = [0u8; 20];
+    let mut pending_qr: Option<(QrKeyPair, [u8; 20], String)> = None;
+    let mut keep_alive_secs: u64 = 25;
+
+    // Auto-connect if we already have an activated account in vitter.db
+    let initial_acc = shared
+        .lock()
+        .ok()
+        .and_then(|s| s.storage.load_account().ok().flatten());
+    if let Some(acc) = initial_acc {
+        if acc.activated && !acc.udid_hex.is_empty() && !acc.device_key_hex.is_empty() {
+            if let (Ok(u), Ok(k)) = (
+                decode_udid_hex(&acc.udid_hex),
+                decode_device_key_hex(&acc.device_key_hex),
+            ) {
+                active_udid = u;
+                match connect_authenticated(&shared, &u, &k).await {
+                    Ok((c, ka)) => {
+                        keep_alive_secs = ka.clamp(15, 60);
+                        conn = Some(c);
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.set_state("disconnected", false, &e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+    ka_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if let Some(ref mut sn) = conn {
+            tokio::select! {
+                pkt = sn.recv_packet() => {
+                    match pkt {
+                        Ok((hdr, body)) => {
+                            let should_reconnect = handle_incoming_packet(
+                                &shared,
+                                &web,
+                                sn,
+                                &active_udid,
+                                &mut pending_qr,
+                                hdr.opcode,
+                                &body,
+                            ).await;
+                            if let Some((new_udid, new_key)) = should_reconnect {
+                                // Activation succeeded! Reconnect with the real device key.
+                                drop(conn.take());
+                                active_udid = new_udid;
+                                match connect_authenticated(&shared, &new_udid, &new_key).await {
+                                    Ok((c, ka)) => {
+                                        keep_alive_secs = ka.clamp(15, 60);
+                                        ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                        conn = Some(c);
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut s) = shared.lock() {
+                                            s.set_state("error", false, &e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            conn = None;
+                            if let Ok(mut s) = shared.lock() {
+                                if s.status.activated {
+                                    s.set_state("reconnecting", false, &e.to_string());
+                                } else {
+                                    s.set_state("disconnected", false, &e.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = ka_interval.tick() => {
+                    let seq = sn.alloc_seq();
+                    if let Err(e) = sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive()).await {
+                        conn = None;
+                        if let Ok(mut s) = shared.lock() {
+                            s.set_state("reconnecting", false, &e.to_string());
+                        }
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(Command::Shutdown) => break,
+                        Some(c) => {
+                            if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                                ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Not currently connected: wait for command or retry if activated
+            let is_activated = shared.lock().map(|s| s.status.activated).unwrap_or(false);
+            if is_activated {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            None | Some(Command::Shutdown) => break,
+                            Some(c) => {
+                                if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                                    ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                }
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        let acc = shared.lock().ok().and_then(|s| s.storage.load_account().ok().flatten());
+                        if let Some(acc) = acc {
+                            if acc.activated {
+                                if let (Ok(u), Ok(k)) = (decode_udid_hex(&acc.udid_hex), decode_device_key_hex(&acc.device_key_hex)) {
+                                    active_udid = u;
+                                    if let Ok((c, ka)) = connect_authenticated(&shared, &u, &k).await {
+                                        keep_alive_secs = ka.clamp(15, 60);
+                                        ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                                        conn = Some(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                match cmd_rx.recv().await {
+                    None | Some(Command::Shutdown) => break,
+                    Some(c) => {
+                        if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                            ka_interval = tokio::time::interval(Duration::from_secs(keep_alive_secs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn connect_authenticated(
+    shared: &Arc<Mutex<SharedState>>,
+    udid: &[u8; 20],
+    user_key: &[u8; 32],
+) -> Result<(SnConnection, u64), EngineError> {
+    if let Ok(mut s) = shared.lock() {
+        s.set_state("connecting", false, "");
+    }
+    let (mut sn, reply) = perform_sn_handshake(DEFAULT_SN_HOST, DEFAULT_SN_PORT, udid, user_key).await?;
+
+    if let Ok(mut s) = shared.lock() {
+        if !reply.member_id.is_empty() {
+            s.status.member_id = reply.member_id.clone();
+        }
+        s.status.activated = true;
+        s.status.qr_uri.clear();
+        if let Ok(Some(mut acc)) = s.storage.load_account() {
+            if !reply.member_id.is_empty() {
+                acc.member_id = reply.member_id.clone();
+            }
+            if !reply.encrypted_member_id.is_empty() {
+                acc.encrypted_member_id = reply.encrypted_member_id.clone();
+            }
+            let _ = s.storage.save_account(&acc);
+        }
+        s.set_state("ready", true, "");
+        s.push_event(CoreEvent::SyncProgress {
+            stage: "Recovering groups & profile...".into(),
+            percent: 20,
+        });
+    }
+
+    // Request groups & personal details immediately after login
+    let seq_g1 = sn.alloc_seq();
+    let _ = sn.send_packet(OP_RECOVER_GROUPS, seq_g1, 0, &encode_recover_groups(udid)).await;
+    let seq_g2 = sn.alloc_seq();
+    let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq_g2, 0, &encode_recover_group_chats(udid)).await;
+    let seq_p = sn.alloc_seq();
+    let _ = sn.send_packet(OP_GET_PERSONAL_DETAILS, seq_p, 0, &encode_get_personal_details(seq_p)).await;
+
+    let ka = if reply.keep_alive_interval > 0 {
+        reply.keep_alive_interval as u64
+    } else {
+        25
+    };
+    Ok((sn, ka))
+}
+
+async fn handle_command(
+    cmd: Command,
+    shared: &Arc<Mutex<SharedState>>,
+    web: &WebApiClient,
+    conn: &mut Option<SnConnection>,
+    active_udid: &mut [u8; 20],
+    pending_qr: &mut Option<(QrKeyPair, [u8; 20], String)>,
+    keep_alive_secs: &mut u64,
+) -> bool {
+    match cmd {
+        Command::StartQrLogin => {
+            *conn = None;
+            if let Ok(mut s) = shared.lock() {
+                s.set_state("starting_qr", false, "");
+            }
+            let udid = generate_udid();
+            let udid_hex = hex::encode(udid);
+            let qr_keys = QrKeyPair::generate();
+            let qr_uri = format!(
+                "viber://auth?u={}&k={}&r=1&v=2",
+                udid_hex,
+                qr_keys.public_key_viber_b64()
+            );
+
+            // 1. SecondaryPreRegister WebAPI
+            let pre_reg = match web.secondary_pre_register(&udid_hex).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state("error", false, &format!("PreRegister failed: {e}"));
+                    }
+                    return false;
+                }
+            };
+
+            // 2. Connect to SN in pre-registration mode (`[0x55; 32]`)
+            match perform_sn_handshake(DEFAULT_SN_HOST, DEFAULT_SN_PORT, &udid, &PREREG_USER_KEY).await {
+                Ok((sn, reply)) => {
+                    *active_udid = udid;
+                    *pending_qr = Some((qr_keys, udid, udid_hex.clone()));
+                    *conn = Some(sn);
+                    *keep_alive_secs = (reply.keep_alive_interval as u64).clamp(15, 60);
+                    if let Ok(mut s) = shared.lock() {
+                        s.status.qr_uri = qr_uri.clone();
+                        s.set_state("waiting_qr_scan", true, "");
+                        s.push_event(CoreEvent::QrReady {
+                            qr_uri,
+                            udid_hex,
+                            ttl_seconds: pre_reg.qr_code_ttl,
+                        });
+                    }
+                    true
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state("error", false, &format!("SN pre-reg handshake failed: {e}"));
+                    }
+                    false
+                }
+            }
+        }
+        Command::SendMessage { chat_id, text } => {
+            let Some(sn) = conn.as_mut() else {
+                if let Ok(mut s) = shared.lock() {
+                    s.push_event(CoreEvent::Error {
+                        message: "Not connected to Viber SN".into(),
+                    });
+                }
+                return false;
+            };
+            let seq = sn.alloc_seq();
+            let temp_token = now_unix_millis() * 1000 + (seq as u64);
+            let now_ms = now_unix_millis() as i64;
+
+            let is_group = chat_id.starts_with("group:");
+            let send_res = if is_group {
+                let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
+                let body = encode_send_group_message(active_udid, gid, seq, &text, 0, "", "");
+                sn.send_packet(OP_SEND_GROUP_MSG, seq, 0, &body).await
+            } else {
+                let peer = chat_id.trim_start_matches("peer:");
+                let body = encode_send_message(active_udid, peer, &text, seq, 0, "", "");
+                sn.send_packet(OP_SEND_MESSAGE, seq, 0, &body).await
+            };
+
+            if let Ok(mut s) = shared.lock() {
+                let my_phone = s.status.phone_number.clone();
+                let my_name = if s.status.display_name.is_empty() {
+                    "You".to_string()
+                } else {
+                    s.status.display_name.clone()
+                };
+                let _ = s.storage.upsert_message(&MessageRecord {
+                    token: temp_token,
+                    seq,
+                    chat_id: chat_id.clone(),
+                    sender_id: my_phone,
+                    sender_name: my_name,
+                    body: text,
+                    media_type: 0,
+                    download_id: String::new(),
+                    bucket: String::new(),
+                    local_path: String::new(),
+                    timestamp: now_ms,
+                    is_outgoing: true,
+                    status: 0,
+                });
+                s.push_event(CoreEvent::MessagesUpdated { chat_id });
+                s.push_event(CoreEvent::ChatsUpdated);
+                if let Err(e) = send_res {
+                    s.push_event(CoreEvent::Error {
+                        message: format!("Send failed: {e}"),
+                    });
+                }
+            }
+            false
+        }
+        Command::SendTyping { chat_id, active } => {
+            if let Some(sn) = conn.as_mut() {
+                let seq = sn.alloc_seq();
+                if chat_id.starts_with("group:") {
+                    let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
+                    let body = encode_group_user_is_typing(gid, active_udid, active);
+                    let _ = sn.send_packet(OP_GROUP_USER_IS_TYPING, seq, 0, &body).await;
+                } else {
+                    let peer = chat_id.trim_start_matches("peer:");
+                    let body = encode_user_is_typing(active_udid, peer, active);
+                    let _ = sn.send_packet(OP_USER_IS_TYPING, seq, 0, &body).await;
+                }
+            }
+            false
+        }
+        Command::RequestGroupInfo { group_id } => {
+            if let Some(sn) = conn.as_mut() {
+                let seq = sn.alloc_seq();
+                let body = encode_get_group_info(active_udid, group_id, seq);
+                let _ = sn.send_packet(OP_GET_GROUP_INFO, seq, 0, &body).await;
+            }
+            false
+        }
+        Command::RequestUsersDetails { user_ids, input_type } => {
+            if let Some(sn) = conn.as_mut() {
+                let seq = sn.alloc_seq();
+                let body = encode_get_users_details_v2(active_udid, &user_ids, input_type, seq);
+                let _ = sn.send_packet(OP_GET_USERS_DETAILS_V2, seq, 0, &body).await;
+            }
+            false
+        }
+        Command::SyncAll => {
+            if let Some(sn) = conn.as_mut() {
+                if let Ok(mut s) = shared.lock() {
+                    s.push_event(CoreEvent::SyncProgress {
+                        stage: "Syncing groups and contacts...".into(),
+                        percent: 25,
+                    });
+                }
+                let seq1 = sn.alloc_seq();
+                let _ = sn.send_packet(OP_RECOVER_GROUPS, seq1, 0, &encode_recover_groups(active_udid)).await;
+                let seq2 = sn.alloc_seq();
+                let _ = sn.send_packet(OP_RECOVER_GROUP_CHATS, seq2, 0, &encode_recover_group_chats(active_udid)).await;
+                // Request detailed member info for all known groups
+                let group_ids: Vec<u64> = shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.storage.list_chats().ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.is_group && c.group_id > 0)
+                    .map(|c| c.group_id)
+                    .collect();
+                for gid in group_ids {
+                    let seq = sn.alloc_seq();
+                    let _ = sn.send_packet(OP_GET_GROUP_INFO, seq, 0, &encode_get_group_info(active_udid, gid, seq)).await;
+                }
+            }
+            false
+        }
+        Command::MarkChatRead { chat_id } => {
+            if let Ok(mut s) = shared.lock() {
+                let _ = s.storage.mark_chat_read(&chat_id);
+                s.push_event(CoreEvent::ChatsUpdated);
+            }
+            false
+        }
+        Command::DownloadMedia {
+            download_id,
+            bucket,
+            is_photo,
+        } => {
+            if download_id.is_empty() {
+                return false;
+            }
+            let media_dir = shared.lock().map(|s| s.media_dir.clone()).unwrap_or_default();
+            let safe_name: String = download_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let ext = if is_photo { "jpg" } else { "bin" };
+            let target_path = media_dir.join(format!("{safe_name}.{ext}"));
+            if target_path.exists() {
+                let p_str = target_path.to_string_lossy().into_owned();
+                if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.update_media_local_path(&download_id, &p_str);
+                    s.push_event(CoreEvent::MediaDownloaded {
+                        download_id,
+                        local_path: p_str,
+                    });
+                }
+                return false;
+            }
+            let bucket_opt = if bucket.is_empty() { None } else { Some(bucket.as_str()) };
+            if let Ok(bytes) = web.download_media(&download_id, bucket_opt, is_photo).await {
+                if std::fs::write(&target_path, &bytes).is_ok() {
+                    let p_str = target_path.to_string_lossy().into_owned();
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.update_media_local_path(&download_id, &p_str);
+                        s.push_event(CoreEvent::MediaDownloaded {
+                            download_id,
+                            local_path: p_str,
+                        });
+                    }
+                }
+            }
+            false
+        }
+        Command::Logout => {
+            *conn = None;
+            *pending_qr = None;
+            if let Ok(mut s) = shared.lock() {
+                let _ = s.storage.clear_account();
+                s.status.activated = false;
+                s.status.phone_number.clear();
+                s.status.member_id.clear();
+                s.status.display_name.clear();
+                s.status.qr_uri.clear();
+                s.set_state("logged_out", false, "");
+            }
+            false
+        }
+        Command::Shutdown => false,
+    }
+}
+
+/// Processes one incoming SN packet.
+/// Returns `Some((udid, real_user_key))` when QR secondary activation completes and we must reconnect.
+async fn handle_incoming_packet(
+    shared: &Arc<Mutex<SharedState>>,
+    web: &WebApiClient,
+    sn: &mut SnConnection,
+    active_udid: &[u8; 20],
+    pending_qr: &mut Option<(QrKeyPair, [u8; 20], String)>,
+    opcode: u16,
+    body: &[u8],
+) -> Option<([u8; 20], [u8; 32])> {
+    match opcode {
+        OP_KEEP_ALIVE_REPLY => None,
+
+        // Secondary QR activation code pushed by phone scan!
+        OP_SECURE_ACTIVATION_CODE_RECEIVE => {
+            let msg = match SecureActivationCodeReceiveMsg::decode(body) {
+                Ok(m) => m,
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state("error", false, &format!("QR decode error: {e}"));
+                    }
+                    return None;
+                }
+            };
+            // Immediately ACK with opcode 297
+            let ack_seq = sn.alloc_seq();
+            let _ = sn
+                .send_packet(
+                    OP_SECURE_ACTIVATION_CODE_ACK,
+                    ack_seq,
+                    0,
+                    &encode_activation_code_ack(msg.token),
+                )
+                .await;
+
+            let Some((qr_keys, qr_udid, qr_udid_hex)) = pending_qr.take() else {
+                return None;
+            };
+
+            // Decrypt activation code using X25519 -> SHA256 -> HMAC-SHA256 -> Salsa20("hTWZKT3E")
+            let activation_code = if !msg.encrypted_blob.is_empty() {
+                match qr_keys.decrypt_activation_blob(&msg.encrypted_blob) {
+                    Ok(plain) => String::from_utf8_lossy(&plain)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string(),
+                    Err(e) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.set_state("error", false, &format!("QR decrypt failed: {e}"));
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                msg.plain_code.clone()
+            };
+
+            if let Ok(mut s) = shared.lock() {
+                s.set_state("activating", true, "");
+            }
+
+            // Call ActivateUser WebAPI (`Status=1` is OK in Viber WebAPI; accept if DeviceKey present)
+            match web.activate_user(&qr_udid_hex, &activation_code).await {
+                Ok(act) if (act.status == 1 || act.status == 0) && !act.device_key_hex.is_empty() => {
+                    match decode_device_key_hex(&act.device_key_hex) {
+                        Ok(real_key) => {
+                            let phone = if !act.phone_number.is_empty() {
+                                act.phone_number.clone()
+                            } else {
+                                msg.phone_number.clone()
+                            };
+                            let acc = AccountState {
+                                udid_hex: qr_udid_hex,
+                                device_key_hex: act.device_key_hex,
+                                phone_number: phone.clone(),
+                                member_id: act.member_id.clone(),
+                                encrypted_member_id: String::new(),
+                                display_name: phone.clone(),
+                                activated: true,
+                            };
+                            if let Ok(mut s) = shared.lock() {
+                                let _ = s.storage.save_account(&acc);
+                                s.status.phone_number = phone;
+                                s.status.member_id = act.member_id;
+                                s.status.activated = true;
+                            }
+                            return Some((qr_udid, real_key));
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.set_state("error", false, &format!("Bad DeviceKey: {e}"));
+                            }
+                        }
+                    }
+                }
+                Ok(act) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state(
+                            "error",
+                            false,
+                            &format!("ActivateUser status {}: {}", act.status, act.error_message),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.set_state("error", false, &format!("ActivateUser failed: {e}"));
+                    }
+                }
+            }
+            None
+        }
+
+        // SendMessageReply (74)
+        OP_SEND_MESSAGE_REPLY => {
+            if let Ok(rep) = SendMessageReplyMsg::decode(body) {
+                if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.update_message_token_by_seq(rep.seq, rep.message_token);
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // 1:1 Message Received (75)
+        OP_MESSAGE_RECEIVED => {
+            if let Ok(msg) = MessageReceivedMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_MESSAGE_RECEIVED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_message_received_ack(msg.message_token),
+                    )
+                    .await;
+
+                let chat_id = format!("peer:{}", msg.origin_phone_number);
+                let ts = if msg.server_time > 0 {
+                    msg.server_time as i64
+                } else if msg.time_sent > 0 {
+                    msg.time_sent as i64
+                } else {
+                    now_unix_millis() as i64
+                };
+
+                if let Ok(mut s) = shared.lock() {
+                    if !msg.client_name.is_empty() {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: msg.origin_phone_number.clone(),
+                            phone_number: msg.origin_phone_number.clone(),
+                            member_id: msg.peer_emid.clone(),
+                            name: msg.client_name.clone(),
+                            avatar_download_id: String::new(),
+                        });
+                    }
+                    let display_name = s
+                        .storage
+                        .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
+                    let _ = s.storage.upsert_chat(&ChatRecord {
+                        id: chat_id.clone(),
+                        is_group: false,
+                        group_id: 0,
+                        peer_number: msg.origin_phone_number.clone(),
+                        name: display_name.clone(),
+                        avatar_download_id: String::new(),
+                        avatar_local_path: String::new(),
+                        last_message_text: String::new(),
+                        last_message_sender: String::new(),
+                        last_message_time: ts,
+                        unread_count: 0,
+                        is_muted: false,
+                        is_pinned: false,
+                        member_count: 2,
+                    });
+                    let _ = s.storage.upsert_message(&MessageRecord {
+                        token: msg.message_token,
+                        seq: msg.message_seq,
+                        chat_id: chat_id.clone(),
+                        sender_id: msg.origin_phone_number,
+                        sender_name: display_name,
+                        body: msg.text,
+                        media_type: msg.media_type,
+                        download_id: msg.download_id,
+                        bucket: msg.bucket_name,
+                        local_path: String::new(),
+                        timestamp: ts,
+                        is_outgoing: false,
+                        status: 2,
+                    });
+                    s.push_event(CoreEvent::MessagesUpdated { chat_id });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // Group Message Received (101)
+        OP_GROUP_MESSAGE_RECEIVED => {
+            if let Ok(msg) = GroupMessageReceivedMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_MESSAGE_RECEIVED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_message_received_ack(msg.message_token),
+                    )
+                    .await;
+
+                let chat_id = format!("group:{}", msg.group_id);
+                let ts = if msg.server_time > 0 {
+                    msg.server_time as i64
+                } else if msg.time_sent > 0 {
+                    msg.time_sent as i64
+                } else {
+                    now_unix_millis() as i64
+                };
+
+                if let Ok(mut s) = shared.lock() {
+                    if !msg.client_name.is_empty() && !msg.origin_phone_number.is_empty() {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: msg.origin_phone_number.clone(),
+                            phone_number: msg.origin_phone_number.clone(),
+                            member_id: String::new(),
+                            name: msg.client_name.clone(),
+                            avatar_download_id: String::new(),
+                        });
+                    }
+                    let sender_name = s
+                        .storage
+                        .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
+                    let _ = s.storage.upsert_chat(&ChatRecord {
+                        id: chat_id.clone(),
+                        is_group: true,
+                        group_id: msg.group_id,
+                        peer_number: String::new(),
+                        name: msg.group_name,
+                        avatar_download_id: String::new(),
+                        avatar_local_path: String::new(),
+                        last_message_text: String::new(),
+                        last_message_sender: String::new(),
+                        last_message_time: ts,
+                        unread_count: 0,
+                        is_muted: false,
+                        is_pinned: false,
+                        member_count: 0,
+                    });
+                    let _ = s.storage.upsert_participant(&ParticipantRecord {
+                        chat_id: chat_id.clone(),
+                        member_id: msg.origin_phone_number.clone(),
+                        phone_number: msg.origin_phone_number.clone(),
+                        name: sender_name.clone(),
+                        role: 0,
+                        avatar_download_id: String::new(),
+                    });
+                    let _ = s.storage.upsert_message(&MessageRecord {
+                        token: msg.message_token,
+                        seq: msg.message_seq,
+                        chat_id: chat_id.clone(),
+                        sender_id: msg.origin_phone_number,
+                        sender_name,
+                        body: msg.text,
+                        media_type: msg.media_type,
+                        download_id: msg.download_id,
+                        bucket: msg.bucket_name,
+                        local_path: String::new(),
+                        timestamp: ts,
+                        is_outgoing: false,
+                        status: 2,
+                    });
+                    s.push_event(CoreEvent::MessagesUpdated { chat_id });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // Message Delivered (85)
+        OP_MESSAGE_DELIVERED => {
+            if let Ok(msg) = MessageDeliveredMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_MESSAGE_DELIVERED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_message_delivered_ack(msg.message_token),
+                    )
+                    .await;
+                if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.update_message_status(msg.message_token, 2);
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // RecoverGroupsReply (185)
+        OP_RECOVER_GROUPS_REPLY => {
+            if let Ok(rep) = RecoverGroupsReplyMsg::decode(body) {
+                let mut group_ids_to_fetch = Vec::new();
+                if let Ok(mut s) = shared.lock() {
+                    for u in &rep.users {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: u.phone_number.clone(),
+                            phone_number: u.phone_number.clone(),
+                            member_id: String::new(),
+                            name: u.client_name.clone(),
+                            avatar_download_id: u.download_id.clone(),
+                        });
+                    }
+                    for g in &rep.groups {
+                        let chat_id = format!("group:{}", g.group_id);
+                        group_ids_to_fetch.push(g.group_id);
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: chat_id.clone(),
+                            is_group: true,
+                            group_id: g.group_id,
+                            peer_number: String::new(),
+                            name: g.group_name.clone(),
+                            avatar_download_id: g.icon_download_id.clone(),
+                            avatar_local_path: String::new(),
+                            last_message_text: String::new(),
+                            last_message_sender: String::new(),
+                            last_message_time: 0,
+                            unread_count: 0,
+                            is_muted: false,
+                            is_pinned: false,
+                            member_count: g.members.len() as i64,
+                        });
+                        for member_phone in &g.members {
+                            let resolved = s.storage.resolve_display_name(member_phone, "");
+                            let _ = s.storage.upsert_participant(&ParticipantRecord {
+                                chat_id: chat_id.clone(),
+                                member_id: member_phone.clone(),
+                                phone_number: member_phone.clone(),
+                                name: resolved,
+                                role: 0,
+                                avatar_download_id: String::new(),
+                            });
+                        }
+                    }
+                    s.push_event(CoreEvent::SyncProgress {
+                        stage: format!("Loaded {} groups", rep.groups.len()),
+                        percent: 70,
+                    });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+                for gid in group_ids_to_fetch {
+                    let seq = sn.alloc_seq();
+                    let _ = sn
+                        .send_packet(
+                            OP_GET_GROUP_INFO,
+                            seq,
+                            0,
+                            &encode_get_group_info(active_udid, gid, seq),
+                        )
+                        .await;
+                }
+            }
+            None
+        }
+
+        // GetGroupInfoReply (105)
+        OP_GET_GROUP_INFO_REPLY => {
+            if let Ok(info) = GroupInfoReplyMsg::decode(body) {
+                let chat_id = format!("group:{}", info.group_id);
+                if let Ok(mut s) = shared.lock() {
+                    let _ = s.storage.upsert_chat(&ChatRecord {
+                        id: chat_id.clone(),
+                        is_group: true,
+                        group_id: info.group_id,
+                        peer_number: String::new(),
+                        name: info.group_name,
+                        avatar_download_id: info.icon_download_id,
+                        avatar_local_path: String::new(),
+                        last_message_text: String::new(),
+                        last_message_sender: String::new(),
+                        last_message_time: 0,
+                        unread_count: 0,
+                        is_muted: false,
+                        is_pinned: false,
+                        member_count: info.members.len() as i64,
+                    });
+                    for m in &info.members {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: m.phone_number.clone(),
+                            phone_number: m.phone_number.clone(),
+                            member_id: String::new(),
+                            name: m.client_name.clone(),
+                            avatar_download_id: m.download_id.clone(),
+                        });
+                        let _ = s.storage.upsert_participant(&ParticipantRecord {
+                            chat_id: chat_id.clone(),
+                            member_id: m.phone_number.clone(),
+                            phone_number: m.phone_number.clone(),
+                            name: m.client_name.clone(),
+                            role: m.role,
+                            avatar_download_id: m.download_id.clone(),
+                        });
+                    }
+                    s.push_event(CoreEvent::ParticipantsUpdated { chat_id });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                    s.push_event(CoreEvent::SyncProgress {
+                        stage: "Synced".into(),
+                        percent: 100,
+                    });
+                }
+            }
+            None
+        }
+
+        // AddressBookForSecondaryV2 (410)
+        OP_ADDRESS_BOOK_FOR_SECONDARY_V2 => {
+            if let Ok(ab) = AddressBookForSecondaryV2Msg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_ADDRESS_BOOK_FOR_SECONDARY_ACK,
+                        ack_seq,
+                        0,
+                        &encode_address_book_for_secondary_ack(
+                            active_udid,
+                            ab.gen_num,
+                            ab.last_msg,
+                            ab.seq,
+                        ),
+                    )
+                    .await;
+                if let Ok(mut s) = shared.lock() {
+                    for c in &ab.contacts {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: if !c.phone_number.is_empty() {
+                                c.phone_number.clone()
+                            } else {
+                                c.mid.clone()
+                            },
+                            phone_number: c.phone_number.clone(),
+                            member_id: c.mid.clone(),
+                            name: c.client_name.clone(),
+                            avatar_download_id: c.download_id.clone(),
+                        });
+                    }
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // GetUsersDetailsV2Reply (413)
+        OP_GET_USERS_DETAILS_V2_REPLY => {
+            if let Ok(rep) = GetUsersDetailsV2ReplyMsg::decode(body) {
+                if let Ok(mut s) = shared.lock() {
+                    for u in &rep.users {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: if !u.phone_number.is_empty() {
+                                u.phone_number.clone()
+                            } else {
+                                u.mid.clone()
+                            },
+                            phone_number: u.phone_number.clone(),
+                            member_id: u.mid.clone(),
+                            name: u.name.clone(),
+                            avatar_download_id: u.download_id.clone(),
+                        });
+                    }
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // Typing (43 / 102)
+        OP_SEND_USER_IS_TYPING => {
+            let mut r = crate::codec::Reader::new(body);
+            if r.read_fixed::<20>().is_ok() {
+                let from = r.read_string_or_default();
+                let active = r.read_i8_or_default() != 0;
+                if !from.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        let sender = s.storage.resolve_display_name(&from, "");
+                        s.push_event(CoreEvent::Typing {
+                            chat_id: format!("peer:{from}"),
+                            sender,
+                            active,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        OP_SEND_GROUP_USER_IS_TYPING => {
+            let mut r = crate::codec::Reader::new(body);
+            if let Ok(gid) = r.read_u64() {
+                let from = r.read_string_or_default();
+                let active = r.read_i8_or_default() != 0;
+                if let Ok(mut s) = shared.lock() {
+                    let sender = s.storage.resolve_display_name(&from, "");
+                    s.push_event(CoreEvent::Typing {
+                        chat_id: format!("group:{gid}"),
+                        sender,
+                        active,
+                    });
+                }
+            }
+            None
+        }
+
+        _ => None,
+    }
+}

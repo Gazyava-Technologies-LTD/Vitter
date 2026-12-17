@@ -1,0 +1,29 @@
+[package]
+name = "vitter_core"
+version = "0.1.0"
+edition = "2021"
+description = "Autonomous cross-platform Viber protocol core for Vitter"
+
+[lib]
+name = "vitter_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1.7"
+cipher = "0.4"
+hex = "0.4"
+hmac = "0.12"
+quick-xml = "0.36"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+salsa20 = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.41", features = ["full"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }

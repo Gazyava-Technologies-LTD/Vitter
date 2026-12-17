@@ -1,0 +1,607 @@
+//! Cross-platform local SQLite storage (`vitter.db`) for account credentials,
+//! contacts, chats, group participants, and message history.
+
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AccountState {
+    pub udid_hex: String,
+    pub device_key_hex: String,
+    pub phone_number: String,
+    pub member_id: String,
+    pub encrypted_member_id: String,
+    pub display_name: String,
+    pub activated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactRecord {
+    pub id: String,
+    pub phone_number: String,
+    pub member_id: String,
+    pub name: String,
+    pub avatar_download_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRecord {
+    pub id: String,
+    pub is_group: bool,
+    pub group_id: u64,
+    pub peer_number: String,
+    pub name: String,
+    pub avatar_download_id: String,
+    pub avatar_local_path: String,
+    pub last_message_text: String,
+    pub last_message_sender: String,
+    pub last_message_time: i64,
+    pub unread_count: i64,
+    pub is_muted: bool,
+    pub is_pinned: bool,
+    pub member_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParticipantRecord {
+    pub chat_id: String,
+    pub member_id: String,
+    pub phone_number: String,
+    pub name: String,
+    pub role: u32,
+    pub avatar_download_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub token: u64,
+    pub seq: u32,
+    pub chat_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub body: String,
+    pub media_type: u8,
+    pub download_id: String,
+    pub bucket: String,
+    pub local_path: String,
+    pub timestamp: i64,
+    pub is_outgoing: bool,
+    pub status: u8, // 0=sending, 1=sent, 2=delivered, 3=read
+}
+
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    pub fn open(db_path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                udid_hex TEXT NOT NULL DEFAULT '',
+                device_key_hex TEXT NOT NULL DEFAULT '',
+                phone_number TEXT NOT NULL DEFAULT '',
+                member_id TEXT NOT NULL DEFAULT '',
+                encrypted_member_id TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                activated INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                phone_number TEXT NOT NULL DEFAULT '',
+                member_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                avatar_download_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone_number);
+            CREATE INDEX IF NOT EXISTS idx_contacts_mid ON contacts(member_id);
+
+            CREATE TABLE IF NOT EXISTS chats (
+                id TEXT PRIMARY KEY,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                group_id INTEGER NOT NULL DEFAULT 0,
+                peer_number TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                avatar_download_id TEXT NOT NULL DEFAULT '',
+                avatar_local_path TEXT NOT NULL DEFAULT '',
+                last_message_text TEXT NOT NULL DEFAULT '',
+                last_message_sender TEXT NOT NULL DEFAULT '',
+                last_message_time INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                is_muted INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                member_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS participants (
+                chat_id TEXT NOT NULL,
+                member_id TEXT NOT NULL,
+                phone_number TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                role INTEGER NOT NULL DEFAULT 0,
+                avatar_download_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (chat_id, member_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                token INTEGER PRIMARY KEY,
+                seq INTEGER NOT NULL DEFAULT 0,
+                chat_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                media_type INTEGER NOT NULL DEFAULT 0,
+                download_id TEXT NOT NULL DEFAULT '',
+                bucket TEXT NOT NULL DEFAULT '',
+                local_path TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                is_outgoing INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, timestamp DESC, token DESC);
+            "#,
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn load_account(&self) -> Result<Option<AccountState>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated FROM account WHERE id = 1",
+                [],
+                |r| {
+                    Ok(AccountState {
+                        udid_hex: r.get(0)?,
+                        device_key_hex: r.get(1)?,
+                        phone_number: r.get(2)?,
+                        member_id: r.get(3)?,
+                        encrypted_member_id: r.get(4)?,
+                        display_name: r.get(5)?,
+                        activated: r.get::<_, i64>(6)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_account(&self, acc: &AccountState) -> Result<(), StorageError> {
+        self.conn.execute(
+            r#"
+            INSERT INTO account (id, udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated)
+            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                udid_hex = excluded.udid_hex,
+                device_key_hex = excluded.device_key_hex,
+                phone_number = excluded.phone_number,
+                member_id = excluded.member_id,
+                encrypted_member_id = excluded.encrypted_member_id,
+                display_name = excluded.display_name,
+                activated = excluded.activated
+            "#,
+            params![
+                acc.udid_hex,
+                acc.device_key_hex,
+                acc.phone_number,
+                acc.member_id,
+                acc.encrypted_member_id,
+                acc.display_name,
+                if acc.activated { 1 } else { 0 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_account(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "DELETE FROM account; DELETE FROM messages; DELETE FROM participants; DELETE FROM chats; DELETE FROM contacts;",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_contact(&self, c: &ContactRecord) -> Result<(), StorageError> {
+        let key = if !c.id.is_empty() {
+            c.id.clone()
+        } else if !c.member_id.is_empty() {
+            c.member_id.clone()
+        } else {
+            c.phone_number.clone()
+        };
+        if key.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            r#"
+            INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                phone_number = CASE WHEN excluded.phone_number != '' THEN excluded.phone_number ELSE contacts.phone_number END,
+                member_id = CASE WHEN excluded.member_id != '' THEN excluded.member_id ELSE contacts.member_id END,
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
+                avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE contacts.avatar_download_id END
+            "#,
+            params![key, c.phone_number, c.member_id, c.name, c.avatar_download_id],
+        )?;
+        Ok(())
+    }
+
+    /// Resolves a human-readable display name from contacts or participants (never returns empty if any identifier exists).
+    pub fn resolve_display_name(&self, identifier: &str, fallback_name: &str) -> String {
+        if !fallback_name.trim().is_empty() {
+            return fallback_name.trim().to_string();
+        }
+        if identifier.is_empty() {
+            return String::new();
+        }
+        if let Ok(Some(name)) = self
+            .conn
+            .query_row(
+                "SELECT name FROM contacts WHERE (id = ?1 OR phone_number = ?1 OR member_id = ?1) AND name != '' LIMIT 1",
+                params![identifier],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return name;
+        }
+        if let Ok(Some(name)) = self
+            .conn
+            .query_row(
+                "SELECT name FROM participants WHERE (member_id = ?1 OR phone_number = ?1) AND name != '' LIMIT 1",
+                params![identifier],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return name;
+        }
+        identifier.to_string()
+    }
+
+    pub fn upsert_chat(&self, chat: &ChatRecord) -> Result<(), StorageError> {
+        self.conn.execute(
+            r#"
+            INSERT INTO chats (
+                id, is_group, group_id, peer_number, name, avatar_download_id, avatar_local_path,
+                last_message_text, last_message_sender, last_message_time, unread_count, is_muted, is_pinned, member_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+                avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE chats.avatar_download_id END,
+                avatar_local_path = CASE WHEN excluded.avatar_local_path != '' THEN excluded.avatar_local_path ELSE chats.avatar_local_path END,
+                last_message_text = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_text != '' THEN excluded.last_message_text ELSE chats.last_message_text END,
+                last_message_sender = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_sender != '' THEN excluded.last_message_sender ELSE chats.last_message_sender END,
+                last_message_time = MAX(chats.last_message_time, excluded.last_message_time),
+                member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE chats.member_count END
+            "#,
+            params![
+                chat.id,
+                if chat.is_group { 1 } else { 0 },
+                chat.group_id as i64,
+                chat.peer_number,
+                chat.name,
+                chat.avatar_download_id,
+                chat.avatar_local_path,
+                chat.last_message_text,
+                chat.last_message_sender,
+                chat.last_message_time,
+                chat.unread_count,
+                if chat.is_muted { 1 } else { 0 },
+                if chat.is_pinned { 1 } else { 0 },
+                chat.member_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_participant(&self, p: &ParticipantRecord) -> Result<(), StorageError> {
+        let key = if !p.member_id.is_empty() {
+            p.member_id.clone()
+        } else {
+            p.phone_number.clone()
+        };
+        if key.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            r#"
+            INSERT INTO participants (chat_id, member_id, phone_number, name, role, avatar_download_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(chat_id, member_id) DO UPDATE SET
+                phone_number = CASE WHEN excluded.phone_number != '' THEN excluded.phone_number ELSE participants.phone_number END,
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE participants.name END,
+                role = CASE WHEN excluded.role != 0 THEN excluded.role ELSE participants.role END,
+                avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE participants.avatar_download_id END
+            "#,
+            params![
+                p.chat_id,
+                key,
+                p.phone_number,
+                p.name,
+                p.role as i64,
+                p.avatar_download_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_message(&self, m: &MessageRecord) -> Result<(), StorageError> {
+        let resolved_sender = self.resolve_display_name(&m.sender_id, &m.sender_name);
+        self.conn.execute(
+            r#"
+            INSERT INTO messages (
+                token, seq, chat_id, sender_id, sender_name, body, media_type,
+                download_id, bucket, local_path, timestamp, is_outgoing, status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(token) DO UPDATE SET
+                body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
+                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                local_path = CASE WHEN excluded.local_path != '' THEN excluded.local_path ELSE messages.local_path END,
+                status = MAX(messages.status, excluded.status)
+            "#,
+            params![
+                m.token as i64,
+                m.seq as i64,
+                m.chat_id,
+                m.sender_id,
+                resolved_sender,
+                m.body,
+                m.media_type as i64,
+                m.download_id,
+                m.bucket,
+                m.local_path,
+                m.timestamp,
+                if m.is_outgoing { 1 } else { 0 },
+                m.status as i64,
+            ],
+        )?;
+
+        // Keep chat's last_message_text / last_message_time fresh automatically!
+        let preview = if !m.body.is_empty() {
+            m.body.clone()
+        } else {
+            media_preview_label(m.media_type).to_string()
+        };
+        self.conn.execute(
+            r#"
+            UPDATE chats
+            SET last_message_text = ?2,
+                last_message_sender = ?3,
+                last_message_time = ?4,
+                unread_count = unread_count + ?5
+            WHERE id = ?1 AND last_message_time <= ?4
+            "#,
+            params![
+                m.chat_id,
+                preview,
+                resolved_sender,
+                m.timestamp,
+                if m.is_outgoing { 0 } else { 1 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_message_status(&self, token: u64, status: u8) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET status = MAX(status, ?2) WHERE token = ?1",
+            params![token as i64, status as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_message_token_by_seq(&self, seq: u32, real_token: u64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET token = ?2, status = MAX(status, 1) WHERE seq = ?1 AND status = 0",
+            params![seq as i64, real_token as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_media_local_path(&self, download_id: &str, local_path: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET local_path = ?2 WHERE download_id = ?1",
+            params![download_id, local_path],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET avatar_local_path = ?2 WHERE avatar_download_id = ?1",
+            params![download_id, local_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_chat_read(&self, chat_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET unread_count = 0 WHERE id = ?1",
+            params![chat_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_chats(&self) -> Result<Vec<ChatRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT c.id, c.is_group, c.group_id, c.peer_number,
+                   COALESCE(NULLIF(c.name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = c.peer_number OR member_id = c.peer_number LIMIT 1), ''), c.peer_number, c.id),
+                   c.avatar_download_id, c.avatar_local_path,
+                   c.last_message_text, c.last_message_sender, c.last_message_time,
+                   c.unread_count, c.is_muted, c.is_pinned,
+                   MAX(c.member_count, (SELECT COUNT(*) FROM participants p WHERE p.chat_id = c.id))
+            FROM chats c
+            ORDER BY c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ChatRecord {
+                id: r.get(0)?,
+                is_group: r.get::<_, i64>(1)? != 0,
+                group_id: r.get::<_, i64>(2)? as u64,
+                peer_number: r.get(3)?,
+                name: r.get(4)?,
+                avatar_download_id: r.get(5)?,
+                avatar_local_path: r.get(6)?,
+                last_message_text: r.get(7)?,
+                last_message_sender: r.get(8)?,
+                last_message_time: r.get(9)?,
+                unread_count: r.get(10)?,
+                is_muted: r.get::<_, i64>(11)? != 0,
+                is_pinned: r.get::<_, i64>(12)? != 0,
+                member_count: r.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_messages(
+        &self,
+        chat_id: &str,
+        limit: i64,
+        before_timestamp: Option<i64>,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let mut stmt = if before_timestamp.is_some() {
+            self.conn.prepare(
+                r#"
+                SELECT m.token, m.seq, m.chat_id, m.sender_id,
+                       COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status
+                FROM messages m
+                WHERE m.chat_id = ?1 AND m.timestamp < ?2
+                ORDER BY m.timestamp DESC, m.token DESC
+                LIMIT ?3
+                "#,
+            )?
+        } else {
+            self.conn.prepare(
+                r#"
+                SELECT m.token, m.seq, m.chat_id, m.sender_id,
+                       COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status
+                FROM messages m
+                WHERE m.chat_id = ?1
+                ORDER BY m.timestamp DESC, m.token DESC
+                LIMIT ?2
+                "#,
+            )?
+        };
+
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok(MessageRecord {
+                token: r.get::<_, i64>(0)? as u64,
+                seq: r.get::<_, i64>(1)? as u32,
+                chat_id: r.get(2)?,
+                sender_id: r.get(3)?,
+                sender_name: r.get(4)?,
+                body: r.get(5)?,
+                media_type: r.get::<_, i64>(6)? as u8,
+                download_id: r.get(7)?,
+                bucket: r.get(8)?,
+                local_path: r.get(9)?,
+                timestamp: r.get(10)?,
+                is_outgoing: r.get::<_, i64>(11)? != 0,
+                status: r.get::<_, i64>(12)? as u8,
+            })
+        };
+
+        let mut out = Vec::new();
+        if let Some(before) = before_timestamp {
+            let rows = stmt.query_map(params![chat_id, before, limit], mapper)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let rows = stmt.query_map(params![chat_id, limit], mapper)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        // Return chronological order (oldest -> newest) for chat view
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn list_participants(&self, chat_id: &str) -> Result<Vec<ParticipantRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT p.chat_id, p.member_id, p.phone_number,
+                   COALESCE(NULLIF(p.name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = p.phone_number OR member_id = p.member_id LIMIT 1), ''), NULLIF(p.phone_number, ''), p.member_id),
+                   p.role, p.avatar_download_id
+            FROM participants p
+            WHERE p.chat_id = ?1
+            ORDER BY p.role DESC, 4 COLLATE NOCASE ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![chat_id], |r| {
+            Ok(ParticipantRecord {
+                chat_id: r.get(0)?,
+                member_id: r.get(1)?,
+                phone_number: r.get(2)?,
+                name: r.get(3)?,
+                role: r.get::<_, i64>(4)? as u32,
+                avatar_download_id: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, phone_number, member_id, name, avatar_download_id FROM contacts ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ContactRecord {
+                id: r.get(0)?,
+                phone_number: r.get(1)?,
+                member_id: r.get(2)?,
+                name: r.get(3)?,
+                avatar_download_id: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+pub fn media_preview_label(media_type: u8) -> &'static str {
+    match media_type {
+        1 => "[Photo]",
+        2 | 9 => "[Voice message]",
+        3 => "[Video]",
+        4 => "[Sticker]",
+        5 => "[Location]",
+        8 => "[URL]",
+        10 => "[File]",
+        14 => "[GIF]",
+        _ => "[Attachment]",
+    }
+}

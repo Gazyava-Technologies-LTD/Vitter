@@ -1,0 +1,254 @@
+//! Viber Desktop WebAPI client (`activations-dtp.viber.com`) and Media CDN downloader.
+//!
+//! Verified against `Viber.exe` 29.9.2 (`sub_140590840`, `sub_140591590`, `sub_1405933D0`,
+//! `ProductionServerConfig` at `0x144dc3380`).
+
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use reqwest::Client;
+use thiserror::Error;
+
+pub const WEBAPI_BASE: &str = "https://activations-dtp.viber.com/viber/viber.php";
+pub const VIBER_DESKTOP_VERSION: &str = "29.9.2";
+pub const PROTOCOL_VERSION: u16 = 51;
+
+#[derive(Debug, Error)]
+pub enum WebApiError {
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("XML parse error: {0}")]
+    Xml(String),
+    #[error("Viber API status {status}: {message}")]
+    ApiStatus { status: u32, message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PreRegisterResponse {
+    pub status: i32,
+    pub error_code: i32,
+    pub error_message: String,
+    pub qr_code_ttl: i32,
+    pub max_retries: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivateUserResponse {
+    pub status: u32,
+    pub error_message: String,
+    pub device_key_hex: String,
+    pub phone_number: String,
+    pub phone_platform: String,
+    pub member_id: String,
+}
+
+pub struct WebApiClient {
+    http: Client,
+}
+
+impl WebApiClient {
+    pub fn new() -> Result<Self, WebApiError> {
+        let http = Client::builder()
+            .user_agent("Viber/29.9.2")
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+        Ok(Self { http })
+    }
+
+    /// Calls `POST https://activations-dtp.viber.com/viber/viber.php?function=SecondaryPreRegister`.
+    /// Exact tag order, PascalCase names, and raw `XMLDOC=` body verified against `sub_140591C00`,
+    /// `sub_140339720`, and `sub_140594320`.
+    pub async fn secondary_pre_register(&self, udid_hex: &str) -> Result<PreRegisterResponse, WebApiError> {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <SecondaryPreRegisterRequest>\n\
+             <UDID>{udid_hex}</UDID>\n\
+             <PushToken></PushToken>\n\
+             <DeviceType>Desktop</DeviceType>\n\
+             <SystemVersion>{}</SystemVersion>\n\
+             <System>{}</System>\n\
+             <ViberVersion>{VIBER_DESKTOP_VERSION}</ViberVersion>\n\
+             <Language>en-US</Language>\n\
+             </SecondaryPreRegisterRequest>\n",
+            current_os_version(),
+            current_os_name(),
+        );
+        let url = format!("{WEBAPI_BASE}?function=SecondaryPreRegister");
+        let resp_text = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("XMLDOC={xml}"))
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        parse_pre_register_xml(&resp_text)
+    }
+
+    /// Calls `POST https://activations-dtp.viber.com/viber/viber.php?function=ActivateUser`.
+    /// Exact tag order & raw `XMLDOC=` body verified against `sub_140592F50` & `sub_140594320`.
+    pub async fn activate_user(
+        &self,
+        udid_hex: &str,
+        activation_code: &str,
+    ) -> Result<ActivateUserResponse, WebApiError> {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <ActivateUserRequest>\n\
+             <UDID>{udid_hex}</UDID>\n\
+             <ActivationCode>{activation_code}</ActivationCode>\n\
+             <ProtocolVersion>{PROTOCOL_VERSION}</ProtocolVersion>\n\
+             <Language>en-US</Language>\n\
+             <System>{}</System>\n\
+             </ActivateUserRequest>\n",
+            current_os_name(),
+        );
+        let url = format!("{WEBAPI_BASE}?function=ActivateUser");
+        let resp_text = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("XMLDOC={xml}"))
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        parse_activate_user_xml(&resp_text)
+    }
+
+    /// Downloads media or avatar bytes by `download_id` from Viber's CDN.
+    pub async fn download_media(
+        &self,
+        download_id: &str,
+        bucket: Option<&str>,
+        is_photo: bool,
+    ) -> Result<Vec<u8>, WebApiError> {
+        let url = if let Some(b) = bucket.filter(|s| !s.is_empty()) {
+            format!("https://share.cdn.viber.com/group_download?type={b}&id={download_id}&filetype=jpg")
+        } else if is_photo {
+            format!("https://share.viber.com/download_photo.php?dlid={download_id}")
+        } else {
+            format!("https://share.viber.com/download.php?dlid={download_id}")
+        };
+        let bytes = self.http.get(&url).send().await?.error_for_status()?.bytes().await?;
+        Ok(bytes.to_vec())
+    }
+}
+
+pub fn current_os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "MacOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Windows"
+    }
+}
+
+pub fn current_os_version() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "14.0"
+    } else if cfg!(target_os = "linux") {
+        "6.0"
+    } else {
+        "NT10.0"
+    }
+}
+
+pub fn parse_pre_register_xml(xml: &str) -> Result<PreRegisterResponse, WebApiError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut cur_tag = String::new();
+    let mut out = PreRegisterResponse {
+        status: -1,
+        error_code: 0,
+        error_message: String::new(),
+        qr_code_ttl: 1000,
+        max_retries: 0,
+    };
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                cur_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().map_err(|err| WebApiError::Xml(err.to_string()))?;
+                let val = text.trim();
+                match cur_tag.as_str() {
+                    "Status" => out.status = val.parse().unwrap_or(-1),
+                    "ErrorCode" => out.error_code = val.parse().unwrap_or(0),
+                    "ErrorMessage" => out.error_message = val.to_string(),
+                    "QRCodeTTL" => out.qr_code_ttl = val.parse().unwrap_or(1000),
+                    "MaxRetries" => out.max_retries = val.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => cur_tag.clear(),
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(WebApiError::Xml(err.to_string())),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_activate_user_xml(xml: &str) -> Result<ActivateUserResponse, WebApiError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut cur_tag = String::new();
+    let mut out = ActivateUserResponse {
+        status: u32::MAX,
+        error_message: String::new(),
+        device_key_hex: String::new(),
+        phone_number: String::new(),
+        phone_platform: String::new(),
+        member_id: String::new(),
+    };
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                cur_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().map_err(|err| WebApiError::Xml(err.to_string()))?;
+                let val = text.trim();
+                match cur_tag.as_str() {
+                    "Status" => out.status = val.parse().unwrap_or(u32::MAX),
+                    "ErrorMessage" | "Message" => out.error_message = val.to_string(),
+                    "DeviceKey" => out.device_key_hex = val.to_string(),
+                    "PhoneNumber" => out.phone_number = val.to_string(),
+                    "PhonePlatform" => out.phone_platform = val.to_string(),
+                    "MID" => out.member_id = val.to_string(),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => cur_tag.clear(),
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(WebApiError::Xml(err.to_string())),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_activate_user_response() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <ActivateUserResponse>
+            <Status>0</Status>
+            <DeviceKey>0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</DeviceKey>
+            <PhoneNumber>375291234567</PhoneNumber>
+            <PhonePlatform>Android</PhonePlatform>
+            <MID>mid_abc123</MID>
+        </ActivateUserResponse>"#;
+        let parsed = parse_activate_user_xml(xml).unwrap();
+        assert_eq!(parsed.status, 0);
+        assert_eq!(parsed.device_key_hex.len(), 64);
+        assert_eq!(parsed.phone_number, "375291234567");
+        assert_eq!(parsed.member_id, "mid_abc123");
+    }
+}

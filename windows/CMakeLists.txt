@@ -106,3 +106,10 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Bundle autonomous Rust vitter_core.dll next to vitter.exe.
+set(VITTER_CORE_DLL "${CMAKE_CURRENT_SOURCE_DIR}/../native/target/release/vitter_core.dll")
+if(EXISTS "${VITTER_CORE_DLL}")
+  install(FILES "${VITTER_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()

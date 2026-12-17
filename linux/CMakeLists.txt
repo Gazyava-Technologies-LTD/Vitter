@@ -126,3 +126,10 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Bundle autonomous Rust libvitter_core.so into lib/ next to Flutter runtime libs.
+set(VITTER_CORE_SO "${CMAKE_CURRENT_SOURCE_DIR}/../native/target/release/libvitter_core.so")
+if(EXISTS "${VITTER_CORE_SO}")
+  install(FILES "${VITTER_CORE_SO}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()

@@ -16,27 +16,15 @@ class AppStrings {
 
   String get appName => 'Vitter';
   String get appSubtitle =>
-      isRu ? 'Кроссплатформенный клиент Viber' : 'Cross-platform Viber client';
+      isRu ? 'Автономный кроссплатформенный клиент Viber' : 'Autonomous cross-platform Viber client';
 
   // Navigation
   String get navChats => isRu ? 'Чаты' : 'Chats';
-  String get navCalls => isRu ? 'Звонки' : 'Calls';
   String get navSettings => isRu ? 'Настройки' : 'Settings';
 
-  // Login / Engine
+  // Login / Core
   String get startingEngine =>
-      isRu ? 'Запуск ядра Viber…' : 'Starting Viber engine…';
-  String get downloadingEngine =>
-      isRu ? 'Загрузка ядра Viber…' : 'Downloading Viber engine…';
-  String get extractingEngine =>
-      isRu ? 'Распаковка ядра Viber…' : 'Extracting Viber engine…';
-  String get engineNotFoundTitle =>
-      isRu ? 'Ядро Viber не найдено' : 'Viber engine not found';
-  String get engineNotFoundDesc => isRu
-      ? 'Vitter использует оригинальное ядро Viber в фоне без лишнего UI. Нажмите, чтобы скачать и распаковать его автоматически.'
-      : 'Vitter runs the official Viber engine headlessly under the hood. Click below to download and unpack it automatically.';
-  String get downloadEngineBtn =>
-      isRu ? 'Скачать ядро Viber' : 'Download Viber engine';
+      isRu ? 'Подключение к серверам Viber…' : 'Connecting to Viber servers…';
   String get retryConnect => isRu ? 'Повторить подключение' : 'Retry connection';
   String get loginTitle => isRu ? 'Вход в Viber' : 'Sign in to Viber';
   String get loginSubtitle => isRu
@@ -52,38 +40,31 @@ class AppStrings {
   String get activatingTitle =>
       isRu ? 'Активация устройства…' : 'Activating device…';
   String get activatingSubtitle => isRu
-      ? 'Подтвердите вход и синхронизацию истории на телефоне'
-      : 'Confirm sign-in and history sync on your phone';
+      ? 'Подтвердите вход и синхронизацию на телефоне'
+      : 'Confirm sign-in and sync on your phone';
 
   // Chats & Messages
-  String get searchChats => isRu ? 'Поиск чатов и сообщений…' : 'Search chats and messages…';
+  String get searchChats => isRu ? 'Поиск чатов и контактов…' : 'Search chats and contacts…';
   String get noChatsYet => isRu ? 'Чаты пока не загружены' : 'No chats loaded yet';
   String get selectChatPrompt =>
       isRu ? 'Выберите чат слева, чтобы начать общение' : 'Select a chat on the left to start messaging';
   String get messageHint => isRu ? 'Написать сообщение…' : 'Write a message…';
   String get loadEarlier => isRu ? 'Загрузить ранние сообщения' : 'Load earlier messages';
   String get markAllRead => isRu ? 'Прочитать все' : 'Mark all read';
-  String get muteChat => isRu ? 'Без звука' : 'Mute';
-  String get unmuteChat => isRu ? 'Включить звук' : 'Unmute';
-  String get leaveChat => isRu ? 'Покинуть чат' : 'Leave chat';
-  String get audioCall => isRu ? 'Аудиозвонок' : 'Audio call';
-  String get videoCall => isRu ? 'Видеозвонок' : 'Video call';
-  String get endCall => isRu ? 'Завершить' : 'End call';
-  String get attachFile => isRu ? 'Прикрепить файл' : 'Attach file';
+  String get syncNow => isRu ? 'Синхронизировать' : 'Sync now';
   String get participants => isRu ? 'Участники' : 'Participants';
   String participantsCount(int n) =>
       isRu ? '$n участников' : '$n participants';
   String get adminBadge => isRu ? 'Админ' : 'Admin';
   String get noParticipants =>
       isRu ? 'Список участников пуст' : 'No participants found';
+  String typingLabel(String sender) =>
+      isRu ? '$sender печатает…' : '$sender is typing…';
+  String get noMessagesYet =>
+      isRu ? 'Сообщений пока нет' : 'No messages yet';
 
   // Settings
   String get settingsAccount => isRu ? 'Аккаунт Viber' : 'Viber Account';
-  String get settingsMedia => isRu ? 'Медиа и устройства' : 'Media & Devices';
-  String get settingsAutoDownload =>
-      isRu ? 'Автозагрузка медиа' : 'Auto-download media';
-  String get settingsAutoPlay =>
-      isRu ? 'Автовоспроизведение видео' : 'Auto-play videos';
   String get settingsAppearance => isRu ? 'Оформление' : 'Appearance';
   String get settingsTheme => isRu ? 'Тема' : 'Theme';
   String get themeSystem => isRu ? 'Системная' : 'System';
@@ -96,21 +77,22 @@ class AppStrings {
       isRu ? 'Проверить обновления' : 'Check for updates';
   String get upToDate =>
       isRu ? 'Установлена последняя версия' : 'You are up to date';
-  String get settingsEngine => isRu ? 'Ядро и мост' : 'Engine & Bridge';
+  String get settingsEngine => isRu ? 'Автономное ядро' : 'Autonomous Core';
+  String get coreStatusReady =>
+      isRu ? 'vitter_core (Rust) работает автономно без Viber.exe' : 'vitter_core (Rust) running standalone without Viber.exe';
   String get deactivateViber =>
-      isRu ? 'Деактивировать Viber на этом ПК' : 'Deactivate Viber on this PC';
+      isRu ? 'Выйти из аккаунта на этом ПК' : 'Sign out on this PC';
 
-  // History Sync (Viber.RestoreHistoryManager)
+  // History Sync
   String get syncHistoryTitle =>
-      isRu ? 'Синхронизация истории чатов' : 'Sync chat history';
+      isRu ? 'Синхронизация чатов и групп' : 'Sync chats & groups';
   String get syncHistoryDesc => isRu
-      ? 'Перенести историю сообщений и чатов с вашего телефона в Vitter. Подтвердите запрос в Viber на телефоне.'
-      : 'Transfer your messages and chats from your phone to Vitter. Approve the prompt in Viber on your phone.';
+      ? 'Загрузить актуальный список групп, участников и контактов напрямую с серверов Viber.'
+      : 'Fetch your latest groups, participants, and contacts directly from Viber servers.';
   String get syncHistoryStart =>
-      isRu ? 'Синхронизировать с телефона' : 'Sync from phone';
-  String get syncHistoryCancel => isRu ? 'Отменить' : 'Cancel';
+      isRu ? 'Синхронизировать сейчас' : 'Sync now';
   String get syncHistoryInProgress =>
-      isRu ? 'Синхронизация истории…' : 'Syncing chat history…';
+      isRu ? 'Синхронизация…' : 'Syncing…';
 
   // Updates (1:1 with Material Share)
   String get updateAvailableTitle =>

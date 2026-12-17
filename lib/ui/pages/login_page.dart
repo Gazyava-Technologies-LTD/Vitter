@@ -33,7 +33,11 @@ class LoginPage extends StatelessWidget {
                 color: cs.primaryContainer,
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Icon(Icons.forum_rounded, size: 18, color: cs.onPrimaryContainer),
+              child: Icon(
+                Icons.forum_rounded,
+                size: 18,
+                color: cs.onPrimaryContainer,
+              ),
             ),
             const SizedBox(width: 10),
             Text(tr.appName),
@@ -75,82 +79,8 @@ class LoginPage extends StatelessWidget {
     AppStrings tr,
   ) {
     switch (controller.phase) {
-      case ViberSessionPhase.engineMissing:
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_download_rounded, size: 52, color: cs.primary),
-            const SizedBox(height: 16),
-            Text(
-              tr.engineNotFoundTitle,
-              style: theme.textTheme.headlineSmall,
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 10),
-            Text(
-              tr.engineNotFoundDesc,
-              style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-              textAlign: TextAlign.center,
-            ),
-            if (controller.statusError != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                controller.statusError!,
-                style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
-                textAlign: TextAlign.center,
-              ),
-            ],
-            const SizedBox(height: 22),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                FilledButton.icon(
-                  onPressed: controller.downloadAndStartEngine,
-                  icon: const Icon(Icons.download_rounded),
-                  label: Text(tr.downloadEngineBtn),
-                ),
-                const SizedBox(width: 10),
-                OutlinedButton(
-                  onPressed: controller.initialize,
-                  child: Text(tr.retryConnect),
-                ),
-              ],
-            ),
-          ],
-        );
-
-      case ViberSessionPhase.downloadingEngine:
-        final pct = (controller.downloadProgress * 100).round();
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.downloading_rounded, size: 48, color: cs.primary),
-            const SizedBox(height: 16),
-            Text(
-              controller.extractingEngine ? tr.extractingEngine : tr.downloadingEngine,
-              style: theme.textTheme.titleLarge,
-            ),
-            const SizedBox(height: 16),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(ExpressiveShape.extraSmall),
-              child: LinearProgressIndicator(
-                minHeight: 8,
-                value: controller.extractingEngine ? null : controller.downloadProgress,
-              ),
-            ),
-            if (!controller.extractingEngine) ...[
-              const SizedBox(height: 8),
-              Text(
-                '$pct%',
-                style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-            ],
-          ],
-        );
-
       case ViberSessionPhase.idle:
       case ViberSessionPhase.startingEngine:
-      case ViberSessionPhase.loginWelcome:
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -172,7 +102,9 @@ class LoginPage extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr.activatingSubtitle,
-              style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
               textAlign: TextAlign.center,
             ),
           ],
@@ -194,13 +126,17 @@ class LoginPage extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 controller.qrState.errorMessage,
-                style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
                 textAlign: TextAlign.center,
               ),
             ],
             const SizedBox(height: 20),
             FilledButton(
-              onPressed: controller.dismissLoginError,
+              onPressed: controller.coreLoaded
+                  ? controller.dismissLoginError
+                  : controller.initialize,
               child: Text(tr.retryConnect),
             ),
           ],
@@ -216,7 +152,9 @@ class LoginPage extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               tr.loginSubtitle,
-              style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 22),

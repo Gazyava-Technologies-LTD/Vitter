@@ -59,185 +59,173 @@ class _SettingsPageState extends State<SettingsPage> {
     final tr = AppStrings.of(context);
     final ctrl = widget.controller;
     final acc = ctrl.account;
-    final st = ctrl.settings;
 
     return Scaffold(
       appBar: AppBar(
         title: Text(tr.navSettings),
       ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: ListView(
-            padding: const EdgeInsets.all(20),
-            children: [
-              // Account card
-              if (acc.phone.isNotEmpty || acc.engineVersion.isNotEmpty) ...[
-                _SectionTitle(tr.settingsAccount),
-                Card(
-                  elevation: 0,
-                  color: cs.surfaceContainerLow,
-                  child: Column(
-                    children: [
-                      ListTile(
-                        leading: const Icon(Icons.person_rounded),
-                        title: Text(acc.phone.isNotEmpty ? acc.phone : 'Viber'),
-                        subtitle: Text(
-                          [
-                            if (acc.balanceString.isNotEmpty)
-                              'Viber Out: ${acc.balanceString}',
-                            if (acc.engineVersion.isNotEmpty)
-                              'Engine ${acc.engineVersion}',
-                          ].join(' · '),
-                        ),
-                      ),
-                      ListTile(
-                        leading: const Icon(Icons.sync_rounded),
-                        title: Text(tr.syncHistoryTitle),
-                        subtitle: Text(tr.syncHistoryDesc),
-                        trailing: FilledButton.tonal(
-                          onPressed: ctrl.startHistorySync,
-                          child: Text(tr.syncHistoryStart),
-                        ),
-                      ),
-                      ListTile(
-                        leading: Icon(Icons.logout_rounded, color: cs.error),
-                        title: Text(
-                          tr.deactivateViber,
-                          style: TextStyle(color: cs.error),
-                        ),
-                        onTap: ctrl.deactivateViber,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-              ],
-
-              // Viber Media Settings
-              _SectionTitle(tr.settingsMedia),
-              Card(
-                elevation: 0,
-                color: cs.surfaceContainerLow,
-                child: Column(
-                  children: [
-                    SwitchListTile(
-                      title: Text(tr.settingsAutoDownload),
-                      value: st.autoDownloadMedia,
-                      onChanged: ctrl.setAutoDownloadMedia,
-                    ),
-                    SwitchListTile(
-                      title: Text(tr.settingsAutoPlay),
-                      value: st.autoPlayVideos,
-                      onChanged: ctrl.setAutoPlayVideos,
-                    ),
-                    if (st.activeAudioInput.isNotEmpty ||
-                        st.activeAudioOutput.isNotEmpty)
-                      ListTile(
-                        leading: const Icon(Icons.headset_mic_rounded),
-                        title: Text(
-                          '${st.activeAudioInput} / ${st.activeAudioOutput}',
-                        ),
-                        subtitle: Text(
-                          'Audio inputs: ${st.audioInputCount} · Cameras: ${st.videoInputCount}',
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 20),
-
-              // Appearance
-              _SectionTitle(tr.settingsAppearance),
-              Card(
-                elevation: 0,
-                color: cs.surfaceContainerLow,
-                child: Column(
-                  children: [
-                    ListTile(
-                      leading: const Icon(Icons.palette_rounded),
-                      title: Text(tr.settingsTheme),
-                      trailing: SegmentedButton<ThemeMode>(
-                        segments: [
-                          ButtonSegment(
-                            value: ThemeMode.system,
-                            label: Text(tr.themeSystem),
+      body: ListenableBuilder(
+        listenable: ctrl,
+        builder: (context, _) {
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680),
+              child: ListView(
+                padding: const EdgeInsets.all(20),
+                children: [
+                  // Account card
+                  if (acc.phone.isNotEmpty || acc.contactId.isNotEmpty) ...[
+                    _SectionTitle(tr.settingsAccount),
+                    Card(
+                      elevation: 0,
+                      color: cs.surfaceContainerLow,
+                      child: Column(
+                        children: [
+                          ListTile(
+                            leading: const Icon(Icons.person_rounded),
+                            title: Text(
+                              acc.displayName.isNotEmpty
+                                  ? acc.displayName
+                                  : (acc.phone.isNotEmpty
+                                      ? acc.phone
+                                      : 'Viber'),
+                            ),
+                            subtitle: Text(
+                              [
+                                if (acc.phone.isNotEmpty) acc.phone,
+                                acc.engineVersion,
+                              ].join(' · '),
+                            ),
                           ),
-                          ButtonSegment(
-                            value: ThemeMode.light,
-                            label: Text(tr.themeLight),
+                          ListTile(
+                            leading: const Icon(Icons.sync_rounded),
+                            title: Text(tr.syncHistoryTitle),
+                            subtitle: Text(tr.syncHistoryDesc),
+                            trailing: FilledButton.tonal(
+                              onPressed: ctrl.startHistorySync,
+                              child: Text(tr.syncHistoryStart),
+                            ),
                           ),
-                          ButtonSegment(
-                            value: ThemeMode.dark,
-                            label: Text(tr.themeDark),
+                          ListTile(
+                            leading: Icon(
+                              Icons.logout_rounded,
+                              color: cs.error,
+                            ),
+                            title: Text(
+                              tr.deactivateViber,
+                              style: TextStyle(color: cs.error),
+                            ),
+                            onTap: () {
+                              ctrl.deactivateViber();
+                              Navigator.of(context).pop();
+                            },
                           ),
                         ],
-                        selected: {ctrl.themeMode},
-                        onSelectionChanged: (s) => ctrl.setThemeMode(s.first),
                       ),
                     ),
-                    SwitchListTile(
-                      secondary: const Icon(Icons.color_lens_rounded),
-                      title: Text(tr.settingsDynamicColor),
-                      value: ctrl.useDynamicColor,
-                      onChanged: ctrl.setUseDynamicColor,
-                    ),
+                    const SizedBox(height: 20),
                   ],
-                ),
-              ),
-              const SizedBox(height: 20),
 
-              // Updates (Material Share style)
-              _SectionTitle(tr.settingsUpdates),
-              Card(
-                elevation: 0,
-                color: cs.surfaceContainerLow,
-                child: ListTile(
-                  leading: const Icon(Icons.system_update_alt_rounded),
-                  title: Text('Vitter v$currentAppVersion'),
-                  subtitle: Text(
-                    'GitHub Releases · Ed25519 SHA256SUMS (${UpdateService.owner}/${UpdateService.repo})',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
+                  // Appearance
+                  _SectionTitle(tr.settingsAppearance),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          leading: const Icon(Icons.palette_rounded),
+                          title: Text(tr.settingsTheme),
+                          trailing: SegmentedButton<ThemeMode>(
+                            segments: [
+                              ButtonSegment(
+                                value: ThemeMode.system,
+                                label: Text(tr.themeSystem),
+                              ),
+                              ButtonSegment(
+                                value: ThemeMode.light,
+                                label: Text(tr.themeLight),
+                              ),
+                              ButtonSegment(
+                                value: ThemeMode.dark,
+                                label: Text(tr.themeDark),
+                              ),
+                            ],
+                            selected: {ctrl.themeMode},
+                            onSelectionChanged: (s) =>
+                                ctrl.setThemeMode(s.first),
+                          ),
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.color_lens_rounded),
+                          title: Text(tr.settingsDynamicColor),
+                          value: ctrl.useDynamicColor,
+                          onChanged: ctrl.setUseDynamicColor,
+                        ),
+                      ],
                     ),
                   ),
-                  trailing: _checkingUpdate
-                      ? const SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : FilledButton.tonal(
-                          onPressed: _checkForUpdates,
-                          child: Text(tr.checkUpdates),
-                        ),
-                ),
-              ),
-              const SizedBox(height: 20),
+                  const SizedBox(height: 20),
 
-              // Engine & Bridge
-              _SectionTitle(tr.settingsEngine),
-              Card(
-                elevation: 0,
-                color: cs.surfaceContainerLow,
-                child: ListTile(
-                  leading: Icon(
-                    ctrl.bridgeConnected
-                        ? Icons.link_rounded
-                        : Icons.link_off_rounded,
-                    color: ctrl.bridgeConnected ? cs.primary : cs.error,
+                  // Updates (Material Share style)
+                  _SectionTitle(tr.settingsUpdates),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: ListTile(
+                      leading: const Icon(Icons.system_update_alt_rounded),
+                      title: Text('Vitter v$currentAppVersion'),
+                      subtitle: Text(
+                        'GitHub Releases · Ed25519 SHA256SUMS (${UpdateService.owner}/${UpdateService.repo})',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      trailing: _checkingUpdate
+                          ? const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : FilledButton.tonal(
+                              onPressed: _checkForUpdates,
+                              child: Text(tr.checkUpdates),
+                            ),
+                    ),
                   ),
-                  title: Text(
-                    ctrl.bridgeConnected
-                        ? 'vitter_bridge connected'
-                        : 'vitter_bridge disconnected',
+                  const SizedBox(height: 20),
+
+                  // Autonomous Core
+                  _SectionTitle(tr.settingsEngine),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: ListTile(
+                      leading: Icon(
+                        ctrl.coreLoaded
+                            ? Icons.memory_rounded
+                            : Icons.error_outline_rounded,
+                        color: ctrl.coreLoaded ? cs.primary : cs.error,
+                      ),
+                      title: Text(
+                        ctrl.coreLoaded
+                            ? tr.coreStatusReady
+                            : 'vitter_core not loaded',
+                      ),
+                      subtitle: Text(
+                        [
+                          if (ctrl.coreLibraryPath != null)
+                            ctrl.coreLibraryPath!,
+                          if (ctrl.dataDirPath != null) ctrl.dataDirPath!,
+                        ].join('\n'),
+                      ),
+                    ),
                   ),
-                  subtitle: Text(ctrl.engineDir ?? '—'),
-                ),
+                ],
               ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
   }

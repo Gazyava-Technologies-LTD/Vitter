@@ -1,9 +1,6 @@
 enum ViberSessionPhase {
   idle,
-  engineMissing,
-  downloadingEngine,
   startingEngine,
-  loginWelcome,
   loginQr,
   loginActivating,
   loginError,
@@ -30,16 +27,16 @@ class ViberAccount {
   const ViberAccount({
     this.contactId = '',
     this.phone = '',
+    this.displayName = '',
     this.avatarPath = '',
-    this.balanceString = '',
     this.connected = false,
-    this.engineVersion = '',
+    this.engineVersion = 'vitter_core 0.1.0 (protocol 51)',
   });
 
   final String contactId;
   final String phone;
+  final String displayName;
   final String avatarPath;
-  final String balanceString;
   final bool connected;
   final String engineVersion;
 }
@@ -48,104 +45,94 @@ class ViberChat {
   const ViberChat({
     required this.id,
     required this.name,
+    this.groupId = 0,
+    this.peerNumber = '',
     this.lastMessage = '',
+    this.lastMessageSender = '',
+    this.lastMessageTime = 0,
     this.timestamp = '',
     this.unreadCount = 0,
+    this.avatarDownloadId = '',
     this.avatarPath = '',
     this.isMuted = false,
+    this.isPinned = false,
     this.isGroup = false,
-    this.isChannel = false,
-    this.isCommunity = false,
-    this.isBot = false,
-    this.isVerified = false,
-    this.isReadOnly = false,
+    this.memberCount = 0,
   });
 
   final String id;
   final String name;
+  final int groupId;
+  final String peerNumber;
   final String lastMessage;
+  final String lastMessageSender;
+  final int lastMessageTime;
   final String timestamp;
   final int unreadCount;
+  final String avatarDownloadId;
   final String avatarPath;
   final bool isMuted;
+  final bool isPinned;
   final bool isGroup;
-  final bool isChannel;
-  final bool isCommunity;
-  final bool isBot;
-  final bool isVerified;
-  final bool isReadOnly;
+  final int memberCount;
 }
 
 class ViberMessage {
   const ViberMessage({
     required this.id,
     required this.text,
+    this.senderId = '',
     this.senderName = '',
+    this.rawTimestamp = 0,
     this.timestamp = '',
     this.isOutgoing = false,
+    this.mediaType = 0,
+    this.downloadId = '',
+    this.bucket = '',
     this.mediaPath = '',
-    this.type = 'text',
+    this.status = 0,
   });
 
   final String id;
   final String text;
+  final String senderId;
   final String senderName;
+  final int rawTimestamp;
   final String timestamp;
   final bool isOutgoing;
+  final int mediaType;
+  final String downloadId;
+  final String bucket;
   final String mediaPath;
-  final String type;
+  final int status;
 }
 
-class ViberCallState {
-  const ViberCallState({
-    this.isActive = false,
-    this.isEstablished = false,
-    this.isInProgress = false,
-    this.isVideo = false,
-    this.isMuted = false,
-    this.chatId = '',
-    this.contactId = '',
-    this.sharingPaused = false,
+class ViberContact {
+  const ViberContact({
+    required this.id,
+    this.phoneNumber = '',
+    this.memberId = '',
+    this.name = '',
+    this.avatarDownloadId = '',
   });
 
-  final bool isActive;
-  final bool isEstablished;
-  final bool isInProgress;
-  final bool isVideo;
-  final bool isMuted;
-  final String chatId;
-  final String contactId;
-  final bool sharingPaused;
-}
-
-class ViberSettingsData {
-  const ViberSettingsData({
-    this.autoDownloadMedia = true,
-    this.autoPlayVideos = true,
-    this.activeAudioInput = '',
-    this.activeAudioOutput = '',
-    this.audioInputCount = 0,
-    this.videoInputCount = 0,
-  });
-
-  final bool autoDownloadMedia;
-  final bool autoPlayVideos;
-  final String activeAudioInput;
-  final String activeAudioOutput;
-  final int audioInputCount;
-  final int videoInputCount;
+  final String id;
+  final String phoneNumber;
+  final String memberId;
+  final String name;
+  final String avatarDownloadId;
 }
 
 class ViberSyncState {
   const ViberSyncState({
-    this.available = false,
     this.active = false,
     this.progress = 0.0,
+    this.stage = '',
   });
 
-  final bool available;
   final bool active;
   final double progress;
+  final String stage;
 }
 
 class ViberMember {
@@ -153,6 +140,7 @@ class ViberMember {
     required this.contactId,
     required this.name,
     this.phone = '',
+    this.avatarDownloadId = '',
     this.avatarPath = '',
     this.isAdmin = false,
   });
@@ -160,6 +148,7 @@ class ViberMember {
   final String contactId;
   final String name;
   final String phone;
+  final String avatarDownloadId;
   final String avatarPath;
   final bool isAdmin;
 }

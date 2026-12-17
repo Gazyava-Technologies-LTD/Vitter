@@ -1,0 +1,1027 @@
+//! Wire encoders and decoders for Viber SN protocol messages (v29.9.2 / protocol_ver = 51).
+//!
+//! Every field order and primitive size matches `Viber.exe` 29.9.2 (`SimpleRTTI` + hand-coded parsers).
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::codec::{CodecError, Reader, Writer};
+use crate::web_api::{current_os_name, current_os_version, PROTOCOL_VERSION, VIBER_DESKTOP_VERSION};
+
+// ---- Opcodes ----
+pub const OP_LOGIN_REPLY: u16 = 2;
+pub const OP_KEEP_ALIVE: u16 = 6;
+pub const OP_KEEP_ALIVE_REPLY: u16 = 7;
+pub const OP_USER_IS_TYPING: u16 = 42;
+pub const OP_SEND_USER_IS_TYPING: u16 = 43;
+pub const OP_SEND_MESSAGE: u16 = 73;
+pub const OP_SEND_MESSAGE_REPLY: u16 = 74;
+pub const OP_MESSAGE_RECEIVED: u16 = 75;
+pub const OP_MESSAGE_RECEIVED_ACK: u16 = 76;
+pub const OP_MESSAGE_DELIVERED: u16 = 85;
+pub const OP_MESSAGE_DELIVERED_ACK: u16 = 86;
+pub const OP_SECURE_LOGIN: u16 = 89;
+pub const OP_LOGIN_CHALLENGE: u16 = 90;
+pub const OP_LOGIN_RESPONSE: u16 = 91;
+pub const OP_LOGIN_DONE: u16 = 92;
+pub const OP_SEND_GROUP_MSG: u16 = 99;
+pub const OP_GROUP_MESSAGE_RECEIVED: u16 = 101;
+pub const OP_SEND_GROUP_USER_IS_TYPING: u16 = 102;
+pub const OP_GROUP_USER_IS_TYPING: u16 = 103;
+pub const OP_GET_GROUP_INFO: u16 = 104;
+pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
+pub const OP_SYNC_CONVERSATION: u16 = 163;
+pub const OP_SYNC_GROUP: u16 = 129;
+pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
+pub const OP_RECOVER_GROUPS: u16 = 184;
+pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
+pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
+pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
+pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
+pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
+pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
+pub const OP_RECOVER_GROUP_CHATS: u16 = 449;
+pub const OP_RECOVER_GROUP_CHATS_REPLY: u16 = 450;
+pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
+pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
+pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
+pub const OP_GET_PERSONAL_DETAILS_REPLY: u16 = 729;
+
+/// Desktop platform constants verified in `sub_14022E190` & `sub_141146DC0`.
+pub const SYSTEM_TYPE_WINDOWS_DESKTOP: u16 = 4;
+pub const SYSTEM_TYPE_MACOS_DESKTOP: u16 = 5;
+pub const SYSTEM_TYPE_LINUX_DESKTOP: u16 = 6;
+pub const DEFAULT_LOGIN_FLAGS: u8 = 3;
+pub const DEFAULT_CLIENT_FLAGS: u64 = 0x2000;
+/// `(patch + 10 * (minor + 10 * major)) | 0x3000` for 29.9.2 -> `(2 + 10*(9 + 10*29)) | 0x3000` = `0x3BBA`
+pub const APP_VER_PACKED: u16 = (2 + 10 * (9 + 10 * 29)) | 0x3000;
+pub const DEFAULT_SYS_FEATURES: u32 = ((PROTOCOL_VERSION as u32) << 16) | 0x492;
+
+pub fn current_system_type() -> u16 {
+    if cfg!(target_os = "macos") {
+        SYSTEM_TYPE_MACOS_DESKTOP
+    } else if cfg!(target_os = "linux") {
+        SYSTEM_TYPE_LINUX_DESKTOP
+    } else {
+        SYSTEM_TYPE_WINDOWS_DESKTOP
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+// =========================================================================
+// Handshake Messages (89, 90, 91, 2)
+// =========================================================================
+
+/// `CKeepAliveMsg` (opcode 6, 45 bytes, `sub_14115E7B0` -> `sub_1411655B0` + `sub_141168850`).
+pub fn encode_keep_alive() -> Vec<u8> {
+    let mut w = Writer::new();
+    // `sub_1411655B0` (18 bytes)
+    w.write_u8(1); // network/active state
+    w.write_u8(0);
+    w.write_u64(now_unix_secs()); // timestamp in seconds
+    w.write_u64(0);
+    // `sub_14115E7B0` middle (3 bytes)
+    w.write_u8(0);
+    w.write_u16(0);
+    // `sub_141168850` (20 bytes: 5x u32 stats)
+    for _ in 0..5 {
+        w.write_u32(0);
+    }
+    // `sub_14115E7B0` tail (4 bytes)
+    w.write_u32(0);
+    let bytes = w.into_bytes();
+    debug_assert_eq!(bytes.len(), 45);
+    bytes
+}
+
+/// `CSecureLoginMsg` (opcode 89, 84 bytes).
+pub fn encode_secure_login(cid: u32, udid: &[u8; 20], system_type: u16) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u32(cid);
+    w.write_raw(udid);
+    w.write_u8(DEFAULT_LOGIN_FLAGS);
+    w.write_u32(0); // reconnect_counter
+    w.write_raw(&[0u8; 32]); // reconnect_mac
+    w.write_u16(system_type);
+    w.write_u64(DEFAULT_CLIENT_FLAGS);
+    w.write_u16(PROTOCOL_VERSION);
+    w.write_u8(1); // network_type = WiFi/Ethernet
+    w.write_u16(0); // mcc
+    w.write_u64(now_unix_secs());
+    let bytes = w.into_bytes();
+    debug_assert_eq!(bytes.len(), 84);
+    bytes
+}
+
+/// `CLoginChallengeMsg` (opcode 90, `sub_141352430`).
+#[derive(Debug, Clone)]
+pub struct LoginChallengeMsg {
+    pub ver_flags: u32,
+    pub challenge: [u8; 32],
+    pub server_ts1: u64,
+}
+
+impl LoginChallengeMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let ver_flags = r.read_u32()?;
+        let challenge = r.read_fixed::<32>()?;
+        // Optional ipv4(4) + ipv6(16) + port(2) + ts1(8) + ts2(8)
+        let server_ts1 = if r.remaining() >= 30 {
+            r.skip(22);
+            r.read_u64_or_default()
+        } else {
+            0
+        };
+        Ok(Self {
+            ver_flags,
+            challenge,
+            server_ts1,
+        })
+    }
+}
+
+/// `CLoginResponseMsg` (opcode 91, complete chain `sub_14115F9E0` -> `sub_141164170` +
+/// `sub_141164D90` -> `sub_141168C50` -> `sub_14116E280` -> `sub_14116F370` -> `sub_14116F770`).
+pub fn encode_login_response(
+    udid: &[u8; 20],
+    system_type: u16,
+    mac: &[u8; 32],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    // Prefix (`sub_14115F9E0` -> `sub_141164170`):
+    w.write_raw(udid);
+    w.write_u16(PROTOCOL_VERSION);
+    w.write_u16(system_type);
+    w.write_u16(APP_VER_PACKED);
+    w.write_u8(1); // v72 = 1
+
+    // Base `sub_14116F770`:
+    w.write_raw(mac);
+    w.write_u8(2); // v75 flags (2 = desktop standard)
+    // device_info (`sub_141170560` -> `sub_141170400` -> `sub_141170290` -> `sub_14116FFD0`):
+    w.write_u8(1); // network_type = 1
+    w.write_string("Vitter"); // str1 (device model)
+    w.write_string(current_os_name()); // str2 (OS name)
+    w.write_string(current_os_version()); // str3 (OS version)
+    w.write_u16(0); // u16_val
+    w.write_u8(0); // byte_val
+    w.write_string(VIBER_DESKTOP_VERSION); // str4 (viber version)
+    w.write_string("en-US"); // str5 (language)
+    w.write_string(""); // str6
+    w.write_string(""); // str7
+    w.write_u32(DEFAULT_SYS_FEATURES);
+    w.write_u64(DEFAULT_CLIENT_FLAGS);
+    w.write_u32(0); // extra u32
+    w.write_u16(0); // mcc
+
+    // `sub_14116F370`:
+    w.write_u8(0);
+    w.write_string("");
+
+    // `sub_14116E280`:
+    w.write_u16(0);
+    w.write_u16(0);
+    w.write_string("");
+
+    // `sub_141168C50`:
+    w.write_raw(&[0u8; 32]); // key/token 32B
+    w.write_u32(0);
+    w.write_raw(&[0u8; 64]); // `sub_14116BA50` 32B + 32B
+    w.write_u16(0); // `sub_14109E960` string array count = 0
+
+    // `sub_141164D90`:
+    w.write_u64(0);
+    w.write_string("");
+
+    // `sub_14115F9E0` tail:
+    w.write_string("");
+
+    w.into_bytes()
+}
+
+/// `CLoginReplyMsg` (opcode 2, 27 `SimpleRTTI` fields).
+#[derive(Debug, Clone, Default)]
+pub struct LoginReplyMsg {
+    pub cid: u32,
+    pub keep_alive_interval: u16,
+    pub login_status: u16,
+    pub encode_type: u16,
+    pub random_buffer: Vec<u8>,
+    pub vo_group: u8,
+    pub flags: u8,
+    pub new_number: String,
+    pub encrypted_phone_number: String,
+    pub download_url: String,
+    pub download_photo_url: String,
+    pub pg_encrypted_phone_number: String,
+    pub member_id: String,
+    pub encrypted_member_id: String,
+    pub geo_country_code: String,
+}
+
+impl LoginReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let cid = r.read_u32()?;
+        let keep_alive_interval = r.read_u16()?;
+        let login_status = r.read_u16()?;
+        let encode_type = r.read_u16_or_default();
+        let random_buffer = r.read_bytes_u16_or_default();
+        let vo_group = r.read_u8_or_default();
+        let flags = r.read_u8_or_default();
+        let new_number = r.read_string_or_default();
+        let encrypted_phone_number = r.read_string_or_default();
+        // MediaUrlFormatters (6 strings)
+        let download_url = r.read_string_or_default();
+        let _unblocker_dl = r.read_string_or_default();
+        let download_photo_url = r.read_string_or_default();
+        let _unblocker_photo = r.read_string_or_default();
+        let _download_pg = r.read_string_or_default();
+        let _unblocker_pg = r.read_string_or_default();
+        let pg_encrypted_phone_number = r.read_string_or_default();
+        let _reserved = r.read_u16_or_default();
+        let _ext_flags = r.read_u32_or_default();
+        let _suggest_upgrade = r.read_u16_or_default();
+        let _recommended_ver = r.read_u32_or_default();
+        let member_id = r.read_string_or_default();
+        let _client_cfg = r.read_string_or_default();
+        let _spammer_block = r.read_string_or_default();
+        let _has_desktop = r.read_i8_or_default();
+        let _viber_id_ver = r.read_u32_or_default();
+        let encrypted_member_id = r.read_string_or_default();
+        let _vln_sub = r.read_i8_or_default();
+        // myNotesIds: ArrayU32<u64>
+        if r.remaining() >= 4 {
+            let count = r.read_u32_or_default() as usize;
+            if count < 4096 && r.remaining() >= count * 8 {
+                r.skip(count * 8);
+            }
+        }
+        let geo_country_code = r.read_string_or_default();
+
+        Ok(Self {
+            cid,
+            keep_alive_interval,
+            login_status,
+            encode_type,
+            random_buffer,
+            vo_group,
+            flags,
+            new_number,
+            encrypted_phone_number,
+            download_url,
+            download_photo_url,
+            pg_encrypted_phone_number,
+            member_id,
+            encrypted_member_id,
+            geo_country_code,
+        })
+    }
+}
+
+// =========================================================================
+// Secondary QR Pairing (296, 297)
+// =========================================================================
+
+/// `CSecureActivationCodeReceiveMsg` (opcode 296, `sub_141358080`..`sub_14135D6D0`).
+#[derive(Debug, Clone)]
+pub struct SecureActivationCodeReceiveMsg {
+    pub udid: [u8; 20],
+    pub token: u64,
+    pub encrypted_blob: Vec<u8>,
+    pub plain_code: String,
+    pub extra_str: String,
+    pub country_code: String,
+    pub phone_number: String,
+}
+
+impl SecureActivationCodeReceiveMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let udid = r.read_fixed::<20>()?;
+        let token = r.read_u64()?;
+        let encrypted_blob = r.read_bytes_u16()?;
+        let plain_code = r.read_string_or_default();
+        let extra_str = r.read_string_or_default();
+        let country_code = r.read_string_or_default();
+        let phone_number = r.read_string_or_default();
+        Ok(Self {
+            udid,
+            token,
+            encrypted_blob,
+            plain_code,
+            extra_str,
+            country_code,
+            phone_number,
+        })
+    }
+}
+
+/// Opcode 297 ACK (`sub_14112CE70`).
+pub fn encode_activation_code_ack(token: u64) -> Vec<u8> {
+    token.to_le_bytes().to_vec()
+}
+
+// =========================================================================
+// Messaging (73, 74, 75, 76, 85, 86, 99, 101, 42, 43)
+// =========================================================================
+
+/// `CSendMessageMsg` (opcode 73).
+pub fn encode_send_message(
+    udid: &[u8; 20],
+    to_number: &str,
+    text: &str,
+    seq: u32,
+    media_type: u8,
+    download_id: &str,
+    bucket: &str,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(to_number);
+    w.write_string(text);
+    w.write_u32(seq);
+    w.write_u64(now_unix_millis());
+    w.write_i32(0); // longitude
+    w.write_i32(0); // latitude
+    w.write_u8(media_type);
+    w.write_u64(0); // ObjectID
+    w.write_bytes_u16(&[]); // Thumbnail
+    w.write_u8(0); // Flags
+    w.write_u32(0); // Duration
+    w.write_u32(0); // UploadDuration
+    w.write_string(download_id);
+    w.write_string(bucket);
+    w.write_u16(0); // ChatType
+    w.write_u32(0); // TimebombInSec
+    w.write_u64(0); // ExFlags
+    w.write_u64(0); // ClientMediaType
+    w.write_string(""); // MediaTypeExtraData
+    w.write_string(""); // MessageExtraData
+    w.write_string(""); // BusinessInfo
+    w.into_bytes()
+}
+
+/// `CSendGroupMsg` (opcode 99).
+pub fn encode_send_group_message(
+    udid: &[u8; 20],
+    group_id: u64,
+    seq: u32,
+    text: &str,
+    media_type: u8,
+    download_id: &str,
+    bucket: &str,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.write_string(text);
+    w.write_u64(now_unix_millis());
+    w.write_i32(0); // longitude
+    w.write_i32(0); // latitude
+    w.write_u8(media_type);
+    w.write_u64(0); // ObjectID
+    w.write_bytes_u16(&[]); // Thumbnail
+    w.write_u8(0); // Flags
+    w.write_u32(0); // Duration
+    w.write_u32(0); // UploadDuration
+    w.write_string(download_id);
+    w.write_string(bucket);
+    w.write_u16(0); // ChatType
+    w.write_u32(0); // TimebombInSec
+    w.write_u64(0); // ExFlags
+    w.write_u64(0); // ClientMediaType
+    w.write_string(""); // MediaTypeExtraData
+    w.write_string(""); // RepliedMid
+    w.write_u16(0); // MentionedMids count
+    w.write_string(""); // MessageExtraData
+    w.write_u64(0); // ScheduledMessageToken
+    w.write_u32(0); // CommentThreadID
+    w.into_bytes()
+}
+
+/// `CSendMessageReplyMsg` (opcode 74).
+#[derive(Debug, Clone)]
+pub struct SendMessageReplyMsg {
+    pub udid: [u8; 20],
+    pub seq: u32,
+    pub message_token: u64,
+    pub status: u8,
+    pub seq_in_pg: u32,
+    pub msg_info: String,
+}
+
+impl SendMessageReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        Ok(Self {
+            udid: r.read_fixed::<20>()?,
+            seq: r.read_u32()?,
+            message_token: r.read_u64()?,
+            status: r.read_u8_or_default(),
+            seq_in_pg: r.read_u32_or_default(),
+            msg_info: r.read_string_or_default(),
+        })
+    }
+}
+
+/// `CMessageReceivedMsg` (opcode 75).
+#[derive(Debug, Clone)]
+pub struct MessageReceivedMsg {
+    pub origin_phone_number: String,
+    pub to_udid: [u8; 20],
+    pub message_token: u64,
+    pub text: String,
+    pub time_sent: u64,
+    pub flags: u32,
+    pub message_seq: u32,
+    pub media_type: u8,
+    pub bucket_name: String,
+    pub download_id: String,
+    pub client_name: String,
+    pub server_time: u64,
+    pub duration: u32,
+    pub msg_info: String,
+    pub peer_emid: String,
+}
+
+impl MessageReceivedMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let origin_phone_number = r.read_string()?;
+        let to_udid = r.read_fixed::<20>()?;
+        let message_token = r.read_u64()?;
+        let text = r.read_string_or_default();
+        let time_sent = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
+        let message_seq = r.read_u32_or_default();
+        let _lon = r.read_i32_or_default();
+        let _lat = r.read_i32_or_default();
+        let media_type = r.read_u8_or_default();
+        let bucket_name = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        let _thumb = r.read_bytes_u16_or_default();
+        let client_name = r.read_string_or_default();
+        let server_time = r.read_u64_or_default();
+        let duration = r.read_u32_or_default();
+        let _upload_dur = r.read_u32_or_default();
+        let msg_info = r.read_string_or_default();
+        let _chat_type = r.read_u16_or_default();
+        let _timebomb = r.read_u32_or_default();
+        let _to_vln = r.read_string_or_default();
+        let peer_emid = r.read_string_or_default();
+        Ok(Self {
+            origin_phone_number,
+            to_udid,
+            message_token,
+            text,
+            time_sent,
+            flags,
+            message_seq,
+            media_type,
+            bucket_name,
+            download_id,
+            client_name,
+            server_time,
+            duration,
+            msg_info,
+            peer_emid,
+        })
+    }
+}
+
+/// `CGroupMessageReceivedMsg` (opcode 101).
+#[derive(Debug, Clone)]
+pub struct GroupMessageReceivedMsg {
+    pub to_udid: [u8; 20],
+    pub group_id: u64,
+    pub group_name: String,
+    pub message_token: u64,
+    pub origin_phone_number: String,
+    pub text: String,
+    pub time_sent: u64,
+    pub flags: u32,
+    pub message_seq: u32,
+    pub client_name: String,
+    pub server_time: u64,
+    pub media_type: u8,
+    pub bucket_name: String,
+    pub download_id: String,
+    pub duration: u32,
+    pub msg_info: String,
+}
+
+impl GroupMessageReceivedMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let to_udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64()?;
+        let group_name = r.read_string_or_default();
+        let message_token = r.read_u64()?;
+        let origin_phone_number = r.read_string_or_default();
+        let text = r.read_string_or_default();
+        let time_sent = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
+        let message_seq = r.read_u32_or_default();
+        let client_name = r.read_string_or_default();
+        let server_time = r.read_u64_or_default();
+        let _lon = r.read_i32_or_default();
+        let _lat = r.read_i32_or_default();
+        let media_type = r.read_u8_or_default();
+        let bucket_name = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        let _thumb = r.read_bytes_u16_or_default();
+        let duration = r.read_u32_or_default();
+        let _upload_dur = r.read_u32_or_default();
+        let msg_info = r.read_string_or_default();
+        Ok(Self {
+            to_udid,
+            group_id,
+            group_name,
+            message_token,
+            origin_phone_number,
+            text,
+            time_sent,
+            flags,
+            message_seq,
+            client_name,
+            server_time,
+            media_type,
+            bucket_name,
+            download_id,
+            duration,
+            msg_info,
+        })
+    }
+}
+
+/// `CMessageReceivedAckMsg` (opcode 76).
+pub fn encode_message_received_ack(token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(token);
+    w.write_u16(0); // flags
+    w.write_u16(0); // decryption_status
+    w.write_u16(0); // client_status
+    w.into_bytes()
+}
+
+/// `CMessageDeliveredMsg` (opcode 85).
+#[derive(Debug, Clone)]
+pub struct MessageDeliveredMsg {
+    pub from_udid: [u8; 20],
+    pub message_token: u64,
+    pub time_delivered: u64,
+    pub message_seq: u32,
+    pub flags: u32,
+    pub from_number: String,
+}
+
+impl MessageDeliveredMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        Ok(Self {
+            from_udid: r.read_fixed::<20>()?,
+            message_token: r.read_u64()?,
+            time_delivered: r.read_u64_or_default(),
+            message_seq: r.read_u32_or_default(),
+            flags: r.read_u32_or_default(),
+            from_number: r.read_string_or_default(),
+        })
+    }
+}
+
+/// `CMessageDeliveredAckMsg` (opcode 86).
+pub fn encode_message_delivered_ack(token: u64) -> Vec<u8> {
+    token.to_le_bytes().to_vec()
+}
+
+/// `CUserIsTypingMsg` (opcode 42, outgoing 1:1).
+pub fn encode_user_is_typing(udid: &[u8; 20], to_number: &str, active: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(to_number);
+    w.write_i8(if active { 1 } else { 0 });
+    w.write_u16(0); // ChatType
+    w.write_u8(0); // ActivityType
+    w.into_bytes()
+}
+
+/// `CGroupUserIsTypingMsg` (opcode 103, outgoing group).
+pub fn encode_group_user_is_typing(group_id: u64, udid: &[u8; 20], active: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(group_id);
+    w.write_raw(udid);
+    w.write_i8(if active { 1 } else { 0 });
+    w.write_u8(0); // ActivityType
+    w.into_bytes()
+}
+
+// =========================================================================
+// Groups, Contacts, Users & Sync (104/105, 184/185, 410/171, 412/413, 449/450)
+// =========================================================================
+
+pub fn encode_recover_groups(udid: &[u8; 20]) -> Vec<u8> {
+    udid.to_vec()
+}
+
+pub fn encode_recover_group_chats(udid: &[u8; 20]) -> Vec<u8> {
+    udid.to_vec()
+}
+
+pub fn encode_get_group_info(udid: &[u8; 20], group_id: u64, seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+pub fn encode_get_users_details_v2(
+    udid: &[u8; 20],
+    user_ids: &[String],
+    input_type: u8,
+    seq: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string_array_u16(user_ids);
+    w.write_u8(input_type);
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+pub fn encode_address_book_for_secondary_ack(
+    udid: &[u8; 20],
+    gen_num: u16,
+    last_msg: i8,
+    seq: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u16(gen_num);
+    w.write_i8(last_msg);
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+pub fn encode_get_personal_details(seq: u32) -> Vec<u8> {
+    seq.to_le_bytes().to_vec()
+}
+
+pub fn encode_sync_conversation(
+    udid: &[u8; 20],
+    peer_number: &str,
+    last_message_token: u64,
+    flags: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(peer_number);
+    w.write_u64(last_message_token);
+    w.write_u32(flags);
+    w.write_u16(0); // ChatType
+    w.write_i8(0); // IsDM
+    w.write_u32(0); // DmState
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+pub fn encode_sync_group(
+    udid: &[u8; 20],
+    group_id: u64,
+    flags: u32,
+    last_message_token: u64,
+    seq: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u32(flags);
+    w.write_u64(last_message_token);
+    w.write_u32(0); // SeqInPG
+    w.write_u16(0); // Senders count
+    w.write_i8(0); // IsDM
+    w.write_u32(0); // DmState
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupMemberInfo {
+    pub phone_number: String,
+    pub client_name: String,
+    pub download_id: String,
+    pub role: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupInfoReplyMsg {
+    pub group_id: u64,
+    pub group_name: String,
+    pub icon_download_id: String,
+    pub members: Vec<GroupMemberInfo>,
+    pub status: u8,
+    pub seq: u32,
+}
+
+impl GroupInfoReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64()?;
+        let group_name = r.read_string_or_default();
+
+        // Members: ArrayU16<MemberStruct(PhoneNumber, ClientName, DownloadID)>
+        let mut members = Vec::new();
+        let mem_count = r.read_u16_or_default() as usize;
+        for _ in 0..mem_count {
+            if r.is_eof() {
+                break;
+            }
+            let phone = r.read_string_or_default();
+            let name = r.read_string_or_default();
+            let dlid = r.read_string_or_default();
+            members.push(GroupMemberInfo {
+                phone_number: phone,
+                client_name: name,
+                download_id: dlid,
+                role: 0,
+            });
+        }
+        let status = r.read_u8_or_default();
+        let _flags = r.read_u8_or_default();
+        let seq = r.read_u32_or_default();
+
+        // GroupAttributes (11 fields)
+        let mut icon_download_id = String::new();
+        if !r.is_eof() {
+            let _attr_name = r.read_string_or_default();
+            let _attr_uri = r.read_string_or_default();
+            icon_download_id = r.read_string_or_default();
+            let _bg = r.read_string_or_default();
+            let _tagline = r.read_string_or_default();
+            let tag_count = r.read_u16_or_default() as usize;
+            for _ in 0..tag_count {
+                let _ = r.read_string_or_default();
+            }
+            let _lon = r.read_i32_or_default();
+            let _lat = r.read_i32_or_default();
+            let _country = r.read_string_or_default();
+            let _gtype = r.read_u32_or_default();
+            let _rev = r.read_u32_or_default();
+            let _aflags = r.read_u16_or_default();
+        }
+
+        // MembersWithRole
+        if !r.is_eof() {
+            let mwr_count = r.read_u16_or_default() as usize;
+            if mwr_count > 0 && mwr_count < 4096 {
+                let mut rich = Vec::with_capacity(mwr_count);
+                for _ in 0..mwr_count {
+                    if r.is_eof() {
+                        break;
+                    }
+                    let phone = r.read_string_or_default();
+                    let name = r.read_string_or_default();
+                    let dlid = r.read_string_or_default();
+                    let role = r.read_u32_or_default();
+                    rich.push(GroupMemberInfo {
+                        phone_number: phone,
+                        client_name: name,
+                        download_id: dlid,
+                        role,
+                    });
+                }
+                if !rich.is_empty() {
+                    members = rich;
+                }
+            }
+        }
+
+        Ok(Self {
+            group_id,
+            group_name,
+            icon_download_id,
+            members,
+            status,
+            seq,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveredGroup {
+    pub group_id: u64,
+    pub group_name: String,
+    pub icon_download_id: String,
+    pub members: Vec<String>,
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoverGroupsReplyMsg {
+    pub groups: Vec<RecoveredGroup>,
+    pub users: Vec<GroupMemberInfo>,
+    pub status: u8,
+    pub seq: u32,
+    pub last: bool,
+}
+
+impl RecoverGroupsReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let mut groups = Vec::new();
+        let gcount = r.read_u16_or_default() as usize;
+        for _ in 0..gcount.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let group_id = r.read_u64_or_default();
+            let group_name = r.read_string_or_default();
+            let mcount = r.read_u16_or_default() as usize;
+            let mut members = Vec::with_capacity(mcount.min(1024));
+            for _ in 0..mcount.min(1024) {
+                members.push(r.read_string_or_default());
+            }
+            let flags = r.read_u8_or_default();
+            groups.push(RecoveredGroup {
+                group_id,
+                group_name,
+                icon_download_id: String::new(),
+                members,
+                flags,
+            });
+        }
+        // Users map/array: best-effort parse
+        let mut users = Vec::new();
+        let ucount = r.read_u16_or_default() as usize;
+        for _ in 0..ucount.min(4096) {
+            if r.is_eof() {
+                break;
+            }
+            let phone = r.read_string_or_default();
+            let name = r.read_string_or_default();
+            let dlid = r.read_string_or_default();
+            if !phone.is_empty() || !name.is_empty() {
+                users.push(GroupMemberInfo {
+                    phone_number: phone,
+                    client_name: name,
+                    download_id: dlid,
+                    role: 0,
+                });
+            }
+        }
+        let status = r.read_u8_or_default();
+        let seq = r.read_u32_or_default();
+        Ok(Self {
+            groups,
+            users,
+            status,
+            seq,
+            last: true,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddressBookContact {
+    pub mid: String,
+    pub vid: String,
+    pub phone_number: String,
+    pub client_name: String,
+    pub download_id: String,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddressBookForSecondaryV2Msg {
+    pub udid: [u8; 20],
+    pub context: u32,
+    pub contacts: Vec<AddressBookContact>,
+    pub gen_num: u16,
+    pub last_msg: i8,
+    pub clear_all: i8,
+    pub seq: u32,
+}
+
+impl AddressBookForSecondaryV2Msg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let udid = r.read_fixed::<20>()?;
+        let context = r.read_u32_or_default();
+        let count = r.read_u16_or_default() as usize;
+        let mut contacts = Vec::with_capacity(count.min(4096));
+        for _ in 0..count.min(4096) {
+            if r.is_eof() {
+                break;
+            }
+            let mid = r.read_string_or_default();
+            let vid = r.read_string_or_default();
+            let phone_number = r.read_string_or_default();
+            let client_name = r.read_string_or_default();
+            let _sort_name = r.read_string_or_default();
+            let download_id = r.read_string_or_default();
+            // MoreInfo: extended map/bytes — skip if length-prefixed
+            if r.remaining() >= 2 {
+                let more_count = r.read_u16_or_default() as usize;
+                for _ in 0..more_count.min(64) {
+                    let _k = r.read_u32_or_default();
+                    let _v = r.read_string_or_default();
+                }
+            }
+            let flags = r.read_u32_or_default();
+            contacts.push(AddressBookContact {
+                mid,
+                vid,
+                phone_number,
+                client_name,
+                download_id,
+                flags,
+            });
+        }
+        let gen_num = r.read_u16_or_default();
+        let last_msg = r.read_i8_or_default();
+        let clear_all = r.read_i8_or_default();
+        let seq = r.read_u32_or_default();
+        Ok(Self {
+            udid,
+            context,
+            contacts,
+            gen_num,
+            last_msg,
+            clear_all,
+            seq,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UserDetailV2 {
+    pub phone_number: String,
+    pub mid: String,
+    pub vid: String,
+    pub download_id: String,
+    pub name: String,
+    pub status: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetUsersDetailsV2ReplyMsg {
+    pub status: u32,
+    pub seq: u32,
+    pub users: Vec<UserDetailV2>,
+}
+
+impl GetUsersDetailsV2ReplyMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let status = r.read_u32_or_default();
+        let seq = r.read_u32_or_default();
+        let count = r.read_u16_or_default() as usize;
+        let mut users = Vec::with_capacity(count.min(2048));
+        for _ in 0..count.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let phone_number = r.read_string_or_default();
+            let mid = r.read_string_or_default();
+            let vid = r.read_string_or_default();
+            let download_id = r.read_string_or_default();
+            let name = r.read_string_or_default();
+            if r.remaining() >= 2 {
+                let more_count = r.read_u16_or_default() as usize;
+                for _ in 0..more_count.min(64) {
+                    let _k = r.read_u32_or_default();
+                    let _v = r.read_string_or_default();
+                }
+            }
+            let ustatus = r.read_u8_or_default();
+            users.push(UserDetailV2 {
+                phone_number,
+                mid,
+                vid,
+                download_id,
+                name,
+                status: ustatus,
+            });
+        }
+        Ok(Self { status, seq, users })
+    }
+}
