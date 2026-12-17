@@ -34,6 +34,8 @@ class VitterController extends ChangeNotifier {
   final Map<String, String> _typingByChat = {};
   final Set<String> _requestedUserDetails = {};
   final Set<String> _requestedMediaDownloads = {};
+  final Set<String> _failedMediaDownloads = {};
+  bool _needsMetadataResync = false;
 
   ViberSyncState _syncState = const ViberSyncState();
   String _searchQuery = '';
@@ -62,6 +64,7 @@ class VitterController extends ChangeNotifier {
   bool get hasMoreMessages => _hasMoreMessages;
   bool get loadingMoreMessages => _loadingMoreMessages;
   bool get coreLoaded => _ffi != null;
+  bool get needsMetadataResync => _needsMetadataResync;
   String? get coreLibraryPath => _coreLibraryPath;
   String? get dataDirPath => _dataDirPath;
 
@@ -273,6 +276,7 @@ class VitterController extends ChangeNotifier {
             notifyListeners();
           });
         } else {
+          _syncStatusFromCore();
           _reloadContacts();
           _reloadChats();
           if (_selectedChatId != null) {
@@ -327,9 +331,22 @@ class VitterController extends ChangeNotifier {
         break;
 
       case 'media_downloaded':
+        final dlId = ev['download_id'] as String? ?? '';
+        if (dlId.isNotEmpty) {
+          _requestedMediaDownloads.remove(dlId);
+          _failedMediaDownloads.remove(dlId);
+        }
         _reloadChats();
         if (_selectedChatId != null) {
           _reloadMessages(_selectedChatId!);
+        }
+        break;
+
+      case 'media_download_failed':
+        final dlId = ev['download_id'] as String? ?? '';
+        if (dlId.isNotEmpty) {
+          _requestedMediaDownloads.remove(dlId);
+          _failedMediaDownloads.add(dlId);
         }
         break;
 
@@ -353,6 +370,7 @@ class VitterController extends ChangeNotifier {
     final displayName = status['display_name'] as String? ?? '';
     final qrUri = status['qr_uri'] as String? ?? '';
     final lastError = status['last_error'] as String? ?? '';
+    _needsMetadataResync = status['needs_metadata_resync'] == true;
 
     _account = ViberAccount(
       contactId: memberId,
@@ -685,8 +703,25 @@ class VitterController extends ChangeNotifier {
   bool isMediaDownloading(String downloadId) =>
       downloadId.isNotEmpty && _requestedMediaDownloads.contains(downloadId);
 
+  bool isMediaFailed(String downloadId) =>
+      downloadId.isNotEmpty && _failedMediaDownloads.contains(downloadId);
+
+  void ensureMediaDownloaded(ViberMessage msg) {
+    if (msg.downloadId.isEmpty) return;
+    if (msg.mediaPath.isNotEmpty && File(msg.mediaPath).existsSync()) return;
+    if (_requestedMediaDownloads.contains(msg.downloadId)) return;
+    if (_failedMediaDownloads.contains(msg.downloadId)) return;
+    _requestedMediaDownloads.add(msg.downloadId);
+    _ffi?.downloadMedia(
+      msg.downloadId,
+      bucket: msg.bucket,
+      isPhoto: msg.mediaType == 1,
+    );
+  }
+
   void requestMediaDownload(ViberMessage msg) {
     if (msg.downloadId.isEmpty) return;
+    _failedMediaDownloads.remove(msg.downloadId);
     _requestedMediaDownloads.add(msg.downloadId);
     _ffi?.downloadMedia(
       msg.downloadId,

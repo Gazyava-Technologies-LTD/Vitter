@@ -42,6 +42,7 @@ class _MessengerPageState extends State<MessengerPage> {
   // Inline in-chat search state
   bool _chatSearchOpen = false;
   List<ViberMessage> _chatSearchResults = const [];
+  bool _dismissedResyncBanner = false;
 
   @override
   void initState() {
@@ -183,7 +184,10 @@ class _MessengerPageState extends State<MessengerPage> {
     return Scaffold(
       body: Column(
         children: [
-          if (sync.active) _buildSyncBanner(theme, cs, tr, sync),
+          if (sync.active)
+            _buildSyncBanner(theme, cs, tr, sync)
+          else if (ctrl.needsMetadataResync && !_dismissedResyncBanner)
+            _buildMetadataResyncBanner(theme, cs, tr, ctrl),
           Expanded(
             child: Row(
               children: [
@@ -408,6 +412,56 @@ class _MessengerPageState extends State<MessengerPage> {
                   ),
                 ],
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetadataResyncBanner(
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    VitterController ctrl,
+  ) {
+    return Material(
+      color: cs.surfaceContainerHigh,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.35)),
+          ),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Row(
+          children: [
+            Icon(Icons.sync_rounded, size: 17, color: cs.primary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                tr.resyncMetadataBanner,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurface,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonal(
+              onPressed: ctrl.startHistorySync,
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+              child: Text(tr.syncNow),
+            ),
+            const SizedBox(width: 4),
+            IconButton(
+              onPressed: () => setState(() => _dismissedResyncBanner = true),
+              icon: const Icon(Icons.close_rounded, size: 17),
+              visualDensity: VisualDensity.compact,
             ),
           ],
         ),

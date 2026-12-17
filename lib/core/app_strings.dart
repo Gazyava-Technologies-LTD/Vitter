@@ -145,6 +145,15 @@ class AppStrings {
       isRu ? 'Синхронизировать сейчас' : 'Sync now';
   String get syncHistoryInProgress =>
       isRu ? 'Синхронизация…' : 'Syncing…';
+  String get resyncMetadataBanner => isRu
+      ? 'Обновите синхронизацию, чтобы загрузить ссылки, координаты и имена файлов'
+      : 'Re-sync once to load links, locations, and file names';
+  String get mediaExpiredLabel => isRu
+      ? 'Медиа устарело на сервере Viber'
+      : 'Media expired on Viber server';
+  String get syncToLoadDetails =>
+      isRu ? 'Нажмите для синхронизации' : 'Tap to sync details';
+  String get linkLabel => isRu ? 'Ссылка' : 'Link';
 
   // Updates (1:1 with Material Share)
   String get updateAvailableTitle =>

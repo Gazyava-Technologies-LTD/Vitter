@@ -670,6 +670,36 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
 
     // 0: 3-column media grid (photos/videos/GIFs)
     if (_sharedTab == 0) {
+      // Automatically queue download for the newest downloadable items (up to 12)
+      var queued = 0;
+      for (final m in items.take(24)) {
+        if (queued >= 12) break;
+        final hasImg =
+            (m.mediaPath.isNotEmpty && File(m.mediaPath).existsSync()) ||
+                (m.thumbPath.isNotEmpty && File(m.thumbPath).existsSync());
+        if (!hasImg &&
+            m.downloadId.isNotEmpty &&
+            !widget.controller.isMediaDownloading(m.downloadId) &&
+            !widget.controller.isMediaFailed(m.downloadId)) {
+          queued++;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) widget.controller.ensureMediaDownloaded(m);
+          });
+        }
+      }
+
+      // Show available (downloaded/thumbnail) items first so the grid is never filled with dead boxes
+      final ordered = [...items]..sort((a, b) {
+          final aHas =
+              (a.mediaPath.isNotEmpty && File(a.mediaPath).existsSync()) ||
+                  (a.thumbPath.isNotEmpty && File(a.thumbPath).existsSync());
+          final bHas =
+              (b.mediaPath.isNotEmpty && File(b.mediaPath).existsSync()) ||
+                  (b.thumbPath.isNotEmpty && File(b.thumbPath).existsSync());
+          if (aHas != bHas) return aHas ? -1 : 1;
+          return b.rawTimestamp.compareTo(a.rawTimestamp);
+        });
+
       return GridView.builder(
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
@@ -678,15 +708,19 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           crossAxisSpacing: 4,
           mainAxisSpacing: 4,
         ),
-        itemCount: items.length > 24 ? 24 : items.length,
+        itemCount: ordered.length > 24 ? 24 : ordered.length,
         itemBuilder: (_, i) {
-          final m = items[i];
+          final m = ordered[i];
           final hasLocal =
               m.mediaPath.isNotEmpty && File(m.mediaPath).existsSync();
           final hasThumb =
               m.thumbPath.isNotEmpty && File(m.thumbPath).existsSync();
           final img = hasLocal ? m.mediaPath : (hasThumb ? m.thumbPath : '');
           final isVideo = m.mediaType == 3 || m.mediaType == 14;
+          final isDownloading =
+              widget.controller.isMediaDownloading(m.downloadId);
+          final isFailed = widget.controller.isMediaFailed(m.downloadId);
+          final shortDate = _shortMediaDate(m.rawTimestamp);
           return MouseRegion(
             cursor: SystemMouseCursors.click,
             child: GestureDetector(
@@ -713,13 +747,46 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                     else
                       Container(
                         color: cs.surfaceContainerHigh,
-                        child: Icon(
-                          isVideo ? Icons.videocam_rounded : Icons.photo_rounded,
-                          color: cs.onSurfaceVariant,
-                          size: 24,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            if (isDownloading)
+                              const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            else
+                              Icon(
+                                isFailed
+                                    ? (isVideo
+                                        ? Icons.videocam_off_rounded
+                                        : Icons.image_not_supported_rounded)
+                                    : (isVideo
+                                        ? Icons.videocam_rounded
+                                        : Icons.photo_rounded),
+                                color: isFailed
+                                    ? cs.onSurfaceVariant.withValues(alpha: 0.55)
+                                    : cs.onSurfaceVariant,
+                                size: 22,
+                              ),
+                            if (shortDate.isNotEmpty) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                shortDate,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant
+                                      .withValues(alpha: 0.7),
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
-                    if (isVideo)
+                    if (isVideo && img.isNotEmpty)
                       Container(
                         color: Colors.black26,
                         alignment: Alignment.center,
@@ -743,36 +810,46 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
       return Column(
         children: [
           for (final m in items.take(20))
-            ListTile(
-              dense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-              ),
-              leading: Icon(
-                Icons.insert_drive_file_rounded,
-                size: 20,
-                color: cs.primary,
-              ),
-              title: Text(
-                m.text.isNotEmpty && m.text != '[File]' ? m.text : tr.fileLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall,
-              ),
-              trailing: Icon(
-                m.mediaPath.isNotEmpty
-                    ? Icons.open_in_new_rounded
-                    : Icons.download_rounded,
-                size: 16,
-                color: cs.onSurfaceVariant,
-              ),
-              onTap: () {
-                if (m.mediaPath.isNotEmpty && File(m.mediaPath).existsSync()) {
-                  widget.controller.openLocalFile(m.mediaPath);
-                } else if (m.downloadId.isNotEmpty) {
-                  widget.controller.requestMediaDownload(m);
-                }
+            Builder(
+              builder: (_) {
+                final fname = ViberMessageContent.extractFileName(m);
+                final isFailed =
+                    widget.controller.isMediaFailed(m.downloadId);
+                return ListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  leading: Icon(
+                    Icons.insert_drive_file_rounded,
+                    size: 20,
+                    color: isFailed ? cs.onSurfaceVariant : cs.primary,
+                  ),
+                  title: Text(
+                    fname.isNotEmpty ? fname : tr.fileLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  trailing: Icon(
+                    m.mediaPath.isNotEmpty
+                        ? Icons.open_in_new_rounded
+                        : (isFailed
+                            ? Icons.refresh_rounded
+                            : Icons.download_rounded),
+                    size: 16,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onTap: () {
+                    if (m.mediaPath.isNotEmpty &&
+                        File(m.mediaPath).existsSync()) {
+                      widget.controller.openLocalFile(m.mediaPath);
+                    } else if (m.downloadId.isNotEmpty) {
+                      widget.controller.requestMediaDownload(m);
+                    }
+                  },
+                );
               },
             ),
         ],
@@ -780,14 +857,33 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     }
 
     // 2: Shared Links list
+    final validLinks = items
+        .map((m) => (m, ViberMessageContent.extractRichUrl(m) ?? ''))
+        .where((pair) =>
+            pair.$2.isNotEmpty ||
+            !ViberMessageContent.isSyntheticPlaceholder(pair.$1))
+        .take(20)
+        .toList();
+    if (validLinks.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Center(
+          child: Text(
+            tr.noSharedLinks,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
     return Column(
       children: [
-        for (final m in items.take(20))
+        for (final entry in validLinks)
           Builder(
             builder: (_) {
-              final url = ViberMessageContent.extractFirstUrl(m.text) ??
-                  ViberMessageContent.extractFirstUrl(m.msgInfo) ??
-                  '';
+              final m = entry.$1;
+              final url = entry.$2;
               final display = url.isNotEmpty
                   ? (Uri.tryParse(url)?.host ?? url)
                   : m.text;
@@ -804,7 +900,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(color: cs.primary),
                 ),
-                subtitle: m.text != display && m.text.isNotEmpty
+                subtitle: m.text != display &&
+                        !ViberMessageContent.isSyntheticPlaceholder(m)
                     ? Text(
                         m.text,
                         maxLines: 1,
@@ -822,6 +919,13 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           ),
       ],
     );
+  }
+
+  static String _shortMediaDate(int rawTs) {
+    if (rawTs <= 0) return '';
+    final ms = rawTs > 100000000000 ? rawTs : rawTs * 1000;
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    return '${dt.day.toString().padLeft(2, '0')}.${dt.month.toString().padLeft(2, '0')}';
   }
 
   Widget _buildMemberRow(

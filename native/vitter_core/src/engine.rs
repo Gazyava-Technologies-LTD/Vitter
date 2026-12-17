@@ -76,6 +76,9 @@ pub enum CoreEvent {
         download_id: String,
         local_path: String,
     },
+    MediaDownloadFailed {
+        download_id: String,
+    },
     Error {
         message: String,
     },
@@ -122,6 +125,7 @@ pub struct EngineStatus {
     pub display_name: String,
     pub qr_uri: String,
     pub last_error: String,
+    pub needs_metadata_resync: bool,
 }
 
 struct SharedState {
@@ -188,6 +192,7 @@ impl VitterEngine {
             display_name: saved_acc.display_name.clone(),
             qr_uri: String::new(),
             last_error: String::new(),
+            needs_metadata_resync: storage.needs_metadata_resync(),
         };
 
         let shared = Arc::new(Mutex::new(SharedState {
@@ -229,7 +234,11 @@ impl VitterEngine {
     pub fn get_status(&self) -> EngineStatus {
         self.shared
             .lock()
-            .map(|s| s.status.clone())
+            .map(|s| {
+                let mut st = s.status.clone();
+                st.needs_metadata_resync = s.storage.needs_metadata_resync();
+                st
+            })
             .unwrap_or_else(|_| EngineStatus {
                 state: "error".into(),
                 connected: false,
@@ -239,6 +248,7 @@ impl VitterEngine {
                 display_name: String::new(),
                 qr_uri: String::new(),
                 last_error: "lock poisoned".into(),
+                needs_metadata_resync: false,
             })
     }
 
@@ -1132,6 +1142,9 @@ async fn handle_command(
                 }
                 Err(e) => {
                     trace_log(shared, &format!("MEDIA_DL_ERR: mt={media_type} err={e}"));
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_event(CoreEvent::MediaDownloadFailed { download_id });
+                    }
                 }
             }
             false

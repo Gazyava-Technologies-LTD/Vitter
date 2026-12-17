@@ -177,6 +177,11 @@ impl Storage {
                 status INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, timestamp DESC, token DESC);
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
             "#,
         )?;
         // Non-destructive migrations for existing vitter.db files
@@ -215,6 +220,42 @@ impl Storage {
         let storage = Self { conn };
         let _ = storage.backfill_chat_types();
         Ok(storage)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// True if the DB has imported non-text messages (URL/Location/File) from before
+    /// `msg_info`/`lat`/`lon`/`duration` were persisted, so one Sync will backfill them.
+    pub fn needs_metadata_resync(&self) -> bool {
+        if self.get_meta("history_meta_v2").as_deref() == Some("1") {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE media_type IN (5, 8, 10) AND msg_info = '' AND lat = 0 AND lon = 0 LIMIT 1)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0
     }
 
     /// Classifies existing chats whose `chat_type` is still 0 (groups, communities, business accounts).
@@ -490,7 +531,16 @@ impl Storage {
                 thumb_path, enc_params_hex, msg_info, lat, lon, duration
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(token) DO UPDATE SET
-                body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
+                body = CASE
+                    WHEN excluded.body != '' THEN excluded.body
+                    WHEN messages.body IN (
+                        '[Photo]', '[Video]', '[Voice message]', '[File]', '[Sticker]',
+                        '[Location]', '[GIF]', '[Formatted message]', '[URL]', '[Contact]',
+                        '[Secret media]', '[Business message]', '[Viber Pay]', '[Video note]',
+                        '[Attachment]', '[Media]'
+                    ) THEN ''
+                    ELSE messages.body
+                END,
                 sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
                 media_type = CASE WHEN excluded.media_type != 0 THEN excluded.media_type ELSE messages.media_type END,
                 download_id = CASE WHEN excluded.download_id != '' THEN excluded.download_id ELSE messages.download_id END,

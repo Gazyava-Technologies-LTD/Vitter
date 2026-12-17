@@ -180,17 +180,53 @@ fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<S
     let Ok(val) = serde_json::from_str::<serde_json::Value>(msg_info) else {
         return (None, None);
     };
-    let text = val
-        .get("FileInfo")
-        .and_then(|f| f.get("FileName"))
+    let file_info = val.get("fileInfo").or_else(|| val.get("FileInfo"));
+    let poll_obj = val
+        .get("poll")
+        .or_else(|| val.get("Poll"))
+        .or_else(|| val.get("survey"));
+    let pa_data = val
+        .get("pa_message_data")
+        .or_else(|| val.get("PAInfo"))
+        .or_else(|| val.get("pa_info"));
+
+    let text = file_info
+        .and_then(|f| {
+            f.get("FileName")
+                .or_else(|| f.get("fileName"))
+                .or_else(|| f.get("file_name"))
+        })
         .or_else(|| val.get("FileName"))
+        .or_else(|| val.get("fileName"))
+        .or_else(|| val.get("file_name"))
+        .or_else(|| {
+            poll_obj.and_then(|p| {
+                p.get("question")
+                    .or_else(|| p.get("Question"))
+                    .or_else(|| p.get("title"))
+                    .or_else(|| p.get("Title"))
+            })
+        })
+        .or_else(|| val.get("quiz_text"))
         .or_else(|| val.get("Title"))
+        .or_else(|| val.get("title"))
+        .or_else(|| val.get("communityName"))
         .or_else(|| val.get("Text"))
+        .or_else(|| val.get("text"))
         .or_else(|| val.get("Caption"))
+        .or_else(|| val.get("caption"))
         .or_else(|| val.get("Description"))
+        .or_else(|| val.get("description"))
+        .or_else(|| val.get("descr"))
         .or_else(|| val.get("URL"))
         .or_else(|| val.get("Url"))
+        .or_else(|| val.get("url"))
+        .or_else(|| val.get("ActionBody"))
+        .or_else(|| val.get("inviteLink"))
+        .or_else(|| val.get("generalInviteLink"))
+        .or_else(|| pa_data.and_then(|p| p.get("text").or_else(|| p.get("Title"))))
         .or_else(|| val.get("Name"))
+        .or_else(|| val.get("name"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -204,7 +240,11 @@ fn extract_msg_info_text_and_sender(msg_info: &str) -> (Option<String>, Option<S
                 .and_then(|arr| {
                     let parts: Vec<&str> = arr
                         .iter()
-                        .filter_map(|btn| btn.get("Text").and_then(|t| t.as_str()))
+                        .filter_map(|btn| {
+                            btn.get("Text")
+                                .or_else(|| btn.get("text"))
+                                .and_then(|t| t.as_str())
+                        })
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .take(2)
@@ -496,6 +536,11 @@ pub fn import_history_zip(
                             m.text.clone()
                         } else if let Some(t) = info_text {
                             t
+                        } else {
+                            String::new()
+                        };
+                        let chat_preview = if !body.is_empty() {
+                            body.clone()
                         } else if m.media_type > 0 {
                             media_preview_label(m.media_type).to_string()
                         } else {
@@ -524,7 +569,7 @@ pub fn import_history_zip(
                             name: display_name,
                             avatar_download_id: String::new(),
                             avatar_local_path: String::new(),
-                            last_message_text: body.clone(),
+                            last_message_text: chat_preview,
                             last_message_sender: sender_name.clone(),
                             last_message_time: m.time_sent_ms,
                             unread_count: 0,
@@ -591,6 +636,11 @@ pub fn import_history_zip(
                         m.text.clone()
                     } else if let Some(t) = info_text {
                         t
+                    } else {
+                        String::new()
+                    };
+                    let chat_preview = if !body.is_empty() {
+                        body.clone()
                     } else if m.media_type > 0 {
                         media_preview_label(m.media_type).to_string()
                     } else {
@@ -628,7 +678,7 @@ pub fn import_history_zip(
                         name: group_title,
                         avatar_download_id: String::new(),
                         avatar_local_path: String::new(),
-                        last_message_text: body.clone(),
+                        last_message_text: chat_preview,
                         last_message_sender: sender_name.clone(),
                         last_message_time: m.time_sent_ms,
                         unread_count: 0,
@@ -671,6 +721,7 @@ pub fn import_history_zip(
 
     match import_res {
         Ok(()) => {
+            let _ = storage.set_meta("history_meta_v2", "1");
             storage.commit_transaction()?;
             stats.chats_touched = touched_chats.len();
             Ok(stats)

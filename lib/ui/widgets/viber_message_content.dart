@@ -62,6 +62,64 @@ class ViberMessageContent extends StatelessWidget {
     return m?.group(0);
   }
 
+  static Map<String, dynamic>? parseMsgInfoRaw(String raw) {
+    if (raw.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String extractFileName(ViberMessage msg) {
+    final info = parseMsgInfoRaw(msg.msgInfo);
+    final fi = (info?['fileInfo'] ?? info?['FileInfo']);
+    final fiMap = fi is Map ? fi : null;
+    final fromInfo = (fiMap?['FileName'] ??
+            fiMap?['fileName'] ??
+            fiMap?['file_name'] ??
+            info?['FileName'] ??
+            info?['fileName'] ??
+            info?['file_name'] ??
+            '')
+        .toString()
+        .trim();
+    if (fromInfo.isNotEmpty) return fromInfo;
+    if (!isSyntheticPlaceholder(msg) && msg.text.trim().isNotEmpty) {
+      return msg.text.trim();
+    }
+    if (msg.mediaPath.isNotEmpty) {
+      final parts = msg.mediaPath.split(Platform.pathSeparator);
+      if (parts.isNotEmpty && parts.last.isNotEmpty) {
+        return parts.last;
+      }
+    }
+    return '';
+  }
+
+  static String? extractRichUrl(ViberMessage msg) {
+    final info = parseMsgInfoRaw(msg.msgInfo);
+    if (info != null) {
+      for (final key in const [
+        'url',
+        'URL',
+        'Url',
+        'ActionBody',
+        'inviteLink',
+        'generalInviteLink',
+      ]) {
+        final v = info[key]?.toString().trim() ?? '';
+        if (v.startsWith('http://') || v.startsWith('https://')) {
+          return v;
+        }
+      }
+      final fromJson = extractFirstUrl(msg.msgInfo);
+      if (fromJson != null) return fromJson;
+    }
+    return extractFirstUrl(msg.text);
+  }
+
   static bool isSyntheticPlaceholder(ViberMessage msg) {
     final t = msg.text.trim();
     if (t.isEmpty) return true;
@@ -98,6 +156,7 @@ class ViberMessageContent extends StatelessWidget {
     final hasThumb =
         message.thumbPath.isNotEmpty && File(message.thumbPath).existsSync();
     final isDownloading = controller.isMediaDownloading(message.downloadId);
+    final isFailed = controller.isMediaFailed(message.downloadId);
 
     final children = <Widget>[];
 
@@ -120,6 +179,7 @@ class ViberMessageContent extends StatelessWidget {
             hasLocal: hasLocal,
             hasThumb: hasThumb,
             isDownloading: isDownloading,
+            isFailed: isFailed,
             badge: message.mediaType == 6
                 ? tr.gifLabel
                 : (message.mediaType == 11 ? tr.secretMediaLabel : null),
@@ -135,6 +195,7 @@ class ViberMessageContent extends StatelessWidget {
             tr,
             hasLocal: hasLocal,
             isDownloading: isDownloading,
+            isFailed: isFailed,
           ),
         );
         break;
@@ -148,6 +209,7 @@ class ViberMessageContent extends StatelessWidget {
             hasLocal: hasLocal,
             hasThumb: hasThumb,
             isDownloading: isDownloading,
+            isFailed: isFailed,
           ),
         );
         break;
@@ -184,9 +246,20 @@ class ViberMessageContent extends StatelessWidget {
         if (rich != null) {
           children.add(rich);
         } else {
-          final url = extractFirstUrl(message.text);
+          final url = extractRichUrl(message);
           if (url != null) {
             children.add(_buildSimpleLinkChip(url, theme, cs, tr));
+          } else if (isSyntheticPlaceholder(message)) {
+            children.add(_buildCompactFallbackChip(
+              icon: Icons.link_rounded,
+              label: tr.linkLabel,
+              hint: controller.needsMetadataResync ? tr.syncToLoadDetails : null,
+              onTap: controller.needsMetadataResync
+                  ? controller.startHistorySync
+                  : null,
+              theme: theme,
+              cs: cs,
+            ));
           }
         }
         break;
@@ -204,6 +277,7 @@ class ViberMessageContent extends StatelessWidget {
             info,
             hasLocal: hasLocal,
             isDownloading: isDownloading,
+            isFailed: isFailed,
           ),
         );
         break;
@@ -221,6 +295,7 @@ class ViberMessageContent extends StatelessWidget {
             hasLocal: hasLocal,
             hasThumb: hasThumb,
             isDownloading: isDownloading,
+            isFailed: isFailed,
           ),
         );
         break;
@@ -235,6 +310,7 @@ class ViberMessageContent extends StatelessWidget {
               hasLocal: true,
               hasThumb: hasThumb,
               isDownloading: false,
+              isFailed: false,
             ),
           );
         }
@@ -294,9 +370,14 @@ class ViberMessageContent extends StatelessWidget {
 
   (String, List<String>)? _extractPoll(Map<String, dynamic>? info) {
     if (info == null) return null;
-    final poll = info['poll'] ?? info['Poll'];
+    final poll = info['poll'] ?? info['Poll'] ?? info['survey'];
     if (poll is Map<String, dynamic>) {
-      final q = (poll['question'] ?? poll['Question'] ?? poll['title'] ?? '')
+      final q = (poll['question'] ??
+              poll['Question'] ??
+              poll['title'] ??
+              poll['Title'] ??
+              info['quiz_text'] ??
+              '')
           .toString()
           .trim();
       final optsRaw = poll['options'] ?? poll['Options'];
@@ -306,7 +387,11 @@ class ViberMessageContent extends StatelessWidget {
           if (item is String && item.trim().isNotEmpty) {
             opts.add(item.trim());
           } else if (item is Map) {
-            final t = (item['text'] ?? item['Text'] ?? item['title'] ?? '')
+            final t = (item['text'] ??
+                    item['Text'] ??
+                    item['title'] ??
+                    item['name'] ??
+                    '')
                 .toString()
                 .trim();
             if (t.isNotEmpty) opts.add(t);
@@ -317,7 +402,73 @@ class ViberMessageContent extends StatelessWidget {
         return (q, opts);
       }
     }
+    final quiz = info['quiz_text']?.toString().trim() ?? '';
+    if (quiz.isNotEmpty) {
+      return (quiz, const []);
+    }
     return null;
+  }
+
+  Widget _buildCompactFallbackChip({
+    required IconData icon,
+    required String label,
+    required ThemeData theme,
+    required ColorScheme cs,
+    String? hint,
+    VoidCallback? onTap,
+  }) {
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 17, color: onTap != null ? cs.primary : cs.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurface,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (hint != null && hint.isNotEmpty)
+                  Text(
+                    hint,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: onTap != null ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Container(
+        decoration: BoxDecoration(
+          color: cs.surface.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: onTap != null
+            ? InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: onTap,
+                child: content,
+              )
+            : content,
+      ),
+    );
   }
 
   Widget _buildQuoteBar(
@@ -367,6 +518,7 @@ class ViberMessageContent extends StatelessWidget {
     required bool hasLocal,
     required bool hasThumb,
     required bool isDownloading,
+    required bool isFailed,
     String? badge,
   }) {
     final previewPath =
@@ -438,6 +590,16 @@ class ViberMessageContent extends StatelessWidget {
       );
     }
 
+    if (isFailed && !isDownloading) {
+      return _buildCompactFallbackChip(
+        icon: Icons.image_not_supported_rounded,
+        label: badge ?? tr.mediaExpiredLabel,
+        hint: badge != null ? tr.mediaExpiredLabel : null,
+        theme: theme,
+        cs: cs,
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: InkWell(
@@ -494,8 +656,18 @@ class ViberMessageContent extends StatelessWidget {
     required bool hasLocal,
     required bool hasThumb,
     required bool isDownloading,
+    required bool isFailed,
   }) {
     final dur = formatDuration(message.duration);
+    if (!hasLocal && !hasThumb && isFailed && !isDownloading) {
+      return _buildCompactFallbackChip(
+        icon: Icons.videocam_off_rounded,
+        label: dur.isNotEmpty ? '${tr.videoLabel} · $dur' : tr.videoLabel,
+        hint: tr.mediaExpiredLabel,
+        theme: theme,
+        cs: cs,
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: MouseRegion(
@@ -620,8 +792,18 @@ class ViberMessageContent extends StatelessWidget {
     required bool hasLocal,
     required bool hasThumb,
     required bool isDownloading,
+    required bool isFailed,
   }) {
     final dur = formatDuration(message.duration);
+    if (!hasLocal && !hasThumb && isFailed && !isDownloading) {
+      return _buildCompactFallbackChip(
+        icon: Icons.videocam_off_rounded,
+        label: dur.isNotEmpty ? '${tr.videoNoteLabel} · $dur' : tr.videoNoteLabel,
+        hint: tr.mediaExpiredLabel,
+        theme: theme,
+        cs: cs,
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: MouseRegion(
@@ -711,8 +893,18 @@ class ViberMessageContent extends StatelessWidget {
     AppStrings tr, {
     required bool hasLocal,
     required bool isDownloading,
+    required bool isFailed,
   }) {
     final dur = formatDuration(message.duration);
+    if (!hasLocal && isFailed && !isDownloading) {
+      return _buildCompactFallbackChip(
+        icon: Icons.mic_off_rounded,
+        label: dur.isNotEmpty ? '${tr.voiceLabel} · $dur' : tr.voiceLabel,
+        hint: tr.mediaExpiredLabel,
+        theme: theme,
+        cs: cs,
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: InkWell(
@@ -855,16 +1047,39 @@ class ViberMessageContent extends StatelessWidget {
     final address = (info?['Address'] ??
             info?['address'] ??
             info?['Title'] ??
+            info?['title'] ??
             info?['Text'] ??
+            info?['text'] ??
             '')
         .toString()
         .trim();
+
+    if (!hasCoords) {
+      if (address.isNotEmpty) {
+        return _buildCompactFallbackChip(
+          icon: Icons.location_on_rounded,
+          label: address,
+          theme: theme,
+          cs: cs,
+        );
+      }
+      return _buildCompactFallbackChip(
+        icon: Icons.location_on_rounded,
+        label: tr.locationLabel,
+        hint: controller.needsMetadataResync ? tr.syncToLoadDetails : null,
+        onTap: controller.needsMetadataResync
+            ? controller.startHistorySync
+            : null,
+        theme: theme,
+        cs: cs,
+      );
+    }
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: hasCoords ? () => controller.openMapLocation(lat, lon) : null,
+        onTap: () => controller.openMapLocation(lat, lon),
         child: Container(
           width: 248,
           padding: const EdgeInsets.all(12),
@@ -903,11 +1118,9 @@ class ViberMessageContent extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      hasCoords
-                          ? '${lat.toStringAsFixed(4)}, ${lon.toStringAsFixed(4)} · ${tr.openMapLabel}'
-                          : tr.locationLabel,
+                      '${lat.toStringAsFixed(4)}, ${lon.toStringAsFixed(4)} · ${tr.openMapLabel}',
                       style: theme.textTheme.labelSmall?.copyWith(
-                        color: hasCoords ? cs.primary : cs.onSurfaceVariant,
+                        color: cs.primary,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
@@ -980,15 +1193,30 @@ class ViberMessageContent extends StatelessWidget {
     Map<String, dynamic>? info,
   ) {
     if (info == null) return null;
-    final title = (info['Title'] ?? info['title'] ?? '').toString().trim();
-    final desc =
-        (info['Description'] ?? info['description'] ?? info['Text'] ?? '')
-            .toString()
-            .trim();
+    final paData = info['pa_message_data'] ?? info['PAInfo'] ?? info['pa_info'];
+    final paMap = paData is Map ? paData : null;
+    final title = (info['Title'] ??
+            info['title'] ??
+            info['communityName'] ??
+            paMap?['Title'] ??
+            '')
+        .toString()
+        .trim();
+    final desc = (info['Description'] ??
+            info['description'] ??
+            info['descr'] ??
+            info['Text'] ??
+            info['text'] ??
+            paMap?['text'] ??
+            '')
+        .toString()
+        .trim();
     final url = (info['URL'] ??
             info['Url'] ??
             info['url'] ??
             info['ActionBody'] ??
+            info['inviteLink'] ??
+            info['generalInviteLink'] ??
             extractFirstUrl(message.text) ??
             '')
         .toString()
@@ -1179,19 +1407,34 @@ class ViberMessageContent extends StatelessWidget {
     Map<String, dynamic>? info, {
     required bool hasLocal,
     required bool isDownloading,
+    required bool isFailed,
   }) {
-    final fi = info?['FileInfo'] is Map ? info!['FileInfo'] as Map : null;
-    final infoName =
-        (fi?['FileName'] ?? info?['FileName'] ?? '').toString().trim();
-    final sizeRaw = fi?['FileSize'] ?? info?['FileSize'];
-    final sizeStr = sizeRaw is num ? formatFileSize(sizeRaw) : '';
-    final fileName = infoName.isNotEmpty
-        ? infoName
-        : (!isSyntheticPlaceholder(message) ? message.text : tr.fileLabel);
-
-    final ext = fileName.contains('.')
-        ? fileName.split('.').last.toLowerCase()
-        : '';
+    final fiRaw = info?['fileInfo'] ?? info?['FileInfo'];
+    final fi = fiRaw is Map ? fiRaw : null;
+    final sizeRaw = fi?['FileSize'] ??
+        fi?['fileSize'] ??
+        info?['FileSize'] ??
+        info?['fileSize'] ??
+        info?['ContentLength'];
+    int? diskBytes;
+    if (hasLocal) {
+      try {
+        diskBytes = File(message.mediaPath).lengthSync();
+      } catch (_) {}
+    }
+    final sizeStr = sizeRaw is num
+        ? formatFileSize(sizeRaw)
+        : (diskBytes != null ? formatFileSize(diskBytes) : '');
+    final extracted = extractFileName(message);
+    final fileName = extracted.isNotEmpty ? extracted : tr.fileLabel;
+    final extFromInfo =
+        (fi?['FileExt'] ?? fi?['fileExt'] ?? info?['FileExt'] ?? info?['fileExt'] ?? '')
+            .toString()
+            .replaceFirst('.', '')
+            .toLowerCase();
+    final ext = extFromInfo.isNotEmpty
+        ? extFromInfo
+        : (fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '');
     final icon = switch (ext) {
       'pdf' => Icons.picture_as_pdf_rounded,
       'zip' || 'rar' || '7z' => Icons.folder_zip_rounded,
@@ -1200,6 +1443,14 @@ class ViberMessageContent extends StatelessWidget {
       'mp3' || 'wav' || 'm4a' || 'ogg' => Icons.audio_file_rounded,
       _ => Icons.insert_drive_file_rounded,
     };
+
+    final statusText = hasLocal
+        ? tr.openMediaLabel
+        : isDownloading
+            ? tr.downloadingMediaLabel
+            : isFailed
+                ? tr.mediaExpiredLabel
+                : tr.downloadMediaLabel;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
@@ -1244,13 +1495,9 @@ class ViberMessageContent extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      sizeStr.isNotEmpty
-                          ? '$sizeStr · ${hasLocal ? tr.openMediaLabel : tr.downloadMediaLabel}'
-                          : (hasLocal
-                              ? tr.openMediaLabel
-                              : (isDownloading
-                                  ? tr.downloadingMediaLabel
-                                  : tr.downloadMediaLabel)),
+                      sizeStr.isNotEmpty ? '$sizeStr · $statusText' : statusText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall?.copyWith(
                         color: cs.onSurfaceVariant,
                       ),
@@ -1267,9 +1514,13 @@ class ViberMessageContent extends StatelessWidget {
                 )
               else
                 Icon(
-                  hasLocal ? Icons.open_in_new_rounded : Icons.download_rounded,
+                  hasLocal
+                      ? Icons.open_in_new_rounded
+                      : (isFailed
+                          ? Icons.refresh_rounded
+                          : Icons.download_rounded),
                   size: 18,
-                  color: cs.primary,
+                  color: isFailed ? cs.onSurfaceVariant : cs.primary,
                 ),
             ],
           ),
