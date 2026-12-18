@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_strings.dart';
+import '../../core/file_cache.dart';
 import '../../core/inline_audio_player.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
@@ -36,9 +37,8 @@ class ViberMessageContent extends StatelessWidget {
     if (msg.mediaType != 1 && msg.mediaType != 6 && msg.mediaType != 11) {
       return false;
     }
-    final hasImg =
-        (msg.mediaPath.isNotEmpty && File(msg.mediaPath).existsSync()) ||
-            (msg.thumbPath.isNotEmpty && File(msg.thumbPath).existsSync());
+    final hasImg = FileMediaCache.exists(msg.mediaPath) ||
+        FileMediaCache.exists(msg.thumbPath);
     if (!hasImg) return false;
     if (msg.reactions.isNotEmpty) return false;
     final info = parseMsgInfoRaw(msg.msgInfo);
@@ -54,16 +54,6 @@ class ViberMessageContent extends StatelessWidget {
       return true;
     }
     return false;
-  }
-
-  Map<String, dynamic>? _parseMsgInfo() {
-    if (message.msgInfo.trim().isEmpty) return null;
-    try {
-      final decoded = jsonDecode(message.msgInfo);
-      return decoded is Map<String, dynamic> ? decoded : null;
-    } catch (_) {
-      return null;
-    }
   }
 
   static String formatDuration(int raw) {
@@ -94,14 +84,23 @@ class ViberMessageContent extends StatelessWidget {
     return m?.group(0);
   }
 
+  static final Map<String, Map<String, dynamic>?> _msgInfoCache = {};
+
   static Map<String, dynamic>? parseMsgInfoRaw(String raw) {
     if (raw.trim().isEmpty) return null;
+    if (_msgInfoCache.containsKey(raw)) return _msgInfoCache[raw];
+    Map<String, dynamic>? parsed;
     try {
       final decoded = jsonDecode(raw);
-      return decoded is Map<String, dynamic> ? decoded : null;
+      parsed = decoded is Map<String, dynamic> ? decoded : null;
     } catch (_) {
-      return null;
+      parsed = null;
     }
+    if (_msgInfoCache.length > 512) {
+      _msgInfoCache.clear();
+    }
+    _msgInfoCache[raw] = parsed;
+    return parsed;
   }
 
   static String extractFileName(ViberMessage msg) {
@@ -181,12 +180,10 @@ class ViberMessageContent extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final tr = AppStrings.of(context);
-    final info = _parseMsgInfo();
+    final info = parseMsgInfoRaw(message.msgInfo);
 
-    final hasLocal =
-        message.mediaPath.isNotEmpty && File(message.mediaPath).existsSync();
-    final hasThumb =
-        message.thumbPath.isNotEmpty && File(message.thumbPath).existsSync();
+    final hasLocal = FileMediaCache.exists(message.mediaPath);
+    final hasThumb = FileMediaCache.exists(message.thumbPath);
     final isDownloading = controller.isMediaDownloading(message.downloadId);
     final isFailed = controller.isMediaFailed(message.downloadId);
 
@@ -367,7 +364,7 @@ class ViberMessageContent extends StatelessWidget {
       final isTaskNote = isMyNotes ||
           message.msgInfo.contains('checkedToken') ||
           message.noteChecked;
-      final textWidget = SelectableText(
+      final textWidget = Text(
         message.text,
         style: theme.textTheme.bodyMedium?.copyWith(
           color: message.isOutgoing ? viber.outgoingText : viber.incomingText,
@@ -660,6 +657,9 @@ class ViberMessageContent extends StatelessWidget {
                     ),
                     child: Image.file(
                       File(previewPath),
+                      cacheWidth: 600,
+                      gaplessPlayback: true,
+                      filterQuality: FilterQuality.medium,
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) => const SizedBox(),
                     ),
@@ -831,6 +831,8 @@ class ViberMessageContent extends StatelessWidget {
                   if (hasThumb)
                     Image.file(
                       File(message.thumbPath),
+                      cacheWidth: 520,
+                      gaplessPlayback: true,
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) => Container(color: Colors.black26),
                     )

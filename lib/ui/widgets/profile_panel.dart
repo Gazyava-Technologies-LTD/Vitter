@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_strings.dart';
+import '../../core/file_cache.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
 import '../theme.dart';
@@ -261,7 +262,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     bool showBack = false,
     List<Widget> trailingActions = const [],
   }) {
-    final hasFile = imagePath.isNotEmpty && File(imagePath).existsSync();
+    final hasFile = FileMediaCache.exists(imagePath);
     final initial =
         title.isNotEmpty ? title.characters.first.toUpperCase() : '?';
 
@@ -290,6 +291,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
           onTap: () => widget.onOpenImage(imagePath),
           child: Image.file(
             File(imagePath),
+            cacheWidth: 640,
+            gaplessPlayback: true,
             fit: BoxFit.cover,
             width: double.infinity,
             height: double.infinity,
@@ -1231,12 +1234,10 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
 
   List<ViberMessage> _sortAvailableMediaFirst(List<ViberMessage> items) {
     return [...items]..sort((a, b) {
-        final aHas =
-            (a.mediaPath.isNotEmpty && File(a.mediaPath).existsSync()) ||
-                (a.thumbPath.isNotEmpty && File(a.thumbPath).existsSync());
-        final bHas =
-            (b.mediaPath.isNotEmpty && File(b.mediaPath).existsSync()) ||
-                (b.thumbPath.isNotEmpty && File(b.thumbPath).existsSync());
+        final aHas = FileMediaCache.exists(a.mediaPath) ||
+            FileMediaCache.exists(a.thumbPath);
+        final bHas = FileMediaCache.exists(b.mediaPath) ||
+            FileMediaCache.exists(b.thumbPath);
         if (aHas != bHas) return aHas ? -1 : 1;
         return b.rawTimestamp.compareTo(a.rawTimestamp);
       });
@@ -1246,9 +1247,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     var queued = 0;
     for (final m in items) {
       if (queued >= 8) break;
-      final hasImg =
-          (m.mediaPath.isNotEmpty && File(m.mediaPath).existsSync()) ||
-              (m.thumbPath.isNotEmpty && File(m.thumbPath).existsSync());
+      final hasImg = FileMediaCache.exists(m.mediaPath) ||
+          FileMediaCache.exists(m.thumbPath);
       if (!hasImg &&
           m.downloadId.isNotEmpty &&
           !widget.controller.isMediaDownloading(m.downloadId) &&
@@ -1262,8 +1262,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
   }
 
   Widget _buildMediaThumbTile(ViberMessage m, ViberColors viber) {
-    final hasLocal = m.mediaPath.isNotEmpty && File(m.mediaPath).existsSync();
-    final hasThumb = m.thumbPath.isNotEmpty && File(m.thumbPath).existsSync();
+    final hasLocal = FileMediaCache.exists(m.mediaPath);
+    final hasThumb = FileMediaCache.exists(m.thumbPath);
     final img = hasLocal ? m.mediaPath : (hasThumb ? m.thumbPath : '');
     final isVideo = m.mediaType == 3 || m.mediaType == 14;
     final isDownloading = widget.controller.isMediaDownloading(m.downloadId);
@@ -1290,7 +1290,13 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             fit: StackFit.expand,
             children: [
               if (img.isNotEmpty)
-                Image.file(File(img), fit: BoxFit.cover)
+                Image.file(
+                  File(img),
+                  cacheWidth: 160,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.low,
+                  fit: BoxFit.cover,
+                )
               else
                 Container(
                   color: viber.searchFill,
@@ -1454,7 +1460,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     AppStrings tr, {
     ViberChat? chat,
   }) {
-    final hasImg = m.avatarPath.isNotEmpty && File(m.avatarPath).existsSync();
+    final hasImg = FileMediaCache.exists(m.avatarPath);
     return InkWell(
       hoverColor: viber.hoverChatBg,
       onTap: () => widget.onSelectMember?.call(m),
@@ -1465,7 +1471,10 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
             hasImg
                 ? CircleAvatar(
                     radius: 17,
-                    backgroundImage: FileImage(File(m.avatarPath)),
+                    backgroundImage: FileMediaCache.resizedFileImage(
+                      m.avatarPath,
+                      cacheWidth: 96,
+                    ),
                   )
                 : CircleAvatar(
                     radius: 17,

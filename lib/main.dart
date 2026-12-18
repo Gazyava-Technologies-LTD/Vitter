@@ -28,11 +28,25 @@ class VitterApp extends StatefulWidget {
 class _VitterAppState extends State<VitterApp> {
   final VitterController _controller = VitterController();
   bool? _lastMinimizeToTray;
+  late ThemeMode _themeMode;
+  late bool _useDynamicColor;
+  Locale? _localeOverride;
+
+  // Cached ThemeData instances so switching chats or receiving messages NEVER
+  // rebuilds MaterialApp or triggers AnimatedTheme lerp across the widget tree.
+  ThemeData? _cachedLight;
+  ThemeData? _cachedDark;
+  ColorScheme? _lastLightDyn;
+  ColorScheme? _lastDarkDyn;
+  bool? _lastUseDyn;
 
   @override
   void initState() {
     super.initState();
-    _controller.addListener(_syncDesktopPrefs);
+    _themeMode = _controller.themeMode;
+    _useDynamicColor = _controller.useDynamicColor;
+    _localeOverride = _controller.localeOverride;
+    _controller.addListener(_onControllerPrefsChanged);
     _controller.onIncomingNotification = (chatId, sender, preview) {
       unawaited(
         DesktopShell.showNotification(
@@ -45,45 +59,63 @@ class _VitterAppState extends State<VitterApp> {
     unawaited(_controller.initialize());
   }
 
-  void _syncDesktopPrefs() {
-    final next = _controller.minimizeToTray;
-    if (_lastMinimizeToTray != next) {
-      _lastMinimizeToTray = next;
-      unawaited(DesktopShell.setMinimizeToTray(next));
+  void _onControllerPrefsChanged() {
+    final nextTray = _controller.minimizeToTray;
+    if (_lastMinimizeToTray != nextTray) {
+      _lastMinimizeToTray = nextTray;
+      unawaited(DesktopShell.setMinimizeToTray(nextTray));
+    }
+    final nextMode = _controller.themeMode;
+    final nextDyn = _controller.useDynamicColor;
+    final nextLocale = _controller.localeOverride;
+    if (nextMode != _themeMode ||
+        nextDyn != _useDynamicColor ||
+        nextLocale?.languageCode != _localeOverride?.languageCode) {
+      setState(() {
+        _themeMode = nextMode;
+        _useDynamicColor = nextDyn;
+        _localeOverride = nextLocale;
+      });
     }
   }
 
   @override
   void dispose() {
-    _controller.removeListener(_syncDesktopPrefs);
+    _controller.removeListener(_onControllerPrefsChanged);
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (context, _) {
-        return DynamicColorBuilder(
-          builder: (lightDynamic, darkDynamic) {
-            final useDyn = _controller.useDynamicColor;
-            return MaterialApp(
-              title: 'Vitter',
-              debugShowCheckedModeBanner: false,
-              themeMode: _controller.themeMode,
-              locale: _controller.localeOverride,
-              theme: buildVitterTheme(
-                brightness: Brightness.light,
-                dynamicScheme: useDyn ? lightDynamic : null,
-              ),
-              darkTheme: buildVitterTheme(
-                brightness: Brightness.dark,
-                dynamicScheme: useDyn ? darkDynamic : null,
-              ),
-              home: _VitterShell(controller: _controller),
-            );
-          },
+    return DynamicColorBuilder(
+      builder: (lightDynamic, darkDynamic) {
+        if (_cachedLight == null ||
+            _cachedDark == null ||
+            _lastUseDyn != _useDynamicColor ||
+            (_useDynamicColor &&
+                (!identical(_lastLightDyn, lightDynamic) ||
+                    !identical(_lastDarkDyn, darkDynamic)))) {
+          _lastUseDyn = _useDynamicColor;
+          _lastLightDyn = lightDynamic;
+          _lastDarkDyn = darkDynamic;
+          _cachedLight = buildVitterTheme(
+            brightness: Brightness.light,
+            dynamicScheme: _useDynamicColor ? lightDynamic : null,
+          );
+          _cachedDark = buildVitterTheme(
+            brightness: Brightness.dark,
+            dynamicScheme: _useDynamicColor ? darkDynamic : null,
+          );
+        }
+        return MaterialApp(
+          title: 'Vitter',
+          debugShowCheckedModeBanner: false,
+          themeMode: _themeMode,
+          locale: _localeOverride,
+          theme: _cachedLight,
+          darkTheme: _cachedDark,
+          home: _VitterShell(controller: _controller),
         );
       },
     );

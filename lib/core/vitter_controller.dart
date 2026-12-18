@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'file_cache.dart';
 import 'viber_models.dart';
 import 'vitter_core_ffi.dart';
 
@@ -64,6 +65,7 @@ class VitterController extends ChangeNotifier {
   bool _hideCompletedNotes = false;
   final Map<String, String> _draftsByChat = {};
   final Map<String, ViberOnlineStatus> _onlineByPhone = {};
+  final Map<String, DateTime> _chatMetaFetchedAt = {};
   void Function(String chatId, String senderName, String preview)?
       onIncomingNotification;
 
@@ -312,6 +314,7 @@ class VitterController extends ChangeNotifier {
     } catch (_) {}
     _requestedMediaDownloads.clear();
     _failedMediaDownloads.clear();
+    FileMediaCache.clear();
     if (_selectedChatId != null) {
       _reloadMessages(_selectedChatId!);
     }
@@ -541,10 +544,7 @@ class VitterController extends ChangeNotifier {
           break;
 
         case 'chats_updated':
-          needContacts = true;
           needChats = true;
-          needParticipants = true;
-          needMessages = true;
           break;
 
         case 'messages_updated':
@@ -585,6 +585,10 @@ class VitterController extends ChangeNotifier {
 
         case 'media_downloaded':
           final dlId = ev['download_id'] as String? ?? '';
+          final localPath = ev['local_path'] as String? ?? '';
+          if (localPath.isNotEmpty) {
+            FileMediaCache.markExists(localPath);
+          }
           if (dlId.isNotEmpty) {
             _requestedMediaDownloads.remove(dlId);
             _failedMediaDownloads.remove(dlId);
@@ -1205,24 +1209,60 @@ class VitterController extends ChangeNotifier {
   }
 
   Future<void> openChat(String chatId) async {
+    if (_selectedChatId == chatId && _messages.isNotEmpty) return;
     _selectedChatId = chatId;
     _hasMoreMessages = true;
     _loadingMoreMessages = false;
 
     final ffi = _ffi;
     if (ffi != null) {
-      ffi.markChatRead(chatId);
+      // Optimistically zero unreadCount in-memory instead of synchronously re-querying all 113 chats via FFI.
+      var hadUnread = false;
+      for (var i = 0; i < _chats.length; i++) {
+        final c = _chats[i];
+        if (c.id == chatId && c.unreadCount > 0) {
+          hadUnread = true;
+          _chats = List<ViberChat>.of(_chats);
+          _chats[i] = ViberChat(
+            id: c.id,
+            name: c.name,
+            lastMessage: c.lastMessage,
+            timestamp: c.timestamp,
+            unreadCount: 0,
+            isGroup: c.isGroup,
+            groupId: c.groupId,
+            peerNumber: c.peerNumber,
+            avatarDownloadId: c.avatarDownloadId,
+            avatarPath: c.avatarPath,
+            isMuted: c.isMuted,
+            isPinned: c.isPinned,
+            memberCount: c.memberCount,
+            chatType: c.chatType,
+            pinnedMessageToken: c.pinnedMessageToken,
+            isArchived: c.isArchived,
+          );
+          break;
+        }
+      }
+      if (hadUnread) {
+        ffi.markChatRead(chatId);
+      }
       _reloadParticipants(chatId);
       _reloadMessages(chatId);
-      _reloadChats();
 
-      final chat = selectedChat;
-      if (chat != null && chat.isGroup && chat.groupId > 0) {
-        ffi.requestGroupInfo(chat.groupId);
-      } else if (chat != null && !chat.isGroup && chat.peerNumber.isNotEmpty) {
-        ffi.command('request_last_online', {
-          'phones': [chat.peerNumber],
-        });
+      // Throttle network metadata requests (GroupInfo / LastOnline) to once per 2 minutes per chat.
+      final now = DateTime.now();
+      final lastFetch = _chatMetaFetchedAt[chatId];
+      if (lastFetch == null || now.difference(lastFetch).inSeconds >= 120) {
+        _chatMetaFetchedAt[chatId] = now;
+        final chat = selectedChat;
+        if (chat != null && chat.isGroup && chat.groupId > 0) {
+          ffi.requestGroupInfo(chat.groupId);
+        } else if (chat != null && !chat.isGroup && chat.peerNumber.isNotEmpty) {
+          ffi.command('request_last_online', {
+            'phones': [chat.peerNumber],
+          });
+        }
       }
     }
     notifyListeners();
