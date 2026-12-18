@@ -41,8 +41,8 @@ pub const OP_GROUP_SYNCHED_ACK: u16 = 131;
 pub const OP_GET_LAST_ONLINE: u16 = 158;
 pub const OP_GET_LAST_ONLINE_REPLY: u16 = 159;
 pub const OP_SYNC_CONVERSATION: u16 = 163;
-pub const OP_CONVERSATION_SYNCHED: u16 = 164;
-pub const OP_CONVERSATION_SYNCHED_ACK: u16 = 165;
+pub const OP_CONVERSATION_SYNCHED: u16 = 166;
+pub const OP_CONVERSATION_SYNCHED_ACK: u16 = 167;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
 pub const OP_RECOVER_GROUPS: u16 = 184;
 pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
@@ -59,8 +59,11 @@ pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS: u16 = 301;
 pub const OP_END2END_RECV_START_SESSION: u16 = 305;
+pub const OP_END2END_RECV_SECURE_GROUP_MSG: u16 = 312;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
 pub const OP_END2END_RECV_START_SESSION_ACK: u16 = 324;
+pub const OP_GROUP_MESSAGE_LIKE: u16 = 337;
+pub const OP_GROUP_MESSAGE_LIKE_ACK: u16 = 338;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
 pub const OP_DELETE_MESSAGE: u16 = 360;
@@ -710,12 +713,157 @@ impl GroupMessageReceivedMsg {
 
 /// `CMessageReceivedAckMsg` (opcode 76).
 pub fn encode_message_received_ack(token: u64) -> Vec<u8> {
+    encode_message_received_ack_with_status(token, 0)
+}
+
+/// `CMessageReceivedAckMsg` (opcode 76) with explicit `decryption_status` (`0 = OK`, `6 = MISSING_KEY`).
+pub fn encode_message_received_ack_with_status(token: u64, decryption_status: u16) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u64(token);
     w.write_u16(0); // flags
-    w.write_u16(0); // decryption_status
+    w.write_u16(decryption_status);
     w.write_u16(0); // client_status
     w.into_bytes()
+}
+
+/// `CEnd2EndRecvSecureGroupMsg` (opcode 312 / `0x138`, verified 1:1 against `0x1413645f0..0x141353810`).
+#[derive(Debug, Clone)]
+pub struct End2EndRecvSecureGroupMsg {
+    pub sender_cid: u32,
+    pub sender_mid: String,
+    pub flags: u32,
+    pub message_token: u64,
+    pub group_id: u64,
+    pub server_time: u64,
+    pub media_type: u8,
+    pub bucket_name: String,
+    pub download_id: String,
+    pub client_name: String,
+    pub time_sent: u64,
+    pub message_seq: u32,
+    pub nonce_lo: u32,
+    pub group_ratchet_counter: u32,
+    pub encrypted_data: Vec<u8>,
+    pub data_tag: [u8; 16],
+    pub encrypted_thumb: Vec<u8>,
+    pub thumb_tag: [u8; 16],
+}
+
+impl End2EndRecvSecureGroupMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let sender_cid = r.read_u32()?;
+        let sender_mid = r.read_string_or_default();
+        let flags = r.read_u32_or_default();
+        let message_token = r.read_u64()?;
+        let group_id = r.read_u64()?;
+        let server_time = r.read_u64_or_default();
+        let media_type = r.read_u8_or_default();
+        let bucket_name = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        let client_name = r.read_string_or_default();
+        let time_sent = r.read_u64_or_default();
+        let message_seq = r.read_u32_or_default();
+        let nonce_lo = r.read_u32_or_default();
+        let group_ratchet_counter = r.read_u32_or_default();
+        let enc_len = r.read_u32_or_default() as usize;
+        let encrypted_data = r.read_exact(enc_len.min(r.remaining()))?.to_vec();
+        let data_tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+        let encrypted_thumb = r.read_bytes_u16_or_default();
+        let thumb_tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+        Ok(Self {
+            sender_cid,
+            sender_mid,
+            flags,
+            message_token,
+            group_id,
+            server_time,
+            media_type,
+            bucket_name,
+            download_id,
+            client_name,
+            time_sent,
+            message_seq,
+            nonce_lo,
+            group_ratchet_counter,
+            encrypted_data,
+            data_tag,
+            encrypted_thumb,
+            thumb_tag,
+        })
+    }
+}
+
+/// Decrypted inner payload of `CEnd2EndRecvSecureGroupMsg` (`0x1410f03a0`).
+#[derive(Debug, Clone, Default)]
+pub struct SecureGroupInnerPlaintext {
+    pub text: String,
+    pub time_sent_ms: u64,
+    pub lon: i32,
+    pub lat: i32,
+    pub duration: u32,
+    pub upload_duration: u32,
+    pub msg_info: String,
+}
+
+impl SecureGroupInnerPlaintext {
+    pub fn decode(pt: &[u8]) -> Self {
+        let mut r = Reader::new(pt);
+        let text = r.read_string_or_default();
+        let time_sent_secs = r.read_u64_or_default();
+        let lon = r.read_i32_or_default();
+        let lat = r.read_i32_or_default();
+        let duration = r.read_u32_or_default();
+        let upload_duration = r.read_u32_or_default();
+        let msg_info = r.read_string_or_default();
+        Self {
+            text,
+            time_sent_ms: time_sent_secs.saturating_mul(1000),
+            lon,
+            lat,
+            duration,
+            upload_duration,
+            msg_info,
+        }
+    }
+}
+
+/// `CGroupMessageLike` (opcode 337 / `0x151`).
+#[derive(Debug, Clone)]
+pub struct GroupMessageLikeMsg {
+    pub message_token: u64,
+    pub like_token: u64,
+    pub group_id: u64,
+    pub sender_mid: String,
+    pub action: u32,
+    pub emoji: String,
+}
+
+impl GroupMessageLikeMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let message_token = r.read_u64_or_default();
+        let like_token = r.read_u64_or_default();
+        let group_id = r.read_u64_or_default();
+        let sender_mid = r.read_string_or_default();
+        let action = r.read_u32_or_default();
+        let _time = r.read_u64_or_default();
+        let emoji = r.read_string_or_default();
+        Ok(Self {
+            message_token,
+            like_token,
+            group_id,
+            sender_mid,
+            action,
+            emoji,
+        })
+    }
+}
+
+/// `CGroupMessageLikeAck` (opcode 338 / `0x152`).
+pub fn encode_group_message_like_ack(like_token: u64) -> Vec<u8> {
+    like_token.to_le_bytes().to_vec()
 }
 
 /// `CMessageDeliveredMsg` (opcode 85).
@@ -2486,5 +2634,59 @@ mod tests {
         assert_eq!(r.read_u16().unwrap(), 0);
         assert_eq!(r.read_u8().unwrap(), 0);
         assert!(r.is_eof());
+    }
+
+    #[test]
+    fn end2end_recv_secure_group_312_and_inner_plaintext_decode() {
+        let mut w = Writer::new();
+        w.write_u32(1013104687); // sender_cid
+        w.write_string("mid_sender=="); // sender_mid
+        w.write_u32(0x10); // flags
+        w.write_u64(6314578915003559282); // message_token
+        w.write_u64(6011445439423341087); // group_id
+        w.write_u64(1797610000000); // server_time
+        w.write_u8(0); // media_type
+        w.write_string(""); // bucket_name
+        w.write_string(""); // download_id
+        w.write_string("Egor"); // client_name
+        w.write_u64(1797610000000); // time_sent
+        w.write_u32(74); // message_seq
+        w.write_u32(0x55AA1234); // nonce_lo
+        w.write_u32(4872); // group_ratchet_counter
+        w.write_u32(4); // encrypted_data len
+        w.write_raw(&[1, 2, 3, 4]);
+        w.write_raw(&[0xAAu8; 16]); // data_tag
+        w.write_bytes_u16(&[]); // encrypted_thumb
+        w.write_raw(&[0xBBu8; 16]); // thumb_tag
+
+        let msg = End2EndRecvSecureGroupMsg::decode(&w.into_bytes()).expect("decode 312");
+        assert_eq!(msg.sender_cid, 1013104687);
+        assert_eq!(msg.sender_mid, "mid_sender==");
+        assert_eq!(msg.group_id, 6011445439423341087);
+        assert_eq!(msg.message_token, 6314578915003559282);
+        assert_eq!(msg.group_ratchet_counter, 4872);
+        assert_eq!(msg.encrypted_data, vec![1, 2, 3, 4]);
+        assert_eq!(msg.data_tag, [0xAAu8; 16]);
+
+        let mut iw = Writer::new();
+        iw.write_string("Привет!");
+        iw.write_u64(1797610000); // seconds
+        iw.write_i32(275667); // lon
+        iw.write_i32(539006); // lat
+        iw.write_u32(12); // duration
+        iw.write_u32(0); // upload_duration
+        iw.write_string(r#"{"quotedMessage":{"text":"hi"}}"#);
+        let inner = SecureGroupInnerPlaintext::decode(&iw.into_bytes());
+        assert_eq!(inner.text, "Привет!");
+        assert_eq!(inner.time_sent_ms, 1797610000000);
+        assert_eq!(inner.lon, 275667);
+        assert_eq!(inner.lat, 539006);
+        assert_eq!(inner.duration, 12);
+        assert!(inner.msg_info.contains("quotedMessage"));
+
+        let ack = encode_message_received_ack_with_status(123456, 6);
+        assert_eq!(ack.len(), 14);
+        assert_eq!(u64::from_le_bytes(ack[0..8].try_into().unwrap()), 123456);
+        assert_eq!(u16::from_le_bytes(ack[10..12].try_into().unwrap()), 6);
     }
 }

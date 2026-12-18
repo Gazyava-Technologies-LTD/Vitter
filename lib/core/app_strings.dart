@@ -315,4 +315,29 @@ class AppStrings {
   String get saveLabel => isRu ? 'Сохранить' : 'Save';
   String get notSentLabel => isRu ? 'Не отправлено' : 'Not sent';
   String get sendingLabel => isRu ? 'Отправка…' : 'Sending…';
+
+  // Viber Desktop 1:1 sidebar & profile panel labels
+  String get allFilterLabel => isRu ? 'Все' : 'All';
+  String get unreadFilterLabel => isRu ? 'Непрочитанные' : 'Unread';
+  String get showAllLabel => isRu ? 'Показать все' : 'Show all';
+  String get hideAllLabel => isRu ? 'Свернуть' : 'Hide';
+  String get gifsLabel => 'GIFs';
+  String get encryptedLabel => isRu ? 'Зашифровано' : 'Encrypted';
+  String get encryptedInfoDesc => isRu
+      ? 'Сообщения защищены сквозным шифрованием Viber (E2EE).'
+      : 'Messages are protected with Viber end-to-end encryption (E2EE).';
+  String get hideCompletedNotesLabel =>
+      isRu ? 'Скрыть выполненные заметки' : 'Hide completed notes';
+  String get setBackgroundLabel => isRu ? 'Фон чата' : 'Set background';
+  String get addShortLabel => isRu ? 'Добавить' : 'Add';
+  String get photoMessagePreview => isRu ? 'Фотография' : 'Photo message';
+  String get videoMessagePreview => isRu ? 'Видеосообщение' : 'Video message';
+  String get fileMessagePreview => isRu ? 'Файл' : 'File message';
+  String get voiceMessagePreview =>
+      isRu ? 'Голосовое сообщение' : 'Voice message';
+  String get stickerMessagePreview => isRu ? 'Стикер' : 'Sticker';
+  String get gifMessagePreview => 'GIF';
+  String get locationMessagePreview => isRu ? 'Геопозиция' : 'Location';
+  String get contactMessagePreview => isRu ? 'Контакт' : 'Contact';
+  String get linkMessagePreview => isRu ? 'Ссылка' : 'Link';
 }

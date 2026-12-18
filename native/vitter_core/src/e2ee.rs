@@ -371,6 +371,35 @@ impl RatchetSession {
     }
 }
 
+/// Symmetric group ratchet key state (`Viber.exe` `0x1410bea70` / `0x1410beb20`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupKeyState {
+    pub counter: u32,
+    pub chain_key: [u8; 16],
+}
+
+impl GroupKeyState {
+    /// Derives the 16-byte message key for `target_counter` using `HMAC-SHA256(SHA256(k), "ratc")[..16]`.
+    pub fn derive_key_for(&mut self, target_counter: u32) -> Option<[u8; 16]> {
+        if target_counter < self.counter {
+            return None;
+        }
+        let steps = target_counter - self.counter;
+        if steps > 50_000 {
+            return None;
+        }
+        let mut key = self.chain_key;
+        for _ in 0..steps {
+            let h = sha256(&key);
+            let next = hmac_sha256(&h, b"ratc");
+            key.copy_from_slice(&next[..16]);
+        }
+        self.counter = target_counter;
+        self.chain_key = key;
+        Some(key)
+    }
+}
+
 /// Persisted E2EE keyring & device ratchet sessions (`e2ee_state.json`, never logged).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct E2eeState {
@@ -380,6 +409,12 @@ pub struct E2eeState {
     pub prekeys: HashMap<String, (String, String)>,
     /// `peer_cid` -> active Double Ratchet session (for same-account devices)
     pub own_device_sessions: HashMap<u32, RatchetSession>,
+    /// `peer_cid` -> active Double Ratchet session (for remote peers)
+    #[serde(default)]
+    pub peer_sessions: HashMap<u32, RatchetSession>,
+    /// `group_id` -> symmetric group chain key state for `OP 312` (`CEnd2EndRecvSecureGroupMsg`)
+    #[serde(default)]
+    pub group_keys: HashMap<u64, GroupKeyState>,
 }
 
 impl E2eeState {
@@ -467,8 +502,9 @@ impl E2eeState {
         Some((p1, p2))
     }
 
-    /// Handles `CEnd2EndRecvStartSessionMsg (305)` from our own primary phone (`0x1410c0870`).
-    pub fn handle_same_account_305(
+    /// Handles `CEnd2EndRecvStartSessionMsg (305)` from our own primary phone (`0x1410c0870`)
+    /// or from any remote peer (`peer_sessions`). Returns `Ok(is_same_account)`.
+    pub fn handle_start_session_305(
         &mut self,
         peer_cid: u32,
         token: u64,
@@ -476,12 +512,10 @@ impl E2eeState {
         our_prekey_pub1: &[u8; 32],
         peer_eph1: &[u8; 32],
         peer_eph2: &[u8; 32],
-    ) -> Result<(), E2eeError> {
+    ) -> Result<bool, E2eeError> {
         let my_id_priv = self.account_id_priv().ok_or(E2eeError::NoIdentityKey)?;
         let my_id_pub = x25519_pub(&my_id_priv);
-        if my_id_pub != *peer_id_pub {
-            return Err(E2eeError::IdentityMismatch);
-        }
+        let is_own = my_id_pub == *peer_id_pub;
         let (priv1, priv2) = self
             .take_prekey(our_prekey_pub1)
             .ok_or(E2eeError::UnknownPrekey)?;
@@ -495,8 +529,81 @@ impl E2eeState {
             peer_eph1,
             peer_eph2,
         );
-        self.own_device_sessions.insert(peer_cid, sess);
+        if is_own {
+            self.own_device_sessions.insert(peer_cid, sess);
+        } else {
+            self.peer_sessions.insert(peer_cid, sess);
+        }
+        Ok(is_own)
+    }
+
+    /// Backwards-compatible wrapper for same-account 305.
+    pub fn handle_same_account_305(
+        &mut self,
+        peer_cid: u32,
+        token: u64,
+        peer_id_pub: &[u8; 32],
+        our_prekey_pub1: &[u8; 32],
+        peer_eph1: &[u8; 32],
+        peer_eph2: &[u8; 32],
+    ) -> Result<(), E2eeError> {
+        let is_own = self.handle_start_session_305(
+            peer_cid,
+            token,
+            peer_id_pub,
+            our_prekey_pub1,
+            peer_eph1,
+            peer_eph2,
+        )?;
+        if !is_own {
+            return Err(E2eeError::IdentityMismatch);
+        }
         Ok(())
+    }
+
+    /// Decrypts a peer or own-device `CEnd2EndRecvSecureMsg` payload using `Ratchet` + `nonce`.
+    pub fn decrypt_peer_secure_payload(
+        &mut self,
+        from_cid: u32,
+        ratchet: &[u8; 56],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+        nonce: u64,
+    ) -> Result<Vec<u8>, E2eeError> {
+        let sess = self
+            .peer_sessions
+            .get_mut(&from_cid)
+            .or_else(|| self.own_device_sessions.get_mut(&from_cid))
+            .ok_or(E2eeError::NoSession(from_cid))?;
+        let msg_key = sess.decrypt_msg_key(ratchet)?;
+        decrypt_viber_payload(&msg_key, ciphertext, tag, nonce)
+    }
+
+    /// Decrypts an `OP 312` (`CEnd2EndRecvSecureGroupMsg`) payload using the group's `"ratc"` chain key.
+    pub fn decrypt_group_312_payload(
+        &mut self,
+        group_id: u64,
+        sender_cid: u32,
+        nonce_lo: u32,
+        target_counter: u32,
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<Vec<u8>, E2eeError> {
+        let gk = self
+            .group_keys
+            .get_mut(&group_id)
+            .ok_or(E2eeError::NoSession(sender_cid))?;
+        let mut probe = gk.clone();
+        let msg_key = probe
+            .derive_key_for(target_counter)
+            .ok_or(E2eeError::InvalidRatchetNum {
+                got: target_counter,
+                expected: gk.counter,
+            })?;
+        let nonce = ((sender_cid as u64) << 32) | (nonce_lo as u64);
+        let pt = decrypt_viber_payload(&msg_key, ciphertext, tag, nonce)?;
+        *gk = probe;
+        Ok(pt)
     }
 
     /// Encrypts a `CSyncDataToMyDevicesMsg (483)` JSON payload for all active own-device sessions.
@@ -647,5 +754,37 @@ mod tests {
         let k3 = [0x99u8; 16];
         let r3 = phone.encrypt_msg_key(&k3);
         assert_eq!(desktop.decrypt_msg_key(&r3).unwrap(), k3);
+    }
+
+    #[test]
+    fn group_ratc_ratchet_and_312_roundtrip() {
+        let mut st = E2eeState::default();
+        let initial_key = [0x3Cu8; 16];
+        let gid = 6011445439423341087u64;
+        st.group_keys.insert(
+            gid,
+            GroupKeyState {
+                counter: 100,
+                chain_key: initial_key,
+            },
+        );
+
+        // Derive the exact key at counter 103
+        let mut sender = GroupKeyState {
+            counter: 100,
+            chain_key: initial_key,
+        };
+        let key_103 = sender.derive_key_for(103).expect("derive 103");
+        let sender_cid = 0x1234_5678u32;
+        let nonce_lo = 0x9ABC_DEF0u32;
+        let nonce = ((sender_cid as u64) << 32) | (nonce_lo as u64);
+        let plain = b"hello secure group 312";
+        let (ct, tag) = encrypt_viber_payload(&key_103, plain, nonce);
+
+        let dec = st
+            .decrypt_group_312_payload(gid, sender_cid, nonce_lo, 103, &ct, &tag)
+            .expect("decrypt 312");
+        assert_eq!(dec, plain);
+        assert_eq!(st.group_keys[&gid].counter, 103);
     }
 }

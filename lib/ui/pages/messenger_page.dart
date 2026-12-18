@@ -11,9 +11,11 @@ import '../../core/clipboard_image.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
 import '../../core/voice_recorder.dart';
+import '../theme.dart';
 import '../widgets/compose_dialogs.dart';
 import '../widgets/composer_pickers.dart';
 import '../widgets/profile_panel.dart';
+import '../widgets/viber_doodle_background.dart';
 import '../widgets/viber_message_content.dart';
 
 enum _SidebarTab { chats, business, contacts }
@@ -793,6 +795,7 @@ class _MessengerPageState extends State<MessengerPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final viber = ViberColors.of(context);
     final tr = AppStrings.of(context);
     final ctrl = widget.controller;
     final sync = ctrl.syncState;
@@ -803,6 +806,7 @@ class _MessengerPageState extends State<MessengerPage> {
             _profileMember != null);
 
     return Scaffold(
+      backgroundColor: viber.sidebarBg,
       body: Column(
         children: [
           if (sync.active)
@@ -812,98 +816,21 @@ class _MessengerPageState extends State<MessengerPage> {
           Expanded(
             child: Row(
               children: [
-                // Left sidebar pane (340px on 4px grid)
+                // Left sidebar pane (316px matching Rakuten Viber Desktop)
                 SizedBox(
-                  width: 340,
+                  width: 316,
                   child: Container(
                     decoration: BoxDecoration(
-                      color: cs.surfaceContainerLow,
+                      color: viber.sidebarBg,
                       border: Border(
-                        right: BorderSide(
-                          color: cs.outlineVariant.withValues(alpha: 0.35),
-                        ),
+                        right: BorderSide(color: viber.hairline, width: 1),
                       ),
                     ),
                     child: Column(
                       children: [
-                        _buildSidebarHeader(theme, cs, tr),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _searchCtrl,
-                                  onChanged: (q) {
-                                    ctrl.searchChats(q);
-                                    setState(() {
-                                      _globalSearchResults = q.trim().length >= 2
-                                          ? ctrl.searchAllMessages(q)
-                                          : const [];
-                                    });
-                                  },
-                                  decoration: InputDecoration(
-                                    hintText: tr.searchChats,
-                                    prefixIcon: const Icon(
-                                      Icons.search_rounded,
-                                      size: 20,
-                                    ),
-                                    suffixIcon: _searchCtrl.text.isNotEmpty
-                                        ? IconButton(
-                                            icon: const Icon(
-                                              Icons.close_rounded,
-                                              size: 16,
-                                            ),
-                                            onPressed: () {
-                                              _searchCtrl.clear();
-                                              ctrl.searchChats('');
-                                              setState(() {
-                                                _globalSearchResults = const [];
-                                              });
-                                            },
-                                          )
-                                        : null,
-                                    isDense: true,
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 10,
-                                    ),
-                                    filled: true,
-                                    fillColor: cs.surfaceContainerHigh,
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(
-                                        ExpressiveShape.full,
-                                      ),
-                                      borderSide: BorderSide.none,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              IconButton(
-                                tooltip: tr.unreadFilterTooltip,
-                                isSelected: ctrl.unreadOnly,
-                                onPressed: () =>
-                                    ctrl.setUnreadOnly(!ctrl.unreadOnly),
-                                style: IconButton.styleFrom(
-                                  backgroundColor: ctrl.unreadOnly
-                                      ? cs.primaryContainer
-                                      : cs.surfaceContainerHigh,
-                                  foregroundColor: ctrl.unreadOnly
-                                      ? cs.onPrimaryContainer
-                                      : cs.onSurfaceVariant,
-                                ),
-                                icon: Icon(
-                                  ctrl.unreadOnly
-                                      ? Icons.mark_chat_unread_rounded
-                                      : Icons.mark_chat_unread_outlined,
-                                  size: 19,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        _buildSidebarTabs(theme, cs, tr, ctrl),
+                        _buildSidebarTopBar(theme, cs, viber, tr, ctrl),
+                        _buildChatsSectionHeader(theme, cs, viber, tr, ctrl),
+                        _buildSidebarFilterPills(theme, cs, viber, tr, ctrl),
                         if (ctrl.showArchived ||
                             (_sidebarTab == _SidebarTab.chats &&
                                 ctrl.archivedCount > 0))
@@ -919,7 +846,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                   vertical: 7,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: cs.surfaceContainerHigh,
+                                  color: viber.searchFill,
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                                 child: Row(
@@ -929,7 +856,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                           ? Icons.arrow_back_rounded
                                           : Icons.archive_outlined,
                                       size: 16,
-                                      color: cs.primary,
+                                      color: viber.viberPurpleLight,
                                     ),
                                     const SizedBox(width: 8),
                                     Expanded(
@@ -939,7 +866,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                             : '${tr.archivedChatsLabel} (${ctrl.archivedCount})',
                                         style: theme.textTheme.labelMedium
                                             ?.copyWith(
-                                          color: cs.onSurface,
+                                          color: viber.incomingText,
                                           fontWeight: FontWeight.w500,
                                         ),
                                       ),
@@ -954,7 +881,7 @@ class _MessengerPageState extends State<MessengerPage> {
                             constraints: const BoxConstraints(maxHeight: 200),
                             margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
                             decoration: BoxDecoration(
-                              color: cs.surfaceContainerHigh,
+                              color: viber.searchFill,
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Column(
@@ -971,7 +898,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                   child: Text(
                                     '${tr.globalSearchMode} (${_globalSearchResults.length})',
                                     style: theme.textTheme.labelSmall?.copyWith(
-                                      color: cs.primary,
+                                      color: viber.viberPurpleLight,
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
@@ -1009,7 +936,7 @@ class _MessengerPageState extends State<MessengerPage> {
                                           hit.timestamp,
                                           style: theme.textTheme.labelSmall
                                               ?.copyWith(
-                                            color: cs.onSurfaceVariant,
+                                            color: viber.incomingMuted,
                                           ),
                                         ),
                                         onTap: () => ctrl.openChat(hit.chatId),
@@ -1023,10 +950,11 @@ class _MessengerPageState extends State<MessengerPage> {
                         Expanded(
                           child: switch (_sidebarTab) {
                             _SidebarTab.contacts =>
-                              _buildContactsList(theme, cs, tr),
+                              _buildContactsList(theme, cs, viber, tr),
                             _SidebarTab.business => _buildChatList(
                                 theme,
                                 cs,
+                                viber,
                                 tr,
                                 ctrl.filteredBusinessChats,
                                 emptyMessage: tr.noBusinessChats,
@@ -1034,6 +962,7 @@ class _MessengerPageState extends State<MessengerPage> {
                             _SidebarTab.chats => _buildChatList(
                                 theme,
                                 cs,
+                                viber,
                                 tr,
                                 ctrl.filteredChats,
                               ),
@@ -1044,7 +973,7 @@ class _MessengerPageState extends State<MessengerPage> {
                   ),
                 ),
                 // Center active conversation pane
-                Expanded(child: _buildConversationPane(theme, cs, tr)),
+                Expanded(child: _buildConversationPane(theme, cs, viber, tr)),
                 // Right 1:1 Viber Profile / Chat Info pane
                 if (showRightPanel)
                   ViberProfilePanel(
@@ -1077,85 +1006,418 @@ class _MessengerPageState extends State<MessengerPage> {
     );
   }
 
-  Widget _buildSidebarTabs(
+  /// Compact Rakuten Viber Desktop top bar: user avatar + pill search + purple compose icon.
+  Widget _buildSidebarTopBar(
     ThemeData theme,
     ColorScheme cs,
+    ViberColors viber,
     AppStrings tr,
     VitterController ctrl,
   ) {
-    final items = [
-      (_SidebarTab.chats, tr.navChats, ctrl.filteredChats.length),
-      (_SidebarTab.business, tr.navBusiness, ctrl.businessChats.length),
-      (_SidebarTab.contacts, tr.navContacts, ctrl.contacts.length),
-    ];
+    final acc = ctrl.account;
+    final hasAvatar =
+        acc.avatarPath.isNotEmpty && File(acc.avatarPath).existsSync();
+    final initial = acc.displayName.isNotEmpty
+        ? acc.displayName.characters.first.toUpperCase()
+        : 'V';
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Container(
-        height: 36,
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Row(
-          children: [
-            for (final (tab, label, count) in items)
-              Expanded(
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () => setState(() => _sidebarTab = tab),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 140),
-                      alignment: Alignment.center,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      decoration: BoxDecoration(
-                        color: _sidebarTab == tab
-                            ? cs.secondaryContainer
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Flexible(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      child: Row(
+        children: [
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: Tooltip(
+              message: acc.connected ? tr.connectedToViber : tr.connectingToViber,
+              child: GestureDetector(
+                onTap: _openMyProfile,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    hasAvatar
+                        ? CircleAvatar(
+                            radius: 16,
+                            backgroundImage: FileImage(File(acc.avatarPath)),
+                          )
+                        : CircleAvatar(
+                            radius: 16,
+                            backgroundColor: const Color(0xFF2E2759),
+                            foregroundColor: Colors.white,
                             child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: _sidebarTab == tab
-                                    ? cs.onSecondaryContainer
-                                    : cs.onSurfaceVariant,
-                                fontWeight: _sidebarTab == tab
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
+                              initial,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '$count',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: _sidebarTab == tab
-                                  ? cs.onSecondaryContainer
-                                      .withValues(alpha: 0.78)
-                                  : cs.onSurfaceVariant.withValues(alpha: 0.7),
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
+                    Positioned(
+                      right: -1,
+                      bottom: -1,
+                      child: Container(
+                        width: 9,
+                        height: 9,
+                        decoration: BoxDecoration(
+                          color: acc.connected
+                              ? viber.onlineGreen
+                              : viber.incomingMuted,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: viber.sidebarBg,
+                            width: 1.5,
                           ),
-                        ],
+                        ),
                       ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: SizedBox(
+              height: 34,
+              child: TextField(
+                controller: _searchCtrl,
+                style: TextStyle(color: viber.incomingText, fontSize: 13),
+                onChanged: (q) {
+                  ctrl.searchChats(q);
+                  setState(() {
+                    _globalSearchResults = q.trim().length >= 2
+                        ? ctrl.searchAllMessages(q)
+                        : const [];
+                  });
+                },
+                decoration: InputDecoration(
+                  hintText: tr.searchChats,
+                  hintStyle: TextStyle(
+                    color: viber.incomingMuted,
+                    fontSize: 13,
+                  ),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 17,
+                    color: viber.incomingMuted,
+                  ),
+                  prefixIconConstraints: const BoxConstraints(
+                    minWidth: 34,
+                    minHeight: 34,
+                  ),
+                  suffixIcon: _searchCtrl.text.isNotEmpty
+                      ? IconButton(
+                          padding: EdgeInsets.zero,
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 15,
+                            color: viber.incomingMuted,
+                          ),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            ctrl.searchChats('');
+                            setState(() {
+                              _globalSearchResults = const [];
+                            });
+                          },
+                        )
+                      : null,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  filled: true,
+                  fillColor: viber.searchFill,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    borderSide: BorderSide.none,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    borderSide: BorderSide(
+                      color: viber.viberPurple.withValues(alpha: 0.5),
+                      width: 1,
                     ),
                   ),
                 ),
               ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          PopupMenuButton<String>(
+            tooltip: tr.newGroupTitle,
+            padding: EdgeInsets.zero,
+            onSelected: (v) async {
+              if (v == 'group') {
+                final res = await showCreateGroupDialog(
+                  context,
+                  widget.controller.contacts,
+                );
+                if (res != null) {
+                  widget.controller.createGroup(res.$1, res.$2);
+                }
+              } else if (v == 'contact') {
+                final res = await showAddContactDialog(context);
+                if (res != null) {
+                  widget.controller.addContact(res.$1, res.$2);
+                }
+              } else if (v == 'link') {
+                final url = await showTextInputDialog(
+                  context,
+                  title: tr.joinByLinkTitle,
+                  hint: tr.inviteLinkHint,
+                  confirmLabel: tr.openLabel,
+                );
+                if (url != null && url.isNotEmpty) {
+                  await widget.controller.openExternalUrl(url);
+                }
+              }
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'group',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.group_add_rounded, size: 18),
+                  title: Text(tr.newGroupTitle),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'contact',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.person_add_rounded, size: 18),
+                  title: Text(tr.addContactTitle),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'link',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.link_rounded, size: 18),
+                  title: Text(tr.joinByLinkTitle),
+                ),
+              ),
+            ],
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: viber.viberPurple.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Icon(
+                Icons.edit_note_rounded,
+                size: 19,
+                color: viber.viberPurpleLight,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// "Chats (N)" section header row matching Rakuten Viber Desktop Screenshot 2.
+  Widget _buildChatsSectionHeader(
+    ThemeData theme,
+    ColorScheme cs,
+    ViberColors viber,
+    AppStrings tr,
+    VitterController ctrl,
+  ) {
+    final unreadChats = ctrl.totalUnreadChatsCount;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 8, 6),
+      child: Row(
+        children: [
+          Text(
+            tr.navChats,
+            style: TextStyle(
+              color: viber.incomingText,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.1,
+            ),
+          ),
+          if (unreadChats > 0) ...[
+            const SizedBox(width: 7),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: viber.viberPurple,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '$unreadChats',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
           ],
+          const Spacer(),
+          IconButton(
+            tooltip: tr.syncNow,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+            padding: const EdgeInsets.all(4),
+            onPressed: ctrl.startHistorySync,
+            icon: Icon(
+              Icons.sync_rounded,
+              size: 17,
+              color: viber.incomingMuted,
+            ),
+          ),
+          IconButton(
+            tooltip: tr.markAllRead,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+            padding: const EdgeInsets.all(4),
+            onPressed: ctrl.markAllChatsRead,
+            icon: Icon(
+              Icons.done_all_rounded,
+              size: 17,
+              color: viber.incomingMuted,
+            ),
+          ),
+          IconButton(
+            tooltip: tr.navSettings,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+            padding: const EdgeInsets.all(4),
+            onPressed: widget.onOpenSettings,
+            icon: Icon(
+              Icons.settings_outlined,
+              size: 17,
+              color: viber.incomingMuted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Compact pill filter chips: All | Unread | Business | Contacts (matches Screenshot 2).
+  Widget _buildSidebarFilterPills(
+    ThemeData theme,
+    ColorScheme cs,
+    ViberColors viber,
+    AppStrings tr,
+    VitterController ctrl,
+  ) {
+    Widget pill({
+      required String label,
+      required bool active,
+      required VoidCallback onTap,
+      int badge = 0,
+    }) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: active ? viber.viberPurple : viber.searchFill,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: active
+                        ? Colors.white
+                        : viber.incomingText.withValues(alpha: 0.85),
+                    fontSize: 12.5,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  ),
+                ),
+                if (badge > 0) ...[
+                  const SizedBox(width: 5),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 0.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: active
+                          ? Colors.white.withValues(alpha: 0.24)
+                          : viber.viberPurple,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '$badge',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
+      );
+    }
+
+    return SizedBox(
+      height: 36,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        children: [
+          pill(
+            label: tr.allFilterLabel,
+            active: _sidebarTab == _SidebarTab.chats && !ctrl.unreadOnly,
+            onTap: () {
+              ctrl.setUnreadOnly(false);
+              setState(() => _sidebarTab = _SidebarTab.chats);
+            },
+          ),
+          const SizedBox(width: 6),
+          pill(
+            label: tr.unreadFilterLabel,
+            active: _sidebarTab == _SidebarTab.chats && ctrl.unreadOnly,
+            badge: ctrl.totalUnreadChatsCount,
+            onTap: () {
+              ctrl.setUnreadOnly(true);
+              setState(() => _sidebarTab = _SidebarTab.chats);
+            },
+          ),
+          const SizedBox(width: 6),
+          pill(
+            label: tr.navBusiness,
+            active: _sidebarTab == _SidebarTab.business,
+            onTap: () {
+              ctrl.setUnreadOnly(false);
+              setState(() => _sidebarTab = _SidebarTab.business);
+            },
+          ),
+          const SizedBox(width: 6),
+          pill(
+            label: tr.navContacts,
+            active: _sidebarTab == _SidebarTab.contacts,
+            onTap: () => setState(() => _sidebarTab = _SidebarTab.contacts),
+          ),
+        ],
       ),
     );
   }
@@ -1255,182 +1517,12 @@ class _MessengerPageState extends State<MessengerPage> {
     );
   }
 
-  Widget _buildSidebarHeader(ThemeData theme, ColorScheme cs, AppStrings tr) {
-    final acc = widget.controller.account;
-    final initial = acc.displayName.isNotEmpty
-        ? acc.displayName.characters.first.toUpperCase()
-        : 'V';
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 10, 8, 8),
-      child: Row(
-        children: [
-          Expanded(
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: Material(
-                color: Colors.transparent,
-                borderRadius: BorderRadius.circular(12),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(12),
-                  hoverColor: cs.onSurface.withValues(alpha: 0.06),
-                  onTap: _openMyProfile,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 4,
-                      vertical: 4,
-                    ),
-                    child: Row(
-                      children: [
-                        Stack(
-                          children: [
-                            CircleAvatar(
-                              radius: 17,
-                              backgroundColor: cs.primaryContainer,
-                              foregroundColor: cs.onPrimaryContainer,
-                              child: Text(
-                                initial,
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  color: cs.onPrimaryContainer,
-                                ),
-                              ),
-                            ),
-                            Positioned(
-                              right: 0,
-                              bottom: 0,
-                              child: Container(
-                                width: 10,
-                                height: 10,
-                                decoration: BoxDecoration(
-                                  color: acc.connected
-                                      ? const Color(0xFF4CAF50)
-                                      : cs.outline,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: cs.surfaceContainerLow,
-                                    width: 1.5,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                acc.displayName.isNotEmpty &&
-                                        !(widget.controller.hideOwnPhone &&
-                                            acc.displayName == acc.phone)
-                                    ? acc.displayName
-                                    : tr.appName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleSmall,
-                              ),
-                              Text(
-                                acc.connected
-                                    ? tr.connectedToViber
-                                    : tr.connectingToViber,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: acc.connected
-                                      ? cs.primary
-                                      : cs.onSurfaceVariant,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          PopupMenuButton<String>(
-            tooltip: tr.newGroupTitle,
-            icon: const Icon(Icons.add_rounded, size: 20),
-            onSelected: (v) async {
-              if (v == 'group') {
-                final res = await showCreateGroupDialog(
-                  context,
-                  widget.controller.contacts,
-                );
-                if (res != null) {
-                  widget.controller.createGroup(res.$1, res.$2);
-                }
-              } else if (v == 'contact') {
-                final res = await showAddContactDialog(context);
-                if (res != null) {
-                  widget.controller.addContact(res.$1, res.$2);
-                }
-              } else if (v == 'link') {
-                final url = await showTextInputDialog(
-                  context,
-                  title: tr.joinByLinkTitle,
-                  hint: tr.inviteLinkHint,
-                  confirmLabel: tr.openLabel,
-                );
-                if (url != null && url.isNotEmpty) {
-                  await widget.controller.openExternalUrl(url);
-                }
-              }
-            },
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                value: 'group',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.group_add_rounded, size: 18),
-                  title: Text(tr.newGroupTitle),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'contact',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.person_add_rounded, size: 18),
-                  title: Text(tr.addContactTitle),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'link',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.link_rounded, size: 18),
-                  title: Text(tr.joinByLinkTitle),
-                ),
-              ),
-            ],
-          ),
-          IconButton(
-            tooltip: tr.syncNow,
-            onPressed: widget.controller.startHistorySync,
-            icon: const Icon(Icons.sync_rounded, size: 19),
-          ),
-          IconButton(
-            tooltip: tr.markAllRead,
-            onPressed: widget.controller.markAllChatsRead,
-            icon: const Icon(Icons.done_all_rounded, size: 19),
-          ),
-          IconButton(
-            tooltip: tr.navSettings,
-            onPressed: widget.onOpenSettings,
-            icon: const Icon(Icons.settings_rounded, size: 19),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildContactsList(ThemeData theme, ColorScheme cs, AppStrings tr) {
+  Widget _buildContactsList(
+    ThemeData theme,
+    ColorScheme cs,
+    ViberColors viber,
+    AppStrings tr,
+  ) {
     final contacts = widget.controller.filteredContacts;
     if (contacts.isEmpty) {
       return Center(
@@ -1439,7 +1531,7 @@ class _MessengerPageState extends State<MessengerPage> {
           child: Text(
             tr.noParticipants,
             style: theme.textTheme.bodyMedium?.copyWith(
-              color: cs.onSurfaceVariant,
+              color: viber.incomingMuted,
             ),
           ),
         ),
@@ -1461,9 +1553,9 @@ class _MessengerPageState extends State<MessengerPage> {
             : '?';
         final hasAvatar =
             c.avatarPath.isNotEmpty && File(c.avatarPath).existsSync();
-        final radius = BorderRadius.circular(ExpressiveShape.medium);
+        final radius = BorderRadius.circular(10);
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.symmetric(vertical: 1.5),
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
             child: Material(
@@ -1471,8 +1563,7 @@ class _MessengerPageState extends State<MessengerPage> {
               borderRadius: radius,
               child: InkWell(
                 borderRadius: radius,
-                hoverColor: cs.onSurface.withValues(alpha: 0.08),
-                splashColor: cs.primary.withValues(alpha: 0.14),
+                hoverColor: viber.hoverChatBg,
                 onTap: () {
                   setState(() => _sidebarTab = _SidebarTab.chats);
                   widget.controller.openContactChat(c);
@@ -1486,12 +1577,19 @@ class _MessengerPageState extends State<MessengerPage> {
                     children: [
                       hasAvatar
                           ? CircleAvatar(
+                              radius: 21,
                               backgroundImage: FileImage(File(c.avatarPath)),
                             )
                           : CircleAvatar(
-                              backgroundColor: cs.primaryContainer,
-                              foregroundColor: cs.onPrimaryContainer,
-                              child: Text(initial),
+                              radius: 21,
+                              backgroundColor: viber.searchFill,
+                              foregroundColor: viber.incomingText,
+                              child: Text(
+                                initial,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
                             ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -1502,7 +1600,11 @@ class _MessengerPageState extends State<MessengerPage> {
                               displayName,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall,
+                              style: TextStyle(
+                                color: viber.incomingText,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                             if (!widget.controller.hideOthersPhones &&
                                 _isReadablePhone(c.phoneNumber) &&
@@ -1513,8 +1615,9 @@ class _MessengerPageState extends State<MessengerPage> {
                                     : '+${c.phoneNumber}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
+                                style: TextStyle(
+                                  color: viber.incomingMuted,
+                                  fontSize: 12,
                                   fontFeatures: const [
                                     FontFeature.tabularFigures(),
                                   ],
@@ -1534,9 +1637,68 @@ class _MessengerPageState extends State<MessengerPage> {
     );
   }
 
+  /// Translates raw `[Photo]`/`[Video]`/`[File]`/`[URL]` previews into clean Rakuten Viber
+  /// icon + human-readable preview label (matching Screenshot 2).
+  (IconData?, String) _formatChatPreview(ViberChat chat, AppStrings tr) {
+    final raw = chat.lastMessage.trim();
+    if (raw.isEmpty) {
+      return (
+        null,
+        chat.isGroup && chat.memberCount > 0
+            ? tr.participantsCount(chat.memberCount)
+            : ' ',
+      );
+    }
+    String tail = raw;
+    String prefix = '';
+    final colonIdx = raw.indexOf(': ');
+    if (colonIdx > 0 && colonIdx < 36) {
+      final candidate = raw.substring(colonIdx + 2).trim();
+      if (candidate.startsWith('[') && candidate.endsWith(']')) {
+        prefix = '${raw.substring(0, colonIdx)}: ';
+        tail = candidate;
+      }
+    }
+    return switch (tail) {
+      '[Photo]' => (Icons.photo_outlined, '$prefix${tr.photoMessagePreview}'),
+      '[Video]' => (
+          Icons.play_circle_outline_rounded,
+          '$prefix${tr.videoMessagePreview}',
+        ),
+      '[Video note]' => (
+          Icons.videocam_outlined,
+          '$prefix${tr.videoMessagePreview}',
+        ),
+      '[File]' => (
+          Icons.insert_drive_file_outlined,
+          '$prefix${tr.fileMessagePreview}',
+        ),
+      '[Voice message]' => (
+          Icons.mic_none_rounded,
+          '$prefix${tr.voiceMessagePreview}',
+        ),
+      '[Sticker]' => (
+          Icons.sticky_note_2_outlined,
+          '$prefix${tr.stickerMessagePreview}',
+        ),
+      '[GIF]' => (Icons.gif_box_outlined, '$prefix${tr.gifMessagePreview}'),
+      '[Location]' => (
+          Icons.location_on_outlined,
+          '$prefix${tr.locationMessagePreview}',
+        ),
+      '[Contact]' => (
+          Icons.person_outline_rounded,
+          '$prefix${tr.contactMessagePreview}',
+        ),
+      '[URL]' => (Icons.link_rounded, '$prefix${tr.linkMessagePreview}'),
+      _ => (null, raw),
+    };
+  }
+
   Widget _buildChatList(
     ThemeData theme,
     ColorScheme cs,
+    ViberColors viber,
     AppStrings tr,
     List<ViberChat> chats, {
     String? emptyMessage,
@@ -1597,191 +1759,197 @@ class _MessengerPageState extends State<MessengerPage> {
     }
 
     return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       itemCount: chats.length,
       itemBuilder: (context, index) {
         final chat = chats[index];
         final selected = chat.id == widget.controller.selectedChatId;
         final typing = widget.controller.typingSenderFor(chat.id);
-        final radius = BorderRadius.circular(ExpressiveShape.medium);
+        final radius = BorderRadius.circular(10);
+        final (previewIcon, formattedPreview) = _formatChatPreview(chat, tr);
+        final draft = widget.controller.draftFor(chat.id);
+        final hasDraft = draft.trim().isNotEmpty;
+
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.symmetric(vertical: 1.5),
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
             child: Material(
-              color: selected
-                  ? cs.secondaryContainer.withValues(alpha: 0.85)
-                  : Colors.transparent,
+              color: selected ? viber.selectedChatBg : Colors.transparent,
               borderRadius: radius,
               child: GestureDetector(
                 onSecondaryTapDown: (d) =>
                     _showChatContextMenu(context, d.globalPosition, chat),
                 child: InkWell(
-                borderRadius: radius,
-                hoverColor: cs.onSurface.withValues(alpha: 0.08),
-                highlightColor: cs.primary.withValues(alpha: 0.12),
-                splashColor: cs.primary.withValues(alpha: 0.14),
-                onTap: () => widget.controller.openChat(chat.id),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                  child: Row(
-                    children: [
-                      _buildAvatar(chat, cs),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                if (chat.isMyNotes) ...[
-                                  Icon(
-                                    Icons.bookmark_rounded,
-                                    size: 14,
-                                    color: cs.tertiary,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ] else if (chat.isBusiness) ...[
-                                  Icon(
-                                    Icons.verified_rounded,
-                                    size: 14,
-                                    color: cs.primary,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ] else if (chat.isGroup) ...[
-                                  Icon(
-                                    Icons.group_rounded,
-                                    size: 14,
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Expanded(
-                                  child: Text(
-                                    chat.isMyNotes
-                                        ? tr.myNotesTitle
-                                        : chat.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.titleSmall?.copyWith(
-                                      fontWeight: chat.unreadCount > 0
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                                if (chat.isMuted) ...[
-                                  const SizedBox(width: 4),
-                                  Icon(
-                                    Icons.volume_off_rounded,
-                                    size: 13,
-                                    color: cs.onSurfaceVariant
-                                        .withValues(alpha: 0.7),
-                                  ),
-                                ],
-                                if (chat.isPinned) ...[
-                                  const SizedBox(width: 4),
-                                  Icon(
-                                    Icons.push_pin_rounded,
-                                    size: 13,
-                                    color: cs.onSurfaceVariant
-                                        .withValues(alpha: 0.7),
-                                  ),
-                                ],
-                                if (chat.timestamp.isNotEmpty) ...[
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    chat.timestamp,
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      color: chat.unreadCount > 0
-                                          ? cs.primary
-                                          : cs.onSurfaceVariant,
-                                      fontFeatures: const [
-                                        FontFeature.tabularFigures(),
+                  borderRadius: radius,
+                  hoverColor: viber.hoverChatBg,
+                  highlightColor: viber.selectedChatBg.withValues(alpha: 0.6),
+                  splashColor: viber.viberPurple.withValues(alpha: 0.12),
+                  onTap: () => widget.controller.openChat(chat.id),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        _buildAvatar(chat, viber, radius: 22),
+                        const SizedBox(width: 11),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            chat.isMyNotes
+                                                ? tr.myNotesTitle
+                                                : chat.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: viber.incomingText,
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        if (chat.isBusiness) ...[
+                                          const SizedBox(width: 4),
+                                          Icon(
+                                            Icons.verified_rounded,
+                                            size: 14,
+                                            color: viber.verifiedBlue,
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 2),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Builder(
-                                    builder: (_) {
-                                      final draft =
-                                          widget.controller.draftFor(chat.id);
-                                      final hasDraft = draft.trim().isNotEmpty;
-                                      final previewText = typing != null
-                                          ? tr.typingLabel(typing)
-                                          : hasDraft
-                                              ? '${tr.draftPrefix}${draft.trim()}'
-                                              : (chat.lastMessage.isNotEmpty
-                                                  ? chat.lastMessage
-                                                  : (chat.isGroup &&
-                                                          chat.memberCount > 0
-                                                      ? tr.participantsCount(
-                                                          chat.memberCount,
-                                                        )
-                                                      : ' '));
-                                      return Text(
-                                        previewText,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.bodySmall
-                                            ?.copyWith(
-                                          color: typing != null
-                                              ? cs.primary
-                                              : (hasDraft
-                                                  ? cs.error
-                                                  : cs.onSurfaceVariant),
-                                          fontStyle: typing != null
-                                              ? FontStyle.italic
-                                              : FontStyle.normal,
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                ),
-                                if (chat.unreadCount > 0) ...[
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 7,
-                                      vertical: 2,
+                                  if (chat.isMuted) ...[
+                                    const SizedBox(width: 4),
+                                    Icon(
+                                      Icons.volume_off_rounded,
+                                      size: 13,
+                                      color: viber.incomingMuted
+                                          .withValues(alpha: 0.7),
                                     ),
-                                    decoration: BoxDecoration(
-                                      color: chat.isMuted
-                                          ? cs.outline
-                                          : cs.primary,
-                                      borderRadius: BorderRadius.circular(12),
+                                  ],
+                                  if (chat.isPinned) ...[
+                                    const SizedBox(width: 4),
+                                    Icon(
+                                      Icons.push_pin_rounded,
+                                      size: 12,
+                                      color: viber.incomingMuted
+                                          .withValues(alpha: 0.7),
                                     ),
-                                    child: Text(
-                                      '${chat.unreadCount}',
-                                      style: theme.textTheme.labelSmall
-                                          ?.copyWith(
-                                        color: cs.onPrimary,
-                                        fontWeight: FontWeight.w600,
+                                  ],
+                                  if (chat.timestamp.isNotEmpty) ...[
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      chat.timestamp,
+                                      style: TextStyle(
+                                        color: chat.unreadCount > 0
+                                            ? viber.viberPurpleLight
+                                            : viber.incomingMuted,
+                                        fontSize: 11,
+                                        fontWeight: chat.unreadCount > 0
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
                                         fontFeatures: const [
                                           FontFeature.tabularFigures(),
                                         ],
                                       ),
                                     ),
-                                  ),
+                                  ],
                                 ],
-                              ],
-                            ),
-                          ],
+                              ),
+                              const SizedBox(height: 3),
+                              Row(
+                                children: [
+                                  if (typing == null &&
+                                      !hasDraft &&
+                                      previewIcon != null) ...[
+                                    Icon(
+                                      previewIcon,
+                                      size: 14,
+                                      color: viber.incomingMuted,
+                                    ),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  Expanded(
+                                    child: Text(
+                                      typing != null
+                                          ? tr.typingLabel(typing)
+                                          : hasDraft
+                                              ? '${tr.draftPrefix}${draft.trim()}'
+                                              : formattedPreview,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: typing != null
+                                            ? viber.viberPurpleLight
+                                            : (hasDraft
+                                                ? viber.dangerRed
+                                                : (chat.unreadCount > 0
+                                                    ? viber.incomingText
+                                                        .withValues(alpha: 0.9)
+                                                    : viber.incomingMuted)),
+                                        fontSize: 12.5,
+                                        fontWeight: chat.unreadCount > 0 &&
+                                                typing == null &&
+                                                !hasDraft
+                                            ? FontWeight.w500
+                                            : FontWeight.w400,
+                                        fontStyle: typing != null
+                                            ? FontStyle.italic
+                                            : FontStyle.normal,
+                                      ),
+                                    ),
+                                  ),
+                                  if (chat.unreadCount > 0) ...[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      constraints: const BoxConstraints(
+                                        minWidth: 20,
+                                        minHeight: 20,
+                                      ),
+                                      alignment: Alignment.center,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 1.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: chat.isMuted
+                                            ? const Color(0xFF44444F)
+                                            : viber.viberPurple,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        '${chat.unreadCount}',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
-              ),
               ),
             ),
           ),
@@ -1790,32 +1958,176 @@ class _MessengerPageState extends State<MessengerPage> {
     );
   }
 
-  Widget _buildAvatar(ViberChat chat, ColorScheme cs) {
+  Widget _buildAvatar(ViberChat chat, ViberColors viber, {double radius = 20}) {
     if (chat.isMyNotes) {
-      return CircleAvatar(
-        backgroundColor: cs.tertiaryContainer,
-        foregroundColor: cs.onTertiaryContainer,
-        child: const Icon(Icons.bookmark_rounded, size: 20),
+      return Container(
+        width: radius * 2,
+        height: radius * 2,
+        decoration: const BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF8471FF), Color(0xFF5D48E0)],
+          ),
+        ),
+        child: Icon(
+          Icons.checklist_rounded,
+          size: radius * 1.05,
+          color: Colors.white,
+        ),
       );
     }
     if (chat.avatarPath.isNotEmpty && File(chat.avatarPath).existsSync()) {
       return CircleAvatar(
+        radius: radius,
         backgroundImage: FileImage(File(chat.avatarPath)),
       );
     }
     if (chat.isBusiness) {
       return CircleAvatar(
-        backgroundColor: cs.secondaryContainer,
-        foregroundColor: cs.onSecondaryContainer,
-        child: const Icon(Icons.storefront_rounded, size: 20),
+        radius: radius,
+        backgroundColor: const Color(0xFF1F2A3E),
+        foregroundColor: viber.verifiedBlue,
+        child: Icon(Icons.storefront_rounded, size: radius * 0.95),
       );
     }
     final initial =
         chat.name.isNotEmpty ? chat.name.characters.first.toUpperCase() : '?';
     return CircleAvatar(
-      backgroundColor: cs.primaryContainer,
-      foregroundColor: cs.onPrimaryContainer,
-      child: Text(initial),
+      radius: radius,
+      backgroundColor: const Color(0xFF33333D),
+      foregroundColor: Colors.white.withValues(alpha: 0.9),
+      child: Text(
+        initial,
+        style: TextStyle(
+          fontSize: radius * 0.78,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  /// Resolves the 32px circular sender avatar for incoming group messages (Screenshot 1).
+  Widget _buildSenderAvatar(ViberMessage msg, ViberColors viber) {
+    String path = '';
+    for (final m in widget.controller.members) {
+      if (m.contactId == msg.senderId || m.phone == msg.senderId) {
+        if (m.avatarPath.isNotEmpty && File(m.avatarPath).existsSync()) {
+          path = m.avatarPath;
+        }
+        break;
+      }
+    }
+    if (path.isEmpty) {
+      final c = widget.controller.lookupContact(msg.senderId);
+      if (c != null &&
+          c.avatarPath.isNotEmpty &&
+          File(c.avatarPath).existsSync()) {
+        path = c.avatarPath;
+      }
+    }
+    final initial = msg.senderName.isNotEmpty
+        ? msg.senderName.characters.first.toUpperCase()
+        : '?';
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () => _openSenderProfile(msg),
+        child: path.isNotEmpty
+            ? CircleAvatar(
+                radius: 15,
+                backgroundImage: FileImage(File(path)),
+              )
+            : CircleAvatar(
+                radius: 15,
+                backgroundColor: const Color(0xFF383842),
+                foregroundColor: Colors.white.withValues(alpha: 0.88),
+                child: Text(
+                  initial,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+      ),
+    );
+  }
+
+  /// Builds the bottom-right timestamp + delivery/read ticks widget (reused inside
+  /// text bubbles AND inside the translucent pill overlay on full-bleed photos).
+  Widget _buildTimestampRow(
+    ViberMessage msg,
+    ViberColors viber,
+    AppStrings tr, {
+    bool onPhotoOverlay = false,
+  }) {
+    final textColor = onPhotoOverlay
+        ? Colors.white.withValues(alpha: 0.92)
+        : (msg.isOutgoing ? viber.outgoingMuted : viber.incomingMuted);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (msg.isPinned) ...[
+          Icon(Icons.push_pin_rounded, size: 11, color: textColor),
+          const SizedBox(width: 4),
+        ],
+        if (msg.isEdited) ...[
+          Text(
+            tr.editedLabel,
+            style: TextStyle(
+              color: textColor,
+              fontSize: 11,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+          const SizedBox(width: 4),
+        ],
+        if (msg.timestamp.isNotEmpty)
+          Text(
+            msg.timestamp,
+            style: TextStyle(
+              color: textColor,
+              fontSize: 11,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        if (msg.isOutgoing) ...[
+          const SizedBox(width: 4),
+          if (msg.status < 0) ...[
+            Icon(
+              Icons.error_outline_rounded,
+              size: 13,
+              color: onPhotoOverlay ? const Color(0xFFFF8A80) : Colors.white,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              tr.notSentLabel,
+              style: TextStyle(
+                color: onPhotoOverlay ? const Color(0xFFFF8A80) : Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ] else if (msg.status == 0)
+            Tooltip(
+              message: tr.sendingLabel,
+              child: Icon(
+                Icons.schedule_rounded,
+                size: 12.5,
+                color: textColor,
+              ),
+            )
+          else
+            Icon(
+              msg.status >= 2 ? Icons.done_all_rounded : Icons.done_rounded,
+              size: 14,
+              color: msg.status >= 3 ? viber.readCyan : textColor,
+            ),
+        ],
+      ],
     );
   }
 
@@ -1882,35 +2194,42 @@ class _MessengerPageState extends State<MessengerPage> {
   Widget _buildConversationPane(
     ThemeData theme,
     ColorScheme cs,
+    ViberColors viber,
     AppStrings tr,
   ) {
     final chat = widget.controller.selectedChat;
     if (chat == null) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.chat_bubble_outline_rounded,
-              size: 48,
-              color: cs.outline,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              tr.selectChatPrompt,
-              style: theme.textTheme.bodyLarge?.copyWith(
-                color: cs.onSurfaceVariant,
+      return ViberDoodleBackground(
+        enabled: widget.controller.showChatWallpaper,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.chat_bubble_outline_rounded,
+                size: 48,
+                color: viber.incomingMuted.withValues(alpha: 0.6),
               ),
-            ),
-          ],
+              const SizedBox(height: 12),
+              Text(
+                tr.selectChatPrompt,
+                style: theme.textTheme.bodyLarge?.copyWith(
+                  color: viber.incomingMuted,
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
 
     final isSearching =
         _chatSearchOpen && _chatSearchCtrl.text.trim().isNotEmpty;
-    final messages =
+    final rawMessages =
         isSearching ? _chatSearchResults : widget.controller.messages;
+    final messages = chat.isMyNotes && widget.controller.hideCompletedNotes
+        ? rawMessages.where((m) => !m.noteChecked).toList()
+        : rawMessages;
     final membersCount = widget.controller.members.isNotEmpty
         ? widget.controller.members.length
         : chat.memberCount;
@@ -1935,7 +2254,7 @@ class _MessengerPageState extends State<MessengerPage> {
     final subtitleText = typing != null
         ? tr.typingLabel(typing)
         : chat.isMyNotes
-            ? tr.myNotesSubtitle
+            ? ''
             : chat.isBusiness
                 ? tr.businessChatSubtitle
                 : (chat.isGroup && membersCount > 0
@@ -1946,24 +2265,23 @@ class _MessengerPageState extends State<MessengerPage> {
                             ? (readablePhone.startsWith('+')
                                 ? readablePhone
                                 : '+$readablePhone')
-                            : tr.directChatSubtitle)));
+                            : '')));
     final pinnedMsg = widget.controller.messages
-        .where((m) => m.isPinned || (chat.pinnedMessageToken > 0 && m.tokenInt == chat.pinnedMessageToken))
+        .where((m) =>
+            m.isPinned ||
+            (chat.pinnedMessageToken > 0 &&
+                m.tokenInt == chat.pinnedMessageToken))
         .firstOrNull;
 
     return Column(
       children: [
-        // Conversation header (56px height matching right panel header)
+        // Conversation header (56px flat Rakuten Viber bar)
         Container(
           height: 56,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
-            color: cs.surface,
-            border: Border(
-              bottom: BorderSide(
-                color: cs.outlineVariant.withValues(alpha: 0.35),
-              ),
-            ),
+            color: viber.headerBg,
+            border: Border(bottom: BorderSide(color: viber.hairline, width: 1)),
           ),
           child: Row(
             children: [
@@ -1975,7 +2293,7 @@ class _MessengerPageState extends State<MessengerPage> {
                     borderRadius: BorderRadius.circular(10),
                     child: InkWell(
                       borderRadius: BorderRadius.circular(10),
-                      hoverColor: cs.onSurface.withValues(alpha: 0.06),
+                      hoverColor: viber.hoverChatBg,
                       onTap: _openChatInfo,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -1984,30 +2302,48 @@ class _MessengerPageState extends State<MessengerPage> {
                         ),
                         child: Row(
                           children: [
-                            _buildAvatar(chat, cs),
-                            const SizedBox(width: 12),
+                            _buildAvatar(chat, viber, radius: 18),
+                            const SizedBox(width: 11),
                             Expanded(
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    chat.isMyNotes
-                                        ? tr.myNotesTitle
-                                        : chat.name,
-                                    style: theme.textTheme.titleMedium,
-                                    overflow: TextOverflow.ellipsis,
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          chat.isMyNotes
+                                              ? tr.myNotesTitle
+                                              : chat.name,
+                                          style: TextStyle(
+                                            color: viber.incomingText,
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      if (chat.isBusiness) ...[
+                                        const SizedBox(width: 5),
+                                        Icon(
+                                          Icons.verified_rounded,
+                                          size: 15,
+                                          color: viber.verifiedBlue,
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                   if (subtitleText.isNotEmpty)
                                     Text(
                                       subtitleText,
-                                      style:
-                                          theme.textTheme.labelSmall?.copyWith(
+                                      style: TextStyle(
+                                        fontSize: 12,
                                         color: typing != null
-                                            ? cs.primary
+                                            ? viber.viberPurpleLight
                                             : (onlineStatus?.isOnline == true
-                                                ? const Color(0xFF4CAF50)
-                                                : cs.onSurfaceVariant),
+                                                ? viber.onlineGreen
+                                                : viber.incomingMuted),
                                       ),
                                     ),
                                 ],
@@ -2032,9 +2368,13 @@ class _MessengerPageState extends State<MessengerPage> {
                   });
                 },
                 icon: Icon(
-                  _chatSearchOpen ? Icons.search_off_rounded : Icons.search_rounded,
+                  _chatSearchOpen
+                      ? Icons.search_off_rounded
+                      : Icons.search_rounded,
                   size: 20,
-                  color: _chatSearchOpen ? cs.primary : null,
+                  color: _chatSearchOpen
+                      ? viber.viberPurpleLight
+                      : viber.incomingMuted,
                 ),
               ),
               IconButton(
@@ -2046,8 +2386,8 @@ class _MessengerPageState extends State<MessengerPage> {
                       : Icons.info_outline_rounded,
                   size: 20,
                   color: _profileMode == ProfilePanelMode.chatInfo
-                      ? cs.primary
-                      : null,
+                      ? viber.viberPurpleLight
+                      : viber.incomingMuted,
                 ),
               ),
             ],
@@ -2147,305 +2487,402 @@ class _MessengerPageState extends State<MessengerPage> {
               ],
             ),
           ),
-        // Messages list
+        // Messages list on subtle Rakuten Viber doodle canvas
         Expanded(
-          child: messages.isEmpty
-              ? Center(
-                  child: Text(
-                    isSearching ? tr.noSearchMatches : tr.noMessagesYet,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: cs.onSurfaceVariant,
+          child: ViberDoodleBackground(
+            enabled: widget.controller.showChatWallpaper,
+            child: messages.isEmpty
+                ? Center(
+                    child: Text(
+                      isSearching ? tr.noSearchMatches : tr.noMessagesYet,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: viber.incomingMuted,
+                      ),
                     ),
-                  ),
-                )
-              : ListView.builder(
-                  controller: _scrollCtrl,
-                  padding: const EdgeInsets.all(16),
-                  itemCount: messages.length +
-                      (!isSearching && widget.controller.hasMoreMessages
-                          ? 1
-                          : 0),
-                  itemBuilder: (context, index) {
-                    final showLoadEarlier =
-                        !isSearching && widget.controller.hasMoreMessages;
-                    if (showLoadEarlier && index == 0) {
-                      return Center(
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: TextButton.icon(
-                            onPressed: widget.controller.loadingMoreMessages
-                                ? null
-                                : widget.controller.loadMoreMessages,
-                            icon: widget.controller.loadingMoreMessages
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.history_rounded, size: 18),
-                            label: Text(tr.loadEarlier),
+                  )
+                : ListView.builder(
+                    controller: _scrollCtrl,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    itemCount: messages.length +
+                        (!isSearching && widget.controller.hasMoreMessages
+                            ? 1
+                            : 0),
+                    itemBuilder: (context, index) {
+                      final showLoadEarlier =
+                          !isSearching && widget.controller.hasMoreMessages;
+                      if (showLoadEarlier && index == 0) {
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: TextButton.icon(
+                              onPressed: widget.controller.loadingMoreMessages
+                                  ? null
+                                  : widget.controller.loadMoreMessages,
+                              icon: widget.controller.loadingMoreMessages
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.history_rounded, size: 18),
+                              label: Text(tr.loadEarlier),
+                            ),
                           ),
+                        );
+                      }
+                      final msgIndex = showLoadEarlier ? index - 1 : index;
+                      final msg = messages[msgIndex];
+                      final prevMsg =
+                          msgIndex > 0 ? messages[msgIndex - 1] : null;
+                      final nextMsg = msgIndex + 1 < messages.length
+                          ? messages[msgIndex + 1]
+                          : null;
+                      final curDate = _msgDate(msg.rawTimestamp);
+                      final prevDate = prevMsg != null
+                          ? _msgDate(prevMsg.rawTimestamp)
+                          : null;
+                      final nextDate = nextMsg != null
+                          ? _msgDate(nextMsg.rawTimestamp)
+                          : null;
+                      final showDateDivider = curDate != null &&
+                          (prevDate == null || !_isSameDay(prevDate, curDate));
+
+                      final isGroupIncoming =
+                          chat.isGroup && !chat.isMyNotes && !msg.isOutgoing;
+                      final sameSenderAsPrev = isGroupIncoming &&
+                          prevMsg != null &&
+                          !prevMsg.isOutgoing &&
+                          prevMsg.senderId == msg.senderId &&
+                          !showDateDivider;
+                      final sameSenderAsNext = isGroupIncoming &&
+                          nextMsg != null &&
+                          !nextMsg.isOutgoing &&
+                          nextMsg.senderId == msg.senderId &&
+                          _isSameDay(curDate, nextDate);
+
+                      final isFullPhoto =
+                          ViberMessageContent.isFullBleedPhoto(msg);
+                      final bubbleRadius = BorderRadius.only(
+                        topLeft: const Radius.circular(16),
+                        topRight: const Radius.circular(16),
+                        bottomLeft: Radius.circular(
+                          msg.isOutgoing || sameSenderAsNext ? 16 : 4,
+                        ),
+                        bottomRight: Radius.circular(
+                          !msg.isOutgoing ? 16 : 4,
                         ),
                       );
-                    }
-                    final msgIndex = showLoadEarlier ? index - 1 : index;
-                    final msg = messages[msgIndex];
-                    final prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : null;
-                    final curDate = _msgDate(msg.rawTimestamp);
-                    final prevDate =
-                        prevMsg != null ? _msgDate(prevMsg.rawTimestamp) : null;
-                    final showDateDivider = curDate != null &&
-                        (prevDate == null || !_isSameDay(prevDate, curDate));
+                      final showFooterMeta = !isFullPhoto &&
+                          (msg.timestamp.isNotEmpty ||
+                              msg.isOutgoing ||
+                              msg.isEdited ||
+                              msg.isPinned);
 
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (showDateDivider)
-                          Center(
-                            child: Container(
-                              margin: const EdgeInsets.symmetric(vertical: 10),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: cs.surfaceContainerHighest.withValues(
-                                  alpha: 0.7,
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (showDateDivider)
+                            Center(
+                              child: Container(
+                                margin:
+                                    const EdgeInsets.symmetric(vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 3.5,
                                 ),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Text(
-                                _formatDateDivider(curDate, tr),
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
+                                decoration: BoxDecoration(
+                                  color: viber.datePillBg,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  _formatDateDivider(curDate, tr),
+                                  style: TextStyle(
+                                    color: viber.incomingText
+                                        .withValues(alpha: 0.85),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        Align(
-                          alignment: msg.isOutgoing
-                              ? Alignment.centerRight
-                              : Alignment.centerLeft,
-                          child: MouseRegion(
-                            onEnter: (_) =>
-                                setState(() => _hoveredMsgId = msg.id),
-                            onExit: (_) {
-                              if (_hoveredMsgId == msg.id) {
-                                setState(() => _hoveredMsgId = null);
-                              }
-                            },
-                            child: GestureDetector(
-                              onSecondaryTapDown: (d) => _showMessageContextMenu(
-                                context,
-                                d.globalPosition,
-                                msg,
-                                chat,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                children: [
-                                  if (msg.isOutgoing && _hoveredMsgId == msg.id)
-                                    IconButton(
-                                      tooltip: tr.actionReply,
-                                      visualDensity: VisualDensity.compact,
-                                      onPressed: () {
-                                        setState(() {
-                                          _editingMessage = null;
-                                          _replyingTo = msg;
-                                        });
-                                        _msgFocus.requestFocus();
-                                      },
-                                      icon: Icon(
-                                        Icons.reply_rounded,
-                                        size: 16,
-                                        color: cs.onSurfaceVariant,
-                                      ),
-                                    ),
-                                  Container(
-                                    constraints:
-                                        const BoxConstraints(maxWidth: 480),
-                                    margin:
-                                        const EdgeInsets.symmetric(vertical: 3),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 10,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: msg.isOutgoing
-                                          ? cs.primaryContainer
-                                          : cs.surfaceContainerHigh,
-                                      borderRadius: BorderRadius.circular(16),
-                                      border: msg.isOutgoing && msg.status < 0
-                                          ? Border.all(
-                                              color: cs.error
-                                                  .withValues(alpha: 0.8),
-                                              width: 1.2,
-                                            )
-                                          : null,
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        if (chat.isGroup &&
-                                            !chat.isMyNotes &&
-                                            !msg.isOutgoing &&
-                                            msg.senderName.isNotEmpty)
+                          Align(
+                            alignment: msg.isOutgoing
+                                ? Alignment.centerRight
+                                : Alignment.centerLeft,
+                            child: MouseRegion(
+                              onEnter: (_) =>
+                                  setState(() => _hoveredMsgId = msg.id),
+                              onExit: (_) {
+                                if (_hoveredMsgId == msg.id) {
+                                  setState(() => _hoveredMsgId = null);
+                                }
+                              },
+                              child: GestureDetector(
+                                onSecondaryTapDown: (d) =>
+                                    _showMessageContextMenu(
+                                  context,
+                                  d.globalPosition,
+                                  msg,
+                                  chat,
+                                ),
+                                child: Padding(
+                                  padding: EdgeInsets.only(
+                                    top: sameSenderAsPrev ? 1.5 : 3.5,
+                                    bottom: sameSenderAsNext ? 1.5 : 3.5,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      // Incoming group sender avatar on left (Screenshot 1)
+                                      if (isGroupIncoming) ...[
+                                        if (!sameSenderAsNext)
                                           Padding(
                                             padding: const EdgeInsets.only(
-                                              bottom: 4,
+                                              right: 8,
+                                              bottom: 2,
                                             ),
-                                            child: MouseRegion(
-                                              cursor: SystemMouseCursors.click,
-                                              child: GestureDetector(
-                                                onTap: () =>
-                                                    _openSenderProfile(msg),
-                                                child: Text(
-                                                  msg.senderName,
-                                                  style: theme
-                                                      .textTheme.labelSmall
-                                                      ?.copyWith(
-                                                    color: cs.primary,
-                                                    fontWeight: FontWeight.w600,
+                                            child:
+                                                _buildSenderAvatar(msg, viber),
+                                          )
+                                        else
+                                          const SizedBox(width: 38),
+                                      ],
+                                      // Hover quick-reply button (outgoing)
+                                      if (msg.isOutgoing &&
+                                          _hoveredMsgId == msg.id)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 2,
+                                            bottom: 4,
+                                          ),
+                                          child: IconButton(
+                                            tooltip: tr.actionReply,
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            constraints: const BoxConstraints(
+                                              minWidth: 28,
+                                              minHeight: 28,
+                                            ),
+                                            padding: const EdgeInsets.all(4),
+                                            onPressed: () {
+                                              setState(() {
+                                                _editingMessage = null;
+                                                _replyingTo = msg;
+                                              });
+                                              _msgFocus.requestFocus();
+                                            },
+                                            icon: Icon(
+                                              Icons.reply_rounded,
+                                              size: 16,
+                                              color: viber.incomingMuted,
+                                            ),
+                                          ),
+                                        ),
+                                      // My Notes outside-left completion circle (Screenshot 2)
+                                      if (chat.isMyNotes && msg.isOutgoing)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 10,
+                                            bottom: 10,
+                                          ),
+                                          child: MouseRegion(
+                                            cursor: SystemMouseCursors.click,
+                                            child: GestureDetector(
+                                              onTap: () => widget.controller
+                                                  .toggleNoteChecked(msg),
+                                              child: AnimatedContainer(
+                                                duration: const Duration(
+                                                  milliseconds: 140,
+                                                ),
+                                                width: 19,
+                                                height: 19,
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  color: msg.noteChecked
+                                                      ? viber.viberPurple
+                                                      : Colors.transparent,
+                                                  border: Border.all(
+                                                    color: msg.noteChecked
+                                                        ? viber.viberPurple
+                                                        : viber.incomingText
+                                                            .withValues(
+                                                              alpha: 0.65,
+                                                            ),
+                                                    width: 1.4,
                                                   ),
                                                 ),
+                                                child: msg.noteChecked
+                                                    ? const Icon(
+                                                        Icons.check_rounded,
+                                                        size: 13,
+                                                        color: Colors.white,
+                                                      )
+                                                    : null,
                                               ),
                                             ),
                                           ),
-                                        ViberMessageContent(
-                                          message: msg,
-                                          controller: widget.controller,
-                                          isMyNotes: chat.isMyNotes,
-                                          onOpenImage: (p) =>
-                                              _showImageLightbox(context, p),
-                                          onOpenContact: (phone) => widget
-                                              .controller
-                                              .openChat('peer:$phone'),
                                         ),
-                                        if (msg.timestamp.isNotEmpty ||
-                                            msg.isOutgoing ||
-                                            msg.isEdited ||
-                                            msg.isPinned)
-                                          Padding(
-                                            padding:
-                                                const EdgeInsets.only(top: 4),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                if (msg.isPinned) ...[
-                                                  Icon(
-                                                    Icons.push_pin_rounded,
-                                                    size: 12,
-                                                    color: cs.onSurfaceVariant,
+                                      // Message bubble (full-bleed framed photo OR standard Viber bubble)
+                                      Container(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 460,
+                                        ),
+                                        padding: isFullPhoto
+                                            ? const EdgeInsets.all(2)
+                                            : const EdgeInsets.fromLTRB(
+                                                12,
+                                                8,
+                                                12,
+                                                7,
+                                              ),
+                                        decoration: BoxDecoration(
+                                          color: isFullPhoto
+                                              ? (msg.isOutgoing
+                                                  ? viber.outgoingBubble
+                                                  : viber.incomingBubble)
+                                              : (msg.isOutgoing
+                                                  ? viber.outgoingBubble
+                                                  : viber.incomingBubble),
+                                          borderRadius: isFullPhoto
+                                              ? BorderRadius.circular(15)
+                                              : bubbleRadius,
+                                          border: msg.isOutgoing &&
+                                                  msg.status < 0
+                                              ? Border.all(
+                                                  color: viber.dangerRed,
+                                                  width: 1.5,
+                                                )
+                                              : null,
+                                        ),
+                                        child: IntrinsicWidth(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              if (isGroupIncoming &&
+                                                  !sameSenderAsPrev &&
+                                                  msg.senderName.isNotEmpty)
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                    bottom: 3,
                                                   ),
-                                                  const SizedBox(width: 4),
-                                                ],
-                                                if (msg.isEdited) ...[
-                                                  Text(
-                                                    tr.editedLabel,
-                                                    style: theme
-                                                        .textTheme.labelSmall
-                                                        ?.copyWith(
-                                                      color:
-                                                          cs.onSurfaceVariant,
-                                                      fontStyle:
-                                                          FontStyle.italic,
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 4),
-                                                ],
-                                                if (msg.timestamp.isNotEmpty)
-                                                  Text(
-                                                    msg.timestamp,
-                                                    style: theme
-                                                        .textTheme.labelSmall
-                                                        ?.copyWith(
-                                                      color:
-                                                          cs.onSurfaceVariant,
-                                                      fontFeatures: const [
-                                                        FontFeature
-                                                            .tabularFigures(),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                if (msg.isOutgoing) ...[
-                                                  const SizedBox(width: 4),
-                                                  if (msg.status < 0) ...[
-                                                    Icon(
-                                                      Icons
-                                                          .error_outline_rounded,
-                                                      size: 14,
-                                                      color: cs.error,
-                                                    ),
-                                                    const SizedBox(width: 3),
-                                                    Text(
-                                                      tr.notSentLabel,
-                                                      style: theme
-                                                          .textTheme.labelSmall
-                                                          ?.copyWith(
-                                                        color: cs.error,
-                                                        fontWeight:
-                                                            FontWeight.w600,
+                                                  child: MouseRegion(
+                                                    cursor: SystemMouseCursors
+                                                        .click,
+                                                    child: GestureDetector(
+                                                      onTap: () =>
+                                                          _openSenderProfile(
+                                                        msg,
+                                                      ),
+                                                      child: Text(
+                                                        msg.senderName,
+                                                        style: TextStyle(
+                                                          color: ViberColors
+                                                              .senderNameColor(
+                                                            msg.senderName,
+                                                            theme.brightness,
+                                                          ),
+                                                          fontSize: 12.5,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
                                                       ),
                                                     ),
-                                                  ] else if (msg.status == 0)
-                                                    Tooltip(
-                                                      message: tr.sendingLabel,
-                                                      child: Icon(
-                                                        Icons.schedule_rounded,
-                                                        size: 13,
-                                                        color:
-                                                            cs.onSurfaceVariant,
-                                                      ),
-                                                    )
-                                                  else
-                                                    Icon(
-                                                      msg.status >= 2
-                                                          ? Icons
-                                                              .done_all_rounded
-                                                          : Icons.done_rounded,
-                                                      size: 14,
-                                                      color: msg.status >= 3
-                                                          ? cs.primary
-                                                          : cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ViberMessageContent(
+                                                message: msg,
+                                                controller: widget.controller,
+                                                isMyNotes: chat.isMyNotes,
+                                                mediaTimestampOverlay:
+                                                    isFullPhoto
+                                                        ? _buildTimestampRow(
+                                                            msg,
+                                                            viber,
+                                                            tr,
+                                                            onPhotoOverlay:
+                                                                true,
+                                                          )
+                                                        : null,
+                                                onOpenImage: (p) =>
+                                                    _showImageLightbox(
+                                                  context,
+                                                  p,
+                                                ),
+                                                onOpenContact: (phone) => widget
+                                                    .controller
+                                                    .openChat('peer:$phone'),
+                                              ),
+                                              if (showFooterMeta)
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                    top: 3,
+                                                  ),
+                                                  child: Align(
+                                                    alignment:
+                                                        Alignment.bottomRight,
+                                                    child: _buildTimestampRow(
+                                                      msg,
+                                                      viber,
+                                                      tr,
                                                     ),
-                                                ],
-                                              ],
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      // Hover quick-reply button (incoming)
+                                      if (!msg.isOutgoing &&
+                                          _hoveredMsgId == msg.id)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            left: 2,
+                                            bottom: 4,
+                                          ),
+                                          child: IconButton(
+                                            tooltip: tr.actionReply,
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            constraints: const BoxConstraints(
+                                              minWidth: 28,
+                                              minHeight: 28,
+                                            ),
+                                            padding: const EdgeInsets.all(4),
+                                            onPressed: () {
+                                              setState(() {
+                                                _editingMessage = null;
+                                                _replyingTo = msg;
+                                              });
+                                              _msgFocus.requestFocus();
+                                            },
+                                            icon: Icon(
+                                              Icons.reply_rounded,
+                                              size: 16,
+                                              color: viber.incomingMuted,
                                             ),
                                           ),
-                                      ],
-                                    ),
+                                        ),
+                                    ],
                                   ),
-                                  if (!msg.isOutgoing &&
-                                      _hoveredMsgId == msg.id)
-                                    IconButton(
-                                      tooltip: tr.actionReply,
-                                      visualDensity: VisualDensity.compact,
-                                      onPressed: () {
-                                        setState(() {
-                                          _editingMessage = null;
-                                          _replyingTo = msg;
-                                        });
-                                        _msgFocus.requestFocus();
-                                      },
-                                      icon: Icon(
-                                        Icons.reply_rounded,
-                                        size: 16,
-                                        color: cs.onSurfaceVariant,
-                                      ),
-                                    ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
+                        ],
+                      );
+                    },
+                  ),
+          ),
         ),
         // @mention autocomplete strip for group chats
         if (_mentionQuery != null && widget.controller.members.isNotEmpty)
@@ -2637,24 +3074,20 @@ class _MessengerPageState extends State<MessengerPage> {
             },
           },
           child: Container(
-            padding: const EdgeInsets.fromLTRB(8, 8, 12, 12),
+            padding: const EdgeInsets.fromLTRB(10, 8, 12, 8),
             decoration: BoxDecoration(
-              color: cs.surface,
-              border: Border(
-                top: BorderSide(
-                  color: cs.outlineVariant.withValues(alpha: 0.35),
-                ),
-              ),
+              color: viber.composerBg,
+              border: Border(top: BorderSide(color: viber.hairline, width: 1)),
             ),
             child: _recorder.isRecording
                 ? Row(
                     children: [
-                      Icon(Icons.mic_rounded, color: cs.error, size: 22),
+                      Icon(Icons.mic_rounded, color: viber.dangerRed, size: 22),
                       const SizedBox(width: 8),
                       Text(
                         '${tr.recordingVoiceLabel} ${ViberMessageContent.formatDuration(_recordSeconds)}',
                         style: theme.textTheme.bodyMedium?.copyWith(
-                          color: cs.error,
+                          color: viber.dangerRed,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
@@ -2676,28 +3109,40 @@ class _MessengerPageState extends State<MessengerPage> {
                       Builder(
                         builder: (btnCtx) => IconButton(
                           tooltip: tr.attachTooltip,
+                          visualDensity: VisualDensity.compact,
                           onPressed: () => _showAttachMenu(btnCtx),
-                          icon: const Icon(Icons.attach_file_rounded, size: 21),
+                          icon: Icon(
+                            Icons.add_rounded,
+                            size: 22,
+                            color: viber.incomingMuted,
+                          ),
                         ),
                       ),
                       IconButton(
                         tooltip: tr.emojiPickerTooltip,
+                        visualDensity: VisualDensity.compact,
                         isSelected: _pickerOpen,
                         onPressed: () =>
                             setState(() => _pickerOpen = !_pickerOpen),
                         icon: Icon(
                           _pickerOpen
                               ? Icons.keyboard_rounded
-                              : Icons.sentiment_satisfied_alt_rounded,
+                              : Icons.sentiment_satisfied_alt_outlined,
                           size: 21,
-                          color: _pickerOpen ? cs.primary : null,
+                          color: _pickerOpen
+                              ? viber.viberPurpleLight
+                              : viber.incomingMuted,
                         ),
                       ),
-                      const SizedBox(width: 4),
+                      const SizedBox(width: 6),
                       Expanded(
                         child: TextField(
                           controller: _msgCtrl,
                           focusNode: _msgFocus,
+                          style: TextStyle(
+                            color: viber.incomingText,
+                            fontSize: 14,
+                          ),
                           onChanged: (v) {
                             final cid = widget.controller.selectedChatId;
                             if (cid != null) {
@@ -2710,41 +3155,70 @@ class _MessengerPageState extends State<MessengerPage> {
                           onSubmitted: (_) => _send(),
                           decoration: InputDecoration(
                             hintText: tr.messageHint,
-                            filled: true,
-                            fillColor: cs.surfaceContainerHigh,
+                            hintStyle: TextStyle(
+                              color: viber.incomingMuted,
+                              fontSize: 14,
+                            ),
+                            isDense: true,
+                            filled: false,
                             contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 12,
+                              horizontal: 8,
+                              vertical: 10,
                             ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(
-                                ExpressiveShape.full,
-                              ),
-                              borderSide: BorderSide.none,
-                            ),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       if (_msgCtrl.text.trim().isEmpty &&
                           _editingMessage == null)
-                        IconButton.filledTonal(
-                          tooltip: tr.recordVoiceTooltip,
-                          onPressed: _startVoiceRecording,
-                          icon: const Icon(Icons.mic_rounded, size: 20),
+                        MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: Tooltip(
+                            message: tr.recordVoiceTooltip,
+                            child: GestureDetector(
+                              onTap: _startVoiceRecording,
+                              child: Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  color: viber.viberPurple,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.mic_rounded,
+                                  size: 19,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
                         )
                       else
-                        FilledButton(
-                          onPressed: _send,
-                          style: FilledButton.styleFrom(
-                            shape: const CircleBorder(),
-                            padding: const EdgeInsets.all(14),
-                          ),
-                          child: Icon(
-                            _editingMessage != null
-                                ? Icons.check_rounded
-                                : Icons.send_rounded,
-                            size: 20,
+                        MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: Tooltip(
+                            message: tr.sendLabel,
+                            child: GestureDetector(
+                              onTap: _send,
+                              child: Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  color: viber.viberPurple,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  _editingMessage != null
+                                      ? Icons.check_rounded
+                                      : Icons.send_rounded,
+                                  size: 18,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                     ],

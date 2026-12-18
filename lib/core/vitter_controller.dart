@@ -60,6 +60,8 @@ class VitterController extends ChangeNotifier {
   bool _minimizeToTray = true;
   bool _unreadOnly = false;
   bool _showArchived = false;
+  bool _showChatWallpaper = true;
+  bool _hideCompletedNotes = false;
   final Map<String, String> _draftsByChat = {};
   final Map<String, ViberOnlineStatus> _onlineByPhone = {};
   void Function(String chatId, String senderName, String preview)?
@@ -95,6 +97,11 @@ class VitterController extends ChangeNotifier {
   bool get minimizeToTray => _minimizeToTray;
   bool get unreadOnly => _unreadOnly;
   bool get showArchived => _showArchived;
+  bool get showChatWallpaper => _showChatWallpaper;
+  bool get hideCompletedNotes => _hideCompletedNotes;
+
+  int get totalUnreadChatsCount =>
+      _chats.where((c) => !c.isArchived && c.unreadCount > 0).length;
 
   int get archivedCount => _chats.where((c) => c.isArchived).length;
 
@@ -247,6 +254,20 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setShowChatWallpaper(bool value) {
+    if (_showChatWallpaper == value) return;
+    _showChatWallpaper = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setHideCompletedNotes(bool value) {
+    if (_hideCompletedNotes == value) return;
+    _hideCompletedNotes = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
   String draftFor(String chatId) => _draftsByChat[chatId] ?? '';
 
   void setDraft(String chatId, String text) {
@@ -314,6 +335,8 @@ class VitterController extends ChangeNotifier {
           _notificationSound = decoded['notification_sound'] != false;
           _minimizeToTray = decoded['minimize_to_tray'] != false;
           _unreadOnly = decoded['unread_only'] == true;
+          _showChatWallpaper = decoded['show_chat_wallpaper'] != false;
+          _hideCompletedNotes = decoded['hide_completed_notes'] == true;
           _useDynamicColor = decoded['use_dynamic_color'] == true;
           final tm = decoded['theme_mode'] as String?;
           if (tm == 'light') {
@@ -361,6 +384,8 @@ class VitterController extends ChangeNotifier {
           'notification_sound': _notificationSound,
           'minimize_to_tray': _minimizeToTray,
           'unread_only': _unreadOnly,
+          'show_chat_wallpaper': _showChatWallpaper,
+          'hide_completed_notes': _hideCompletedNotes,
           'use_dynamic_color': _useDynamicColor,
           'theme_mode': _themeMode.name,
           'locale_code': _localeOverride?.languageCode ?? '',

@@ -7,6 +7,7 @@ import '../../core/app_strings.dart';
 import '../../core/inline_audio_player.dart';
 import '../../core/viber_models.dart';
 import '../../core/vitter_controller.dart';
+import '../theme.dart';
 
 /// Renders all 15 official Viber `MediaType` formats (`0..14`) plus quoted reply bars
 /// and `MsgInfo` rich payloads (Polls, Locations, Contacts, RichMedia/Business cards,
@@ -19,6 +20,7 @@ class ViberMessageContent extends StatelessWidget {
     required this.onOpenImage,
     required this.onOpenContact,
     this.isMyNotes = false,
+    this.mediaTimestampOverlay,
   });
 
   final ViberMessage message;
@@ -26,6 +28,33 @@ class ViberMessageContent extends StatelessWidget {
   final ValueChanged<String> onOpenImage;
   final void Function(String phoneOrId) onOpenContact;
   final bool isMyNotes;
+  final Widget? mediaTimestampOverlay;
+
+  /// True when the message renders a pure photo/GIF without caption or quote,
+  /// matching Rakuten Viber's full-bleed framed photo bubble with overlaid time pill.
+  static bool isFullBleedPhoto(ViberMessage msg) {
+    if (msg.mediaType != 1 && msg.mediaType != 6 && msg.mediaType != 11) {
+      return false;
+    }
+    final hasImg =
+        (msg.mediaPath.isNotEmpty && File(msg.mediaPath).existsSync()) ||
+            (msg.thumbPath.isNotEmpty && File(msg.thumbPath).existsSync());
+    if (!hasImg) return false;
+    if (msg.reactions.isNotEmpty) return false;
+    final info = parseMsgInfoRaw(msg.msgInfo);
+    if (info != null &&
+        (info['quotedMessage'] != null ||
+            info['QuotedMessage'] != null ||
+            info['reply'] != null)) {
+      return false;
+    }
+    final t = msg.text.trim();
+    if (t.isEmpty || isSyntheticPlaceholder(msg)) return true;
+    if (t == extractFileName(msg) || RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(t)) {
+      return true;
+    }
+    return false;
+  }
 
   Map<String, dynamic>? _parseMsgInfo() {
     if (message.msgInfo.trim().isEmpty) return null;
@@ -333,45 +362,24 @@ class ViberMessageContent extends StatelessWidget {
         !(hasDedicatedCard && isSyntheticPlaceholder(message)) &&
         !isInternalMediaName;
 
+    final viber = ViberColors.of(context);
     if (showText) {
-      final isTaskNote =
-          message.msgInfo.contains('checkedToken') || message.noteChecked;
+      final isTaskNote = isMyNotes ||
+          message.msgInfo.contains('checkedToken') ||
+          message.noteChecked;
       final textWidget = SelectableText(
         message.text,
         style: theme.textTheme.bodyMedium?.copyWith(
-          color: message.isOutgoing ? cs.onPrimaryContainer : cs.onSurface,
+          color: message.isOutgoing ? viber.outgoingText : viber.incomingText,
+          fontSize: 14,
           height: 1.35,
           decoration:
               isTaskNote && message.noteChecked ? TextDecoration.lineThrough : null,
+          decorationColor:
+              message.isOutgoing ? viber.outgoingMuted : viber.incomingMuted,
         ),
       );
-      if (isTaskNote) {
-        children.add(
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(right: 8, top: 1),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  onTap: () => controller.toggleNoteChecked(message),
-                  child: Icon(
-                    message.noteChecked
-                        ? Icons.check_box_rounded
-                        : Icons.check_box_outline_blank_rounded,
-                    size: 19,
-                    color: message.noteChecked ? cs.primary : cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              Flexible(child: textWidget),
-            ],
-          ),
-        );
-      } else {
-        children.add(textWidget);
-      }
+      children.add(textWidget);
       if (message.mediaType == 0) {
         final inlineUrl = extractFirstUrl(message.text);
         if (inlineUrl != null) {
@@ -579,12 +587,17 @@ class ViberMessageContent extends StatelessWidget {
     ThemeData theme,
     ColorScheme cs,
   ) {
+    final isOut = message.isOutgoing;
+    final bg = isOut
+        ? Colors.black.withValues(alpha: 0.22)
+        : const Color(0xFF18181D);
+    final accent = isOut ? Colors.white.withValues(alpha: 0.85) : cs.primary;
     return Container(
-      margin: const EdgeInsets.only(bottom: 8),
+      margin: const EdgeInsets.only(bottom: 7),
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
       decoration: BoxDecoration(
-        color: cs.surface.withValues(alpha: 0.35),
-        border: Border(left: BorderSide(color: cs.primary, width: 3)),
+        color: bg,
+        border: Border(left: BorderSide(color: accent, width: 3)),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Column(
@@ -596,16 +609,19 @@ class ViberMessageContent extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelSmall?.copyWith(
-                color: cs.primary,
+                color: isOut ? Colors.white : Colors.white.withValues(alpha: 0.92),
                 fontWeight: FontWeight.w600,
               ),
             ),
           Text(
             text,
-            maxLines: 2,
+            maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodySmall?.copyWith(
-              color: cs.onSurfaceVariant,
+              color: isOut
+                  ? Colors.white.withValues(alpha: 0.82)
+                  : cs.onSurfaceVariant,
+              height: 1.3,
             ),
           ),
         ],
@@ -626,8 +642,9 @@ class ViberMessageContent extends StatelessWidget {
     final previewPath =
         hasLocal ? message.mediaPath : (hasThumb ? message.thumbPath : '');
     if (previewPath.isNotEmpty) {
+      final overlayTime = mediaTimestampOverlay;
       return Padding(
-        padding: const EdgeInsets.only(bottom: 6),
+        padding: EdgeInsets.only(bottom: overlayTime != null ? 0 : 6),
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
@@ -635,12 +652,17 @@ class ViberMessageContent extends StatelessWidget {
             child: Stack(
               children: [
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.file(
-                    File(previewPath),
-                    width: 280,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => const SizedBox(),
+                  borderRadius: BorderRadius.circular(overlayTime != null ? 13 : 12),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: 300,
+                      maxHeight: 340,
+                    ),
+                    child: Image.file(
+                      File(previewPath),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox(),
+                    ),
                   ),
                 ),
                 if (badge != null)
@@ -665,9 +687,25 @@ class ViberMessageContent extends StatelessWidget {
                       ),
                     ),
                   ),
-                if (!hasLocal && isDownloading)
+                if (overlayTime != null)
                   Positioned(
                     right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.56),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: overlayTime,
+                    ),
+                  ),
+                if (!hasLocal && isDownloading)
+                  Positioned(
+                    left: 8,
                     bottom: 8,
                     child: Container(
                       padding: const EdgeInsets.all(6),

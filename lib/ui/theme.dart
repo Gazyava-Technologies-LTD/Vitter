@@ -4,18 +4,292 @@ import 'package:material_ui/material_ui.dart';
 /// Signature Viber Violet seed color.
 const int kVitterSeedArgb = 0xFF7360F2;
 
-/// Builds Material 3 Expressive themes powered by `kequi`.
+/// Semantic color tokens matching official Rakuten Viber Desktop (Dark & Light).
+@immutable
+class ViberColors extends ThemeExtension<ViberColors> {
+  const ViberColors({
+    required this.sidebarBg,
+    required this.chatCanvasBg,
+    required this.headerBg,
+    required this.composerBg,
+    required this.rightPanelBg,
+    required this.hairline,
+    required this.searchFill,
+    required this.selectedChatBg,
+    required this.hoverChatBg,
+    required this.incomingBubble,
+    required this.outgoingBubble,
+    required this.outgoingText,
+    required this.outgoingMuted,
+    required this.incomingText,
+    required this.incomingMuted,
+    required this.viberPurple,
+    required this.viberPurpleLight,
+    required this.readCyan,
+    required this.datePillBg,
+    required this.quoteCardBg,
+    required this.doodleColor,
+    required this.dangerRed,
+    required this.verifiedBlue,
+    required this.onlineGreen,
+  });
+
+  final Color sidebarBg;
+  final Color chatCanvasBg;
+  final Color headerBg;
+  final Color composerBg;
+  final Color rightPanelBg;
+  final Color hairline;
+  final Color searchFill;
+  final Color selectedChatBg;
+  final Color hoverChatBg;
+  final Color incomingBubble;
+  final Color outgoingBubble;
+  final Color outgoingText;
+  final Color outgoingMuted;
+  final Color incomingText;
+  final Color incomingMuted;
+  final Color viberPurple;
+  final Color viberPurpleLight;
+  final Color readCyan;
+  final Color datePillBg;
+  final Color quoteCardBg;
+  final Color doodleColor;
+  final Color dangerRed;
+  final Color verifiedBlue;
+  final Color onlineGreen;
+
+  static const dark = ViberColors(
+    sidebarBg: Color(0xFF0A0A0D),
+    chatCanvasBg: Color(0xFF0D0D10),
+    headerBg: Color(0xFF0E0E12),
+    composerBg: Color(0xFF0E0E12),
+    rightPanelBg: Color(0xFF0A0A0D),
+    hairline: Color(0xFF1E1E24),
+    searchFill: Color(0xFF1C1C22),
+    selectedChatBg: Color(0xFF26262C),
+    hoverChatBg: Color(0xFF16161B),
+    incomingBubble: Color(0xFF232328),
+    outgoingBubble: Color(0xFF7360F2),
+    outgoingText: Color(0xFFFFFFFF),
+    outgoingMuted: Color(0xD9FFFFFF),
+    incomingText: Color(0xFFF2F2F5),
+    incomingMuted: Color(0xFF8E8E98),
+    viberPurple: Color(0xFF7360F2),
+    viberPurpleLight: Color(0xFF8B7BFF),
+    readCyan: Color(0xFF4CC9F0),
+    datePillBg: Color(0xFF2A2A30),
+    quoteCardBg: Color(0xFF18181D),
+    doodleColor: Color(0x11FFFFFF),
+    dangerRed: Color(0xFFEF5350),
+    verifiedBlue: Color(0xFF38B6FF),
+    onlineGreen: Color(0xFF4CAF50),
+  );
+
+  static const light = ViberColors(
+    sidebarBg: Color(0xFFFFFFFF),
+    chatCanvasBg: Color(0xFFF2F3F7),
+    headerBg: Color(0xFFFFFFFF),
+    composerBg: Color(0xFFFFFFFF),
+    rightPanelBg: Color(0xFFFFFFFF),
+    hairline: Color(0xFFE4E5EC),
+    searchFill: Color(0xFFF0F1F5),
+    selectedChatBg: Color(0xFFE8E6F7),
+    hoverChatBg: Color(0xFFF5F5F8),
+    incomingBubble: Color(0xFFFFFFFF),
+    outgoingBubble: Color(0xFF7360F2),
+    outgoingText: Color(0xFFFFFFFF),
+    outgoingMuted: Color(0xD9FFFFFF),
+    incomingText: Color(0xFF18181E),
+    incomingMuted: Color(0xFF72727E),
+    viberPurple: Color(0xFF7360F2),
+    viberPurpleLight: Color(0xFF624CE8),
+    readCyan: Color(0xFF1FA6E0),
+    datePillBg: Color(0xFFDDE0EA),
+    quoteCardBg: Color(0xFFF0F1F6),
+    doodleColor: Color(0x0D000000),
+    dangerRed: Color(0xFFD9383A),
+    verifiedBlue: Color(0xFF1D9BF0),
+    onlineGreen: Color(0xFF38A169),
+  );
+
+  static ViberColors of(BuildContext context) {
+    final ext = Theme.of(context).extension<ViberColors>();
+    if (ext != null) return ext;
+    return Theme.of(context).brightness == Brightness.dark ? dark : light;
+  }
+
+  /// Deterministic high-contrast sender name color for group chats.
+  static Color senderNameColor(String seed, Brightness brightness) {
+    const darkPalette = [
+      Color(0xFF8B7BFF),
+      Color(0xFF4CC9F0),
+      Color(0xFFF472B6),
+      Color(0xFF4ADE80),
+      Color(0xFFFB923C),
+      Color(0xFFFACC15),
+      Color(0xFFC084FC),
+      Color(0xFF38BDF8),
+    ];
+    const lightPalette = [
+      Color(0xFF624CE8),
+      Color(0xFF0284C7),
+      Color(0xFFDB2777),
+      Color(0xFF16A34A),
+      Color(0xFFEA580C),
+      Color(0xFFCA8A04),
+      Color(0xFF9333EA),
+      Color(0xFF0891B2),
+    ];
+    var h = 0;
+    for (final cu in seed.codeUnits) {
+      h = ((h * 31) + cu) & 0x7FFFFFFF;
+    }
+    final list = brightness == Brightness.dark ? darkPalette : lightPalette;
+    return list[h % list.length];
+  }
+
+  @override
+  ViberColors copyWith({
+    Color? sidebarBg,
+    Color? chatCanvasBg,
+    Color? headerBg,
+    Color? composerBg,
+    Color? rightPanelBg,
+    Color? hairline,
+    Color? searchFill,
+    Color? selectedChatBg,
+    Color? hoverChatBg,
+    Color? incomingBubble,
+    Color? outgoingBubble,
+    Color? outgoingText,
+    Color? outgoingMuted,
+    Color? incomingText,
+    Color? incomingMuted,
+    Color? viberPurple,
+    Color? viberPurpleLight,
+    Color? readCyan,
+    Color? datePillBg,
+    Color? quoteCardBg,
+    Color? doodleColor,
+    Color? dangerRed,
+    Color? verifiedBlue,
+    Color? onlineGreen,
+  }) {
+    return ViberColors(
+      sidebarBg: sidebarBg ?? this.sidebarBg,
+      chatCanvasBg: chatCanvasBg ?? this.chatCanvasBg,
+      headerBg: headerBg ?? this.headerBg,
+      composerBg: composerBg ?? this.composerBg,
+      rightPanelBg: rightPanelBg ?? this.rightPanelBg,
+      hairline: hairline ?? this.hairline,
+      searchFill: searchFill ?? this.searchFill,
+      selectedChatBg: selectedChatBg ?? this.selectedChatBg,
+      hoverChatBg: hoverChatBg ?? this.hoverChatBg,
+      incomingBubble: incomingBubble ?? this.incomingBubble,
+      outgoingBubble: outgoingBubble ?? this.outgoingBubble,
+      outgoingText: outgoingText ?? this.outgoingText,
+      outgoingMuted: outgoingMuted ?? this.outgoingMuted,
+      incomingText: incomingText ?? this.incomingText,
+      incomingMuted: incomingMuted ?? this.incomingMuted,
+      viberPurple: viberPurple ?? this.viberPurple,
+      viberPurpleLight: viberPurpleLight ?? this.viberPurpleLight,
+      readCyan: readCyan ?? this.readCyan,
+      datePillBg: datePillBg ?? this.datePillBg,
+      quoteCardBg: quoteCardBg ?? this.quoteCardBg,
+      doodleColor: doodleColor ?? this.doodleColor,
+      dangerRed: dangerRed ?? this.dangerRed,
+      verifiedBlue: verifiedBlue ?? this.verifiedBlue,
+      onlineGreen: onlineGreen ?? this.onlineGreen,
+    );
+  }
+
+  @override
+  ViberColors lerp(ThemeExtension<ViberColors>? other, double t) {
+    if (other is! ViberColors) return this;
+    return ViberColors(
+      sidebarBg: Color.lerp(sidebarBg, other.sidebarBg, t)!,
+      chatCanvasBg: Color.lerp(chatCanvasBg, other.chatCanvasBg, t)!,
+      headerBg: Color.lerp(headerBg, other.headerBg, t)!,
+      composerBg: Color.lerp(composerBg, other.composerBg, t)!,
+      rightPanelBg: Color.lerp(rightPanelBg, other.rightPanelBg, t)!,
+      hairline: Color.lerp(hairline, other.hairline, t)!,
+      searchFill: Color.lerp(searchFill, other.searchFill, t)!,
+      selectedChatBg: Color.lerp(selectedChatBg, other.selectedChatBg, t)!,
+      hoverChatBg: Color.lerp(hoverChatBg, other.hoverChatBg, t)!,
+      incomingBubble: Color.lerp(incomingBubble, other.incomingBubble, t)!,
+      outgoingBubble: Color.lerp(outgoingBubble, other.outgoingBubble, t)!,
+      outgoingText: Color.lerp(outgoingText, other.outgoingText, t)!,
+      outgoingMuted: Color.lerp(outgoingMuted, other.outgoingMuted, t)!,
+      incomingText: Color.lerp(incomingText, other.incomingText, t)!,
+      incomingMuted: Color.lerp(incomingMuted, other.incomingMuted, t)!,
+      viberPurple: Color.lerp(viberPurple, other.viberPurple, t)!,
+      viberPurpleLight:
+          Color.lerp(viberPurpleLight, other.viberPurpleLight, t)!,
+      readCyan: Color.lerp(readCyan, other.readCyan, t)!,
+      datePillBg: Color.lerp(datePillBg, other.datePillBg, t)!,
+      quoteCardBg: Color.lerp(quoteCardBg, other.quoteCardBg, t)!,
+      doodleColor: Color.lerp(doodleColor, other.doodleColor, t)!,
+      dangerRed: Color.lerp(dangerRed, other.dangerRed, t)!,
+      verifiedBlue: Color.lerp(verifiedBlue, other.verifiedBlue, t)!,
+      onlineGreen: Color.lerp(onlineGreen, other.onlineGreen, t)!,
+    );
+  }
+}
+
+/// Builds Material 3 Expressive themes powered by `kequi` tuned 1:1 to Rakuten Viber Desktop.
 ThemeData buildVitterTheme({
   required Brightness brightness,
   ColorScheme? dynamicScheme,
   Color seedColor = const Color(kVitterSeedArgb),
   IconShape iconShape = IconShape.square,
 }) {
-  final scheme = dynamicScheme ??
+  final isDark = brightness == Brightness.dark;
+  final viber = isDark ? ViberColors.dark : ViberColors.light;
+
+  final baseScheme = dynamicScheme ??
       ColorScheme.fromSeed(
         seedColor: seedColor,
         brightness: brightness,
       );
+
+  final scheme = dynamicScheme != null
+      ? baseScheme
+      : (isDark
+          ? baseScheme.copyWith(
+              primary: viber.viberPurple,
+              onPrimary: Colors.white,
+              primaryContainer: viber.viberPurple,
+              onPrimaryContainer: Colors.white,
+              secondary: viber.viberPurpleLight,
+              onSecondary: Colors.white,
+              secondaryContainer: viber.selectedChatBg,
+              onSecondaryContainer: viber.incomingText,
+              surface: viber.chatCanvasBg,
+              onSurface: viber.incomingText,
+              onSurfaceVariant: viber.incomingMuted,
+              surfaceContainerLowest: const Color(0xFF070709),
+              surfaceContainerLow: viber.sidebarBg,
+              surfaceContainer: const Color(0xFF141419),
+              surfaceContainerHigh: viber.searchFill,
+              surfaceContainerHighest: viber.incomingBubble,
+              outline: const Color(0xFF3A3A44),
+              outlineVariant: viber.hairline,
+              error: viber.dangerRed,
+              onError: Colors.white,
+              errorContainer: const Color(0xFF5C1515),
+              onErrorContainer: const Color(0xFFFFDAD6),
+            )
+          : baseScheme.copyWith(
+              primary: viber.viberPurple,
+              onPrimary: Colors.white,
+              primaryContainer: viber.viberPurple,
+              onPrimaryContainer: Colors.white,
+              surface: viber.sidebarBg,
+              surfaceContainerLow: viber.sidebarBg,
+              surfaceContainerHigh: viber.searchFill,
+              outlineVariant: viber.hairline,
+            ));
 
   final textTheme = buildExpressiveTextTheme(brightness);
   final components = buildExpressiveComponentThemes(scheme);
@@ -25,14 +299,19 @@ ThemeData buildVitterTheme({
     brightness: brightness,
     colorScheme: scheme,
     textTheme: textTheme,
-    scaffoldBackgroundColor: scheme.surface,
+    scaffoldBackgroundColor: viber.sidebarBg,
+    dividerColor: viber.hairline,
     appBarTheme: components.appBar.copyWith(
-      backgroundColor: scheme.surface,
+      backgroundColor: viber.headerBg,
       surfaceTintColor: Colors.transparent,
       scrolledUnderElevation: 0,
     ),
-    cardTheme: components.card,
-    dialogTheme: components.dialog,
+    cardTheme: components.card.copyWith(
+      color: isDark ? const Color(0xFF15151A) : Colors.white,
+    ),
+    dialogTheme: components.dialog.copyWith(
+      backgroundColor: isDark ? const Color(0xFF16161C) : Colors.white,
+    ),
     bottomSheetTheme: components.sheet,
     snackBarTheme: components.snackBar,
     chipTheme: components.chip,
@@ -44,13 +323,15 @@ ThemeData buildVitterTheme({
     listTileTheme: components.listTile,
     inputDecorationTheme: components.inputDecoration,
     popupMenuTheme: components.popupMenu.copyWith(
-      color: scheme.surfaceContainerHigh,
+      color: isDark ? const Color(0xFF1B1B22) : Colors.white,
+      surfaceTintColor: Colors.transparent,
     ),
     segmentedButtonTheme: components.segmentedButton,
     progressIndicatorTheme: components.progressIndicator,
     sliderTheme: components.slider,
     extensions: [
       ExpressiveIconShapeTheme(shape: iconShape),
+      viber,
     ],
   );
 }

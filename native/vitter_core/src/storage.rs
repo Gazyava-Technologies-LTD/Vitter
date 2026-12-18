@@ -897,7 +897,7 @@ impl Storage {
                    c.pinned_message_token,
                    c.is_archived
             FROM chats c
-            ORDER BY CASE WHEN c.chat_type = 4 THEN 1 ELSE 0 END DESC, c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
+            ORDER BY c.is_pinned DESC, c.last_message_time DESC, c.name COLLATE NOCASE ASC
             "#,
         )?;
         let rows = stmt.query_map([], |r| {
