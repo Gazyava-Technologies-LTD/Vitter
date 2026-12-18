@@ -4,7 +4,7 @@
 //! Handles SN handshake, QR secondary activation, KeepAlive, contacts/groups recovery,
 //! participant resolution, real-time messaging, typing indicators, and media downloads.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -214,6 +214,7 @@ struct SharedState {
     download_url: String,
     last_sync_request_ts: u64,
     sync_history_in_flight: bool,
+    in_flight_downloads: HashSet<String>,
 }
 
 impl SharedState {
@@ -289,6 +290,7 @@ impl VitterEngine {
             download_url: String::new(),
             last_sync_request_ts: 0,
             sync_history_in_flight: false,
+            in_flight_downloads: HashSet::new(),
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -632,12 +634,21 @@ pub async fn perform_sn_handshake_with_e2ee(
     e2ee_spk_pair: &[u8; 64],
 ) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
     let channel = SecureChannel::new(udid, user_key);
-    let mut conn = match SnConnection::connect(host, port, channel.clone()).await {
-        Ok(c) => c,
-        Err(_) if port == DEFAULT_SN_PORT => {
-            SnConnection::connect(host, crate::transport::FALLBACK_SN_PORT, channel).await?
-        }
-        Err(e) => return Err(EngineError::Transport(e)),
+    let mut conn = match tokio::time::timeout(
+        Duration::from_secs(10),
+        SnConnection::connect(host, port, channel.clone()),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        _ if port == DEFAULT_SN_PORT => tokio::time::timeout(
+            Duration::from_secs(10),
+            SnConnection::connect(host, crate::transport::FALLBACK_SN_PORT, channel),
+        )
+        .await
+        .map_err(|_| EngineError::Protocol("TCP connect timeout".into()))??,
+        Ok(Err(e)) => return Err(EngineError::Transport(e)),
+        Err(_) => return Err(EngineError::Protocol("TCP connect timeout".into())),
     };
 
     let sys_type = current_system_type();
@@ -765,6 +776,9 @@ async fn run_engine_loop(
     let mut active_udid: [u8; 20] = [0u8; 20];
     let mut pending_qr: Option<(QrKeyPair, [u8; 20], String)> = None;
     let mut keep_alive_secs: u64 = 25;
+    let mut reconnect_at: Option<tokio::time::Instant> = None;
+    let mut reconnect_failures: u32 = 0;
+    let dl_sem = Arc::new(tokio::sync::Semaphore::new(4));
 
     // Auto-connect if we already have an activated account in vitter.db
     let initial_acc = shared
@@ -784,8 +798,11 @@ async fn run_engine_loop(
                         conn = Some(c);
                     }
                     Err(e) => {
+                        trace_log(&shared, &format!("INIT_CONNECT_ERR: {e}"));
+                        reconnect_failures = 1;
+                        reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                         if let Ok(mut s) = shared.lock() {
-                            s.set_state("disconnected", false, &e.to_string());
+                            s.set_state("reconnecting", false, "");
                         }
                     }
                 }
@@ -797,6 +814,8 @@ async fn run_engine_loop(
 
     loop {
         if let Some(ref mut sn) = conn {
+            reconnect_at = None;
+            reconnect_failures = 0;
             tokio::select! {
                 pkt = sn.recv_packet() => {
                     match pkt {
@@ -821,6 +840,8 @@ async fn run_engine_loop(
                                         conn = Some(c);
                                     }
                                     Err(e) => {
+                                        trace_log(&shared, &format!("POST_ACT_CONNECT_ERR: {e}"));
+                                        reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                         if let Ok(mut s) = shared.lock() {
                                             s.set_state("error", false, &e.to_string());
                                         }
@@ -831,6 +852,7 @@ async fn run_engine_loop(
                         Err(e) => {
                             trace_log(&shared, &format!("RECV_ERR: {e}"));
                             conn = None;
+                            reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                             if let Ok(mut s) = shared.lock() {
                                 if let Ok(failed_chats) = s
                                     .storage
@@ -841,7 +863,8 @@ async fn run_engine_loop(
                                     }
                                 }
                                 if s.status.activated {
-                                    s.set_state("reconnecting", false, &e.to_string());
+                                    // Transient disconnect — auto-reconnect silently without sticking a red banner
+                                    s.set_state("reconnecting", false, "");
                                 } else {
                                     s.set_state("disconnected", false, &e.to_string());
                                 }
@@ -868,8 +891,9 @@ async fn run_engine_loop(
                     if let Err(e) = sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive()).await {
                         trace_log(&shared, &format!("KA_TX_ERR: {e}"));
                         conn = None;
+                        reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                         if let Ok(mut s) = shared.lock() {
-                            s.set_state("reconnecting", false, &e.to_string());
+                            s.set_state("reconnecting", false, "");
                         }
                     }
                 }
@@ -887,7 +911,7 @@ async fn run_engine_loop(
                             break;
                         }
                         Some(c) => {
-                            if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                            if handle_command(c, &shared, &web, &dl_sem, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
                                 ka_interval = new_ka_interval(keep_alive_secs);
                             }
                         }
@@ -895,30 +919,51 @@ async fn run_engine_loop(
                 }
             }
         } else {
-            // Not currently connected: wait for command or retry if activated
+            // Not currently connected: wait for command or retry if activated (deadline persists across commands!)
             let is_activated = shared.lock().map(|s| s.status.activated).unwrap_or(false);
             if is_activated {
+                let deadline = *reconnect_at
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
                 tokio::select! {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             None | Some(Command::Shutdown) => break,
                             Some(c) => {
-                                if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                                if handle_command(c, &shared, &web, &dl_sem, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
                                     ka_interval = new_ka_interval(keep_alive_secs);
                                 }
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    _ = tokio::time::sleep_until(deadline) => {
                         let acc = shared.lock().ok().and_then(|s| s.storage.load_account().ok().flatten());
                         if let Some(acc) = acc {
                             if acc.activated {
                                 if let (Ok(u), Ok(k)) = (decode_udid_hex(&acc.udid_hex), decode_device_key_hex(&acc.device_key_hex)) {
                                     active_udid = u;
-                                    if let Ok((c, ka)) = connect_authenticated(&shared, &u, &k).await {
-                                        keep_alive_secs = ka.clamp(15, 60);
-                                        ka_interval = new_ka_interval(keep_alive_secs);
-                                        conn = Some(c);
+                                    match connect_authenticated(&shared, &u, &k).await {
+                                        Ok((c, ka)) => {
+                                            trace_log(&shared, "RECONNECT_OK");
+                                            keep_alive_secs = ka.clamp(15, 60);
+                                            ka_interval = new_ka_interval(keep_alive_secs);
+                                            reconnect_at = None;
+                                            reconnect_failures = 0;
+                                            conn = Some(c);
+                                        }
+                                        Err(e) => {
+                                            reconnect_failures = reconnect_failures.saturating_add(1);
+                                            let backoff = (2u64 * (reconnect_failures as u64)).clamp(2, 10);
+                                            reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(backoff));
+                                            trace_log(&shared, &format!("RECONNECT_ERR(#{reconnect_failures}): {e}"));
+                                            if let Ok(mut s) = shared.lock() {
+                                                let err_msg = if reconnect_failures >= 3 {
+                                                    format!("Reconnecting failed: {e}")
+                                                } else {
+                                                    String::new()
+                                                };
+                                                s.set_state("reconnecting", false, &err_msg);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -926,10 +971,11 @@ async fn run_engine_loop(
                     }
                 }
             } else {
+                reconnect_at = None;
                 match cmd_rx.recv().await {
                     None | Some(Command::Shutdown) => break,
                     Some(c) => {
-                        if handle_command(c, &shared, &web, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
+                        if handle_command(c, &shared, &web, &dl_sem, &mut conn, &mut active_udid, &mut pending_qr, &mut keep_alive_secs).await {
                             ka_interval = new_ka_interval(keep_alive_secs);
                         }
                     }
@@ -1108,6 +1154,7 @@ async fn handle_command(
     cmd: Command,
     shared: &Arc<Mutex<SharedState>>,
     web: &WebApiClient,
+    dl_sem: &Arc<tokio::sync::Semaphore>,
     conn: &mut Option<SnConnection>,
     active_udid: &mut [u8; 20],
     pending_qr: &mut Option<(QrKeyPair, [u8; 20], String)>,
@@ -2214,59 +2261,79 @@ async fn handle_command(
                     }
                 }
             }
-            let bucket_opt = if bucket.is_empty() {
-                None
-            } else {
-                Some(bucket.as_str())
-            };
+            // Deduplicate and spawn HTTP download in background so SN recv/KeepAlive/reconnect NEVER stall.
+            let should_spawn = shared
+                .lock()
+                .ok()
+                .map(|mut s| s.in_flight_downloads.insert(download_id.clone()))
+                .unwrap_or(false);
+            if !should_spawn {
+                return false;
+            }
             let dl_seq = conn.as_mut().map(|c| c.alloc_seq()).unwrap_or(1);
-            match web
-                .download_viber_media(
-                    &download_id,
-                    &udid_hex_local,
-                    &my_phone,
-                    current_system_type(),
-                    dl_seq,
-                    media_type,
-                    bucket_opt,
-                    is_photo,
-                )
-                .await
-            {
-                Ok(raw_bytes) => {
-                    let final_bytes = if is_known_media_magic(&raw_bytes) {
-                        raw_bytes
-                    } else if let Some((key, tag)) = parse_enc_params_hex(&enc_params_hex) {
-                        decrypt_viber_file(&key, &raw_bytes, &tag).unwrap_or(raw_bytes)
-                    } else {
-                        raw_bytes
-                    };
-                    let ext = detect_media_extension(&final_bytes, media_type, is_photo);
-                    let target_path = media_dir.join(format!("{safe_name}.{ext}"));
-                    if std::fs::write(&target_path, &final_bytes).is_ok() {
-                        let p_str = target_path.to_string_lossy().into_owned();
-                        let is_avatar = download_id.starts_with("0-03-")
-                            || download_id.starts_with("0-04-")
-                            || download_id.starts_with("0-05-");
-                        if let Ok(mut s) = shared.lock() {
-                            let _ = s.storage.update_media_local_path(&download_id, &p_str);
-                            s.push_event(CoreEvent::MediaDownloaded {
-                                download_id,
-                                local_path: p_str,
-                            });
-                            if is_avatar {
-                                s.push_event(CoreEvent::ChatsUpdated);
+            let shared_bg = Arc::clone(shared);
+            let web_bg = web.clone();
+            let sem_bg = Arc::clone(dl_sem);
+            tokio::spawn(async move {
+                let _permit = sem_bg.acquire_owned().await.ok();
+                let bucket_opt = if bucket.is_empty() {
+                    None
+                } else {
+                    Some(bucket.as_str())
+                };
+                match web_bg
+                    .download_viber_media(
+                        &download_id,
+                        &udid_hex_local,
+                        &my_phone,
+                        current_system_type(),
+                        dl_seq,
+                        media_type,
+                        bucket_opt,
+                        is_photo,
+                    )
+                    .await
+                {
+                    Ok(raw_bytes) => {
+                        let final_bytes = if is_known_media_magic(&raw_bytes) {
+                            raw_bytes
+                        } else if let Some((key, tag)) = parse_enc_params_hex(&enc_params_hex) {
+                            decrypt_viber_file(&key, &raw_bytes, &tag).unwrap_or(raw_bytes)
+                        } else {
+                            raw_bytes
+                        };
+                        let ext = detect_media_extension(&final_bytes, media_type, is_photo);
+                        let target_path = media_dir.join(format!("{safe_name}.{ext}"));
+                        if std::fs::write(&target_path, &final_bytes).is_ok() {
+                            let p_str = target_path.to_string_lossy().into_owned();
+                            let is_avatar = download_id.starts_with("0-03-")
+                                || download_id.starts_with("0-04-")
+                                || download_id.starts_with("0-05-");
+                            if let Ok(mut s) = shared_bg.lock() {
+                                let _ = s.storage.update_media_local_path(&download_id, &p_str);
+                                s.push_event(CoreEvent::MediaDownloaded {
+                                    download_id: download_id.clone(),
+                                    local_path: p_str,
+                                });
+                                if is_avatar {
+                                    s.push_event(CoreEvent::ChatsUpdated);
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    trace_log(shared, &format!("MEDIA_DL_ERR: mt={media_type} err={e}"));
-                    if let Ok(mut s) = shared.lock() {
-                        s.push_event(CoreEvent::MediaDownloadFailed { download_id });
+                    Err(e) => {
+                        trace_log(&shared_bg, &format!("MEDIA_DL_ERR: mt={media_type} err={e}"));
+                        if let Ok(mut s) = shared_bg.lock() {
+                            s.push_event(CoreEvent::MediaDownloadFailed {
+                                download_id: download_id.clone(),
+                            });
+                        }
                     }
                 }
-            }
+                if let Ok(mut s) = shared_bg.lock() {
+                    s.in_flight_downloads.remove(&download_id);
+                }
+            });
             false
         }
         Command::Logout => {

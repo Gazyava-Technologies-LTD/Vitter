@@ -41,6 +41,7 @@ class VitterController extends ChangeNotifier {
   ViberSyncState _syncState = const ViberSyncState();
   String _searchQuery = '';
   String? _statusError;
+  bool _statusErrorFromConnection = false;
   bool _hasMoreMessages = true;
   bool _loadingMoreMessages = false;
   String? _coreLibraryPath;
@@ -605,6 +606,7 @@ class VitterController extends ChangeNotifier {
 
         case 'error':
           _statusError = ev['message'] as String? ?? '';
+          _statusErrorFromConnection = false;
           break;
       }
     }
@@ -649,6 +651,10 @@ class VitterController extends ChangeNotifier {
 
     if (lastError.isNotEmpty) {
       _statusError = lastError;
+      _statusErrorFromConnection = true;
+    } else if (state == 'ready' && connected && _statusErrorFromConnection) {
+      _statusError = null;
+      _statusErrorFromConnection = false;
     }
 
     switch (state) {
@@ -1250,6 +1256,8 @@ class VitterController extends ChangeNotifier {
       if (mentions != null && mentions.isNotEmpty) 'mentions': mentions,
     };
 
+    _statusError = null;
+    _statusErrorFromConnection = false;
     ffi.command('send_rich_message', payload);
     _reloadMessages(chatId);
     _reloadChats();
@@ -1449,6 +1457,7 @@ class VitterController extends ChangeNotifier {
   void clearStatusError() {
     if (_statusError == null) return;
     _statusError = null;
+    _statusErrorFromConnection = false;
     notifyListeners();
   }
 
