@@ -157,17 +157,21 @@ class LoginPage extends StatelessWidget {
               ),
               textAlign: TextAlign.center,
             ),
-            const SizedBox(height: 22),
+            const SizedBox(height: 20),
             Container(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(24),
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.9),
+                  width: 2,
+                ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.08),
-                    blurRadius: 16,
-                    offset: const Offset(0, 6),
+                    color: Colors.black.withValues(alpha: 0.25),
+                    blurRadius: 20,
+                    offset: const Offset(0, 8),
                   ),
                 ],
               ),
@@ -175,16 +179,35 @@ class LoginPage extends StatelessWidget {
                   ? QrImageView(
                       data: qr.qrCodeUrl,
                       version: QrVersions.auto,
-                      size: 220,
+                      errorCorrectionLevel: QrErrorCorrectLevel.M,
+                      size: 276,
+                      padding: const EdgeInsets.all(8),
+                      gapless: true,
                       backgroundColor: Colors.white,
+                      eyeStyle: const QrEyeStyle(
+                        eyeShape: QrEyeShape.square,
+                        color: Colors.black,
+                      ),
+                      dataModuleStyle: const QrDataModuleStyle(
+                        dataModuleShape: QrDataModuleShape.square,
+                        color: Colors.black,
+                      ),
                     )
                   : const SizedBox(
-                      width: 220,
-                      height: 220,
+                      width: 276,
+                      height: 276,
                       child: Center(child: CircularProgressIndicator()),
                     ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 14),
+            Text(
+              tr.qrScanHint,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 12),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [

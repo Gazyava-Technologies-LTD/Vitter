@@ -20,7 +20,7 @@ use crate::crypto::{
     PREREG_USER_KEY,
 };
 use crate::e2ee::{decrypt_secret_sync_291, decrypt_viber_file, parse_download_ep, E2eeState};
-use crate::history_import::import_history_zip;
+use crate::history_import::import_history_zip_with_progress;
 use crate::messages::*;
 use crate::storage::{
     AccountState, ChatRecord, ContactRecord, MessageRecord, ParticipantRecord, Storage,
@@ -208,6 +208,7 @@ struct SharedState {
     status: EngineStatus,
     events: VecDeque<CoreEvent>,
     storage: Storage,
+    db_path: PathBuf,
     media_dir: PathBuf,
     e2ee_path: PathBuf,
     e2ee: E2eeState,
@@ -286,6 +287,7 @@ impl VitterEngine {
             status,
             events: VecDeque::new(),
             storage,
+            db_path,
             media_dir,
             e2ee_path,
             e2ee,
@@ -3733,7 +3735,7 @@ async fn handle_incoming_packet(
                                 s.sync_history_in_flight = true;
                                 s.push_event(CoreEvent::SyncProgress {
                                     stage: "Phone accepted sync, preparing history...".into(),
-                                    percent: 45,
+                                    percent: 15,
                                 });
                             } else {
                                 s.sync_history_in_flight = false;
@@ -3749,7 +3751,7 @@ async fn handle_incoming_packet(
                             s.sync_history_in_flight = true;
                             s.push_event(CoreEvent::SyncProgress {
                                 stage: "Phone accepted sync, preparing history...".into(),
-                                percent: 45,
+                                percent: 15,
                             });
                         }
                     }
@@ -3759,11 +3761,11 @@ async fn handle_incoming_packet(
                             .and_then(|v| v.get("Progress").and_then(|x| x.as_u64()))
                             .unwrap_or(50)
                             .clamp(0, 100);
-                        let ui_p = (45 + (p * 25) / 100).clamp(45, 70) as u8;
+                        let ui_p = (15 + (p * 45) / 100).clamp(15, 60) as u8;
                         if let Ok(mut s) = shared.lock() {
                             s.sync_history_in_flight = true;
                             s.push_event(CoreEvent::SyncProgress {
-                                stage: format!("Preparing chat history on phone ({p}%)..."),
+                                stage: format!("Syncing from phone ({p}%)..."),
                                 percent: ui_p,
                             });
                         }
@@ -3820,128 +3822,185 @@ async fn handle_incoming_packet(
                             ),
                         );
                         if !dl_id.is_empty() {
-                            if let Ok(mut s) = shared.lock() {
-                                s.push_event(CoreEvent::SyncProgress {
-                                    stage: "Downloading chat history archive...".into(),
-                                    percent: 75,
-                                });
-                            }
-                            let tpl_opt = if dl_url_tpl.is_empty() {
-                                None
-                            } else {
-                                Some(dl_url_tpl.as_str())
-                            };
+                            let (db_path, media_dir, my_phone, my_mid) = shared
+                                .lock()
+                                .ok()
+                                .map(|mut s| {
+                                    s.push_event(CoreEvent::SyncProgress {
+                                        stage: "Downloading chat history archive...".into(),
+                                        percent: 62,
+                                    });
+                                    (
+                                        s.db_path.clone(),
+                                        s.media_dir.clone(),
+                                        s.status.phone_number.clone(),
+                                        s.status.member_id.clone(),
+                                    )
+                                })
+                                .unwrap_or_default();
                             let dl_seq = sn.alloc_seq();
-                            match web
-                                .download_history_archive(
-                                    &dl_id,
-                                    &udid_hex_local,
-                                    &my_phone_dl,
-                                    current_system_type(),
-                                    dl_seq,
-                                    tpl_opt,
-                                    None,
-                                )
-                                .await
-                            {
-                                Ok(raw_bytes) => {
-                                    trace_log(
-                                        shared,
-                                        &format!(
-                                            "HISTORY_DL_OK: bytes={} is_zip={}",
-                                            raw_bytes.len(),
-                                            raw_bytes.starts_with(b"PK\x03\x04")
-                                        ),
-                                    );
-                                    let zip_bytes = if raw_bytes.starts_with(b"PK\x03\x04") {
-                                        Ok(raw_bytes)
-                                    } else if !dl_ep.is_empty() {
-                                        parse_download_ep(&dl_ep).and_then(|(_fl, key, tag)| {
-                                            decrypt_viber_file(&key, &raw_bytes, &tag)
-                                        })
-                                    } else {
-                                        Ok(raw_bytes)
-                                    };
-                                    match zip_bytes {
-                                        Ok(zb) => {
-                                            let import_log = if let Ok(mut s) = shared.lock() {
-                                                s.push_event(CoreEvent::SyncProgress {
-                                                    stage: "Importing chat history...".into(),
-                                                    percent: 90,
-                                                });
-                                                let my_phone = s.status.phone_number.clone();
-                                                let my_mid = s.status.member_id.clone();
-                                                let media_dir = s.media_dir.clone();
-                                                match import_history_zip(
-                                                    &s.storage,
-                                                    &zb,
-                                                    &my_phone,
-                                                    &my_mid,
-                                                    Some(&media_dir),
-                                                ) {
-                                                    Ok(stats) => {
-                                                        s.sync_history_in_flight = false;
-                                                        s.status.needs_metadata_resync = false;
-                                                        s.push_event(CoreEvent::ChatsUpdated);
-                                                        s.push_event(CoreEvent::SyncProgress {
-                                                            stage: format!(
-                                                                "Imported {} messages",
-                                                                stats.direct_messages
-                                                                    + stats.group_messages
+                            let shared_bg = Arc::clone(shared);
+                            let web_bg = web.clone();
+                            tokio::spawn(async move {
+                                let tpl_opt = if dl_url_tpl.is_empty() {
+                                    None
+                                } else {
+                                    Some(dl_url_tpl.as_str())
+                                };
+                                match web_bg
+                                    .download_history_archive(
+                                        &dl_id,
+                                        &udid_hex_local,
+                                        &my_phone_dl,
+                                        current_system_type(),
+                                        dl_seq,
+                                        tpl_opt,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    Ok(raw_bytes) => {
+                                        trace_log(
+                                            &shared_bg,
+                                            &format!(
+                                                "HISTORY_DL_OK: bytes={} is_zip={}",
+                                                raw_bytes.len(),
+                                                raw_bytes.starts_with(b"PK\x03\x04")
+                                            ),
+                                        );
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.push_event(CoreEvent::SyncProgress {
+                                                stage: "Decrypting chat history...".into(),
+                                                percent: 72,
+                                            });
+                                        }
+                                        let zip_bytes = if raw_bytes.starts_with(b"PK\x03\x04") {
+                                            Ok(raw_bytes)
+                                        } else if !dl_ep.is_empty() {
+                                            parse_download_ep(&dl_ep).and_then(
+                                                |(_fl, key, tag)| {
+                                                    decrypt_viber_file(&key, &raw_bytes, &tag)
+                                                },
+                                            )
+                                        } else {
+                                            Ok(raw_bytes)
+                                        };
+                                        match zip_bytes {
+                                            Ok(zb) => {
+                                                let shared_imp = Arc::clone(&shared_bg);
+                                                let imp_res = tokio::task::spawn_blocking(move || {
+                                                    let bg_storage = Storage::open(&db_path)
+                                                        .map_err(|e| format!("open db: {e}"))?;
+                                                    import_history_zip_with_progress(
+                                                        &bg_storage,
+                                                        &zb,
+                                                        &my_phone,
+                                                        &my_mid,
+                                                        Some(&media_dir),
+                                                        |pct| {
+                                                            let ui_p =
+                                                                (74 + ((pct as u32) * 25) / 100)
+                                                                    .clamp(74, 99)
+                                                                    as u8;
+                                                            if let Ok(mut s) = shared_imp.lock() {
+                                                                s.push_event(
+                                                                    CoreEvent::SyncProgress {
+                                                                        stage: format!(
+                                                                            "Importing chat history ({pct}%)..."
+                                                                        ),
+                                                                        percent: ui_p,
+                                                                    },
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                    .map_err(|e| format!("{e}"))
+                                                })
+                                                .await;
+                                                match imp_res {
+                                                    Ok(Ok(stats)) => {
+                                                        if let Ok(mut s) = shared_bg.lock() {
+                                                            s.sync_history_in_flight = false;
+                                                            s.status.needs_metadata_resync = false;
+                                                            s.push_event(CoreEvent::ChatsUpdated);
+                                                            s.push_event(CoreEvent::SyncProgress {
+                                                                stage: format!(
+                                                                    "Imported {} messages",
+                                                                    stats.direct_messages
+                                                                        + stats.group_messages
+                                                                ),
+                                                                percent: 100,
+                                                            });
+                                                        }
+                                                        trace_log(
+                                                            &shared_bg,
+                                                            &format!(
+                                                                "HISTORY_IMPORT: files={} direct={} group={} chats={} thumbs={}",
+                                                                stats.files_processed,
+                                                                stats.direct_messages,
+                                                                stats.group_messages,
+                                                                stats.chats_touched,
+                                                                stats.thumbnails_saved
                                                             ),
-                                                            percent: 100,
-                                                        });
-                                                        Some(format!(
-                                                            "HISTORY_IMPORT: files={} direct={} group={} chats={} thumbs={}",
-                                                            stats.files_processed,
-                                                            stats.direct_messages,
-                                                            stats.group_messages,
-                                                            stats.chats_touched,
-                                                            stats.thumbnails_saved
-                                                        ))
+                                                        );
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        trace_log(
+                                                            &shared_bg,
+                                                            &format!("HISTORY_IMPORT_ERR: {e}"),
+                                                        );
+                                                        if let Ok(mut s) = shared_bg.lock() {
+                                                            s.sync_history_in_flight = false;
+                                                            s.push_event(CoreEvent::SyncProgress {
+                                                                stage: "History import failed"
+                                                                    .into(),
+                                                                percent: 100,
+                                                            });
+                                                        }
                                                     }
                                                     Err(e) => {
-                                                        s.sync_history_in_flight = false;
-                                                        s.push_event(CoreEvent::SyncProgress {
-                                                            stage: "History import failed".into(),
-                                                            percent: 100,
-                                                        });
-                                                        Some(format!("HISTORY_IMPORT_ERR: {e}"))
+                                                        trace_log(
+                                                            &shared_bg,
+                                                            &format!("HISTORY_JOIN_ERR: {e}"),
+                                                        );
+                                                        if let Ok(mut s) = shared_bg.lock() {
+                                                            s.sync_history_in_flight = false;
+                                                            s.push_event(CoreEvent::SyncProgress {
+                                                                stage: "History import failed"
+                                                                    .into(),
+                                                                percent: 100,
+                                                            });
+                                                        }
                                                     }
                                                 }
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(msg) = import_log {
-                                                trace_log(shared, &msg);
                                             }
-                                        }
-                                        Err(e) => {
-                                            trace_log(
-                                                shared,
-                                                &format!("HISTORY_DECRYPT_ERR: {e}"),
-                                            );
-                                            if let Ok(mut s) = shared.lock() {
-                                                s.sync_history_in_flight = false;
-                                                s.push_event(CoreEvent::SyncProgress {
-                                                    stage: "History decrypt failed".into(),
-                                                    percent: 100,
-                                                });
+                                            Err(e) => {
+                                                trace_log(
+                                                    &shared_bg,
+                                                    &format!("HISTORY_DECRYPT_ERR: {e}"),
+                                                );
+                                                if let Ok(mut s) = shared_bg.lock() {
+                                                    s.sync_history_in_flight = false;
+                                                    s.push_event(CoreEvent::SyncProgress {
+                                                        stage: "History decrypt failed".into(),
+                                                        percent: 100,
+                                                    });
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Err(e) => {
-                                    trace_log(shared, &format!("HISTORY_DL_ERR: {e}"));
-                                    if let Ok(mut s) = shared.lock() {
-                                        s.sync_history_in_flight = false;
-                                        s.push_event(CoreEvent::SyncProgress {
-                                            stage: "History download failed".into(),
-                                            percent: 100,
-                                        });
+                                    Err(e) => {
+                                        trace_log(&shared_bg, &format!("HISTORY_DL_ERR: {e}"));
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.sync_history_in_flight = false;
+                                            s.push_event(CoreEvent::SyncProgress {
+                                                stage: "History download failed".into(),
+                                                percent: 100,
+                                            });
+                                        }
                                     }
                                 }
-                            }
+                            });
                         } else if let Ok(mut s) = shared.lock() {
                             s.sync_history_in_flight = false;
                             s.push_event(CoreEvent::SyncProgress {

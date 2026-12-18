@@ -445,10 +445,33 @@ pub fn import_history_zip(
     my_mid: &str,
     media_dir: Option<&Path>,
 ) -> Result<HistoryImportStats, HistoryImportError> {
+    import_history_zip_with_progress(storage, zip_bytes, my_phone, my_mid, media_dir, |_| {})
+}
+
+/// Same as `import_history_zip`, invoking `on_progress(0..=100)` periodically as bytes are imported.
+pub fn import_history_zip_with_progress<F: FnMut(u8)>(
+    storage: &Storage,
+    zip_bytes: &[u8],
+    my_phone: &str,
+    my_mid: &str,
+    media_dir: Option<&Path>,
+    mut on_progress: F,
+) -> Result<HistoryImportStats, HistoryImportError> {
     if let Some(dir) = media_dir {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
+    let mut total_bytes: usize = 0;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_ascii_lowercase();
+            if name.contains("messages") {
+                total_bytes = total_bytes.saturating_add(entry.size() as usize);
+            }
+        }
+    }
+    let mut processed_bytes: usize = 0;
+    let mut last_pct: u8 = 0;
     let mut stats = HistoryImportStats::default();
     let mut touched_chats = HashSet::<String>::new();
     let mut name_cache = HashMap::<String, String>::new();
@@ -517,6 +540,14 @@ pub fn import_history_zip(
                 }
                 let rec = &raw[pos..pos + rec_len];
                 pos += rec_len;
+                processed_bytes = processed_bytes.saturating_add(rec_len + 2);
+                if total_bytes > 0 {
+                    let pct = ((processed_bytes.saturating_mul(100)) / total_bytes).min(100) as u8;
+                    if pct >= last_pct.saturating_add(3) {
+                        last_pct = pct;
+                        on_progress(pct);
+                    }
+                }
 
                 if is_direct_file {
                     if let Some(m) = decode_db_direct_message(rec) {

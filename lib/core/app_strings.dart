@@ -340,4 +340,11 @@ class AppStrings {
   String get locationMessagePreview => isRu ? 'Геопозиция' : 'Location';
   String get contactMessagePreview => isRu ? 'Контакт' : 'Contact';
   String get linkMessagePreview => isRu ? 'Ссылка' : 'Link';
+  String get noUnreadChats =>
+      isRu ? 'Нет непрочитанных чатов' : 'No unread chats';
+  String get noArchivedChats =>
+      isRu ? 'В архиве пока нет чатов' : 'No archived chats';
+  String get qrScanHint => isRu
+      ? 'Откройте Viber на телефоне → Ещё → значок QR в правом верхнем углу'
+      : 'Open Viber on your phone → More → QR icon in the top-right corner';
 }

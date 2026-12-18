@@ -50,6 +50,28 @@ class ViberProfilePanel extends StatefulWidget {
 
 class _ViberProfilePanelState extends State<ViberProfilePanel> {
   String? _expandedSection; // 'media' | 'gifs' | 'links' | 'files' | null
+  String? _cachedChatId;
+  int _cachedMsgLen = -1;
+  List<ViberMessage> _cachedMedia = const [];
+  List<ViberMessage> _cachedGifs = const [];
+  List<ViberMessage> _cachedFiles = const [];
+  List<ViberMessage> _cachedLinks = const [];
+
+  void _ensureSharedMediaLoaded(String chatId) {
+    final msgLen = widget.controller.messages.length;
+    if (_cachedChatId == chatId && _cachedMsgLen == msgLen) return;
+    _cachedChatId = chatId;
+    _cachedMsgLen = msgLen;
+    _cachedMedia = widget.controller.loadChatMedia(chatId, kind: 'media');
+    _cachedGifs = _cachedMedia.where((m) => m.mediaType == 6).toList();
+    _cachedFiles = widget.controller.loadChatMedia(chatId, kind: 'files');
+    _cachedLinks = widget.controller
+        .loadChatMedia(chatId, kind: 'links')
+        .where((m) =>
+            (ViberMessageContent.extractRichUrl(m) ?? '').isNotEmpty ||
+            !ViberMessageContent.isSyntheticPlaceholder(m))
+        .toList();
+  }
 
   @override
   void didUpdateWidget(covariant ViberProfilePanel oldWidget) {
@@ -57,6 +79,8 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     if (oldWidget.chat?.id != widget.chat?.id ||
         oldWidget.mode != widget.mode) {
       _expandedSection = null;
+      _cachedChatId = null;
+      _cachedMsgLen = -1;
     }
   }
 
@@ -810,15 +834,11 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                   )
                 : onlineStr;
 
-    final allMedia = widget.controller.loadChatMedia(chat.id, kind: 'media');
-    final gifs = allMedia.where((m) => m.mediaType == 6).toList();
-    final files = widget.controller.loadChatMedia(chat.id, kind: 'files');
-    final links = widget.controller
-        .loadChatMedia(chat.id, kind: 'links')
-        .where((m) =>
-            (ViberMessageContent.extractRichUrl(m) ?? '').isNotEmpty ||
-            !ViberMessageContent.isSyntheticPlaceholder(m))
-        .toList();
+    _ensureSharedMediaLoaded(chat.id);
+    final allMedia = _cachedMedia;
+    final gifs = _cachedGifs;
+    final files = _cachedFiles;
+    final links = _cachedLinks;
 
     return ListView(
       padding: EdgeInsets.zero,
