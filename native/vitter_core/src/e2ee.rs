@@ -234,6 +234,8 @@ pub struct RatchetSession {
     pub ratchet_num: u32,
     pub msg_num: u32,
     pub token: u64,
+    #[serde(default)]
+    pub old_chain_keys: HashMap<u32, [u8; 32]>,
 }
 
 impl RatchetSession {
@@ -272,6 +274,7 @@ impl RatchetSession {
             ratchet_num: 0,
             msg_num: 0,
             token,
+            old_chain_keys: HashMap::new(),
         };
         let _ = sess.step_recv(peer_eph2);
         sess
@@ -285,6 +288,14 @@ impl RatchetSession {
         let mut new_priv = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut new_priv);
         self.my_ratchet_priv = new_priv;
+        if self.ratchet_num > 0 {
+            self.old_chain_keys.insert(self.ratchet_num, self.chain_key);
+            if self.old_chain_keys.len() > 64 {
+                if let Some(&min_k) = self.old_chain_keys.keys().min() {
+                    self.old_chain_keys.remove(&min_k);
+                }
+            }
+        }
         self.prev_chain_key = self.chain_key;
 
         let dh = x25519_dh(&self.my_ratchet_priv, &self.peer_ratchet_pub);
@@ -302,6 +313,14 @@ impl RatchetSession {
                 got: self.ratchet_num.wrapping_add(1),
                 expected: self.ratchet_num,
             });
+        }
+        if self.ratchet_num > 0 {
+            self.old_chain_keys.insert(self.ratchet_num, self.chain_key);
+            if self.old_chain_keys.len() > 64 {
+                if let Some(&min_k) = self.old_chain_keys.keys().min() {
+                    self.old_chain_keys.remove(&min_k);
+                }
+            }
         }
         self.prev_chain_key = self.chain_key;
         let dh = x25519_dh(&self.my_ratchet_priv, new_peer_pub);
@@ -348,6 +367,8 @@ impl RatchetSession {
             self.chain_key
         } else if r_num.wrapping_add(1) == self.ratchet_num {
             self.prev_chain_key
+        } else if let Some(&old_ck) = self.old_chain_keys.get(&r_num) {
+            old_ck
         } else if r_num == self.ratchet_num.wrapping_add(1) {
             self.step_recv(&peer_pub)?;
             self.chain_key
@@ -625,6 +646,40 @@ impl E2eeState {
         Some((ct, tag, rmap))
     }
 
+    /// Decrypts a `CGroupChangedMsg (114)` `SecurityAttributes` payload to extract the 16-byte
+    /// symmetric group chain key (`0x1410d2080..0x1410d2227` + `0x1410f2d20`) and stores it in `group_keys`.
+    pub fn decrypt_group_key_114(
+        &mut self,
+        group_id: u64,
+        from_cid: u32,
+        group_ratchet_count: u32,
+        ratchet: &[u8; 56],
+        encrypted_secret: &[u8],
+        message_tag: &[u8; 16],
+    ) -> Result<(), E2eeError> {
+        let msg_key = if let Some(sess) = self.own_device_sessions.get_mut(&from_cid) {
+            sess.decrypt_msg_key(ratchet)?
+        } else if let Some(sess) = self.peer_sessions.get_mut(&from_cid) {
+            sess.decrypt_msg_key(ratchet)?
+        } else {
+            return Err(E2eeError::NoSession(from_cid));
+        };
+        let pt = decrypt_viber_payload(&msg_key, encrypted_secret, message_tag, SYNC_DATA_NONCE)?;
+        if pt.len() < 16 {
+            return Err(E2eeError::InvalidTag);
+        }
+        let mut chain_key = [0u8; 16];
+        chain_key.copy_from_slice(&pt[0..16]);
+        self.group_keys.insert(
+            group_id,
+            GroupKeyState {
+                counter: group_ratchet_count,
+                chain_key,
+            },
+        );
+        Ok(())
+    }
+
     /// Decrypts a `CSyncDataFromMyOtherDeviceMsg (485)` payload using the sender's ratchet session.
     pub fn decrypt_sync_data(
         &mut self,
@@ -738,6 +793,7 @@ mod tests {
             ratchet_num: 1,
             msg_num: 0,
             token: 12345,
+            old_chain_keys: HashMap::new(),
         };
 
         // 1. Phone -> Desktop (ratchet 1, msg 0)
@@ -786,5 +842,78 @@ mod tests {
             .expect("decrypt 312");
         assert_eq!(dec, plain);
         assert_eq!(st.group_keys[&gid].counter, 103);
+    }
+
+    #[test]
+    fn decrypt_group_key_114_and_out_of_order_ratchet_work() {
+        let id_priv = [0x11u8; 32];
+        let id_pub = x25519_pub(&id_priv);
+        let pk1_priv = [0x22u8; 32];
+        let pk2_priv = [0x33u8; 32];
+        let pk1_pub = x25519_pub(&pk1_priv);
+        let pk2_pub = x25519_pub(&pk2_priv);
+        let eph1_priv = [0x44u8; 32];
+        let eph2_priv = [0x55u8; 32];
+        let eph1_pub = x25519_pub(&eph1_priv);
+        let eph2_pub = x25519_pub(&eph2_priv);
+
+        let desktop = RatchetSession::init_from_305(
+            222,
+            1,
+            &id_priv,
+            &id_pub,
+            &pk1_priv,
+            &pk2_priv,
+            &eph1_pub,
+            &eph2_pub,
+        );
+        let dh1 = x25519_dh(&id_priv, &pk1_pub);
+        let dh2 = x25519_dh(&eph1_priv, &id_pub);
+        let dh3 = x25519_dh(&eph1_priv, &pk1_pub);
+        let mut h = Sha256::new();
+        h.update(dh1);
+        h.update(dh2);
+        h.update(dh3);
+        let mut rk = [0u8; 32];
+        rk.copy_from_slice(&h.finalize());
+        let dh_step = x25519_dh(&eph2_priv, &pk2_pub);
+        let tmp = hmac_sha256(&rk, &dh_step);
+        let mut phone = RatchetSession {
+            peer_cid: 111,
+            is_initiator: true,
+            root_key: hmac_sha256(&tmp, b"root"),
+            chain_key: hmac_sha256(&tmp, b"mesg"),
+            prev_chain_key: [0u8; 32],
+            my_ratchet_priv: eph2_priv,
+            peer_ratchet_pub: pk2_pub,
+            ratchet_num: 1,
+            msg_num: 0,
+            token: 1,
+            old_chain_keys: HashMap::new(),
+        };
+
+        let mut st = E2eeState::default();
+        st.own_device_sessions.insert(222, desktop);
+
+        // Phone encrypts OP 114 group key at ratchet 1
+        let msg_key_1 = [0xA1u8; 16];
+        let ratchet_1 = phone.encrypt_msg_key(&msg_key_1);
+        let mut secret_plain = vec![0u8; 52];
+        secret_plain[0..16].copy_from_slice(&[0x7Eu8; 16]);
+        let (enc_secret, tag) = encrypt_viber_payload(&msg_key_1, &secret_plain, SYNC_DATA_NONCE);
+
+        // Advance session to ratchet 2 (desktop -> phone) and ratchet 3 (phone -> desktop)
+        let k2 = [0xB2u8; 16];
+        let r2 = st.own_device_sessions.get_mut(&222).unwrap().encrypt_msg_key(&k2);
+        assert_eq!(phone.decrypt_msg_key(&r2).unwrap(), k2);
+        let k3 = [0xC3u8; 16];
+        let r3 = phone.encrypt_msg_key(&k3);
+        assert_eq!(st.own_device_sessions.get_mut(&222).unwrap().decrypt_msg_key(&r3).unwrap(), k3);
+
+        // Out-of-order OP 114 from ratchet 1 must still decrypt via old_chain_keys!
+        st.decrypt_group_key_114(9999, 222, 4871, &ratchet_1, &enc_secret, &tag)
+            .expect("decrypt out-of-order 114");
+        assert_eq!(st.group_keys[&9999].counter, 4871);
+        assert_eq!(st.group_keys[&9999].chain_key, [0x7Eu8; 16]);
     }
 }

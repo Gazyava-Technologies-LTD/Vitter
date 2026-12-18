@@ -213,8 +213,10 @@ struct SharedState {
     e2ee: E2eeState,
     download_url: String,
     last_sync_request_ts: u64,
+    last_e2ee_sync_ts: u64,
     sync_history_in_flight: bool,
     in_flight_downloads: HashSet<String>,
+    pending_312: Vec<End2EndRecvSecureGroupMsg>,
 }
 
 impl SharedState {
@@ -289,8 +291,10 @@ impl VitterEngine {
             e2ee,
             download_url: String::new(),
             last_sync_request_ts: 0,
+            last_e2ee_sync_ts: 0,
             sync_history_in_flight: false,
             in_flight_downloads: HashSet::new(),
+            pending_312: Vec::new(),
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3248,19 +3252,102 @@ async fn handle_incoming_packet(
             None
         }
 
-        // GroupChanged (114) -> ACK with CGroupChangedAckMsg (115) so SN stops redelivering
+        // GroupChanged (114) -> extract E2EE group chain key from CGroupSecurityAttributes & ACK (115)
         OP_GROUP_CHANGED => {
-            if let Ok(gc) = GroupChangedHeader::decode(body) {
-                let ack_seq = sn.alloc_seq();
-                let _ = sn
-                    .send_packet(
-                        OP_GROUP_CHANGED_ACK,
-                        ack_seq,
-                        0,
-                        &encode_group_changed_ack(gc.group_id, gc.message_token, gc.flags as u16),
-                    )
-                    .await;
+            if let Ok(gc) = GroupChangedMsg::decode(body) {
+                let mut key_status = "none".to_string();
+                let mut should_ack = true;
+                let mut replay_312: Vec<End2EndRecvSecureGroupMsg> = Vec::new();
+                if !gc.encrypted_secret.is_empty() && gc.from_cid > 0 {
+                    if let Ok(mut s) = shared.lock() {
+                        match s.e2ee.decrypt_group_key_114(
+                            gc.group_id,
+                            gc.from_cid,
+                            gc.group_ratchet_count,
+                            &gc.ratchet,
+                            &gc.encrypted_secret,
+                            &gc.message_tag,
+                        ) {
+                            Ok(()) => {
+                                let path = s.e2ee_path.clone();
+                                s.e2ee.save(&path);
+                                key_status = "ok".to_string();
+                                let mut remaining = Vec::new();
+                                for p in s.pending_312.drain(..) {
+                                    if p.group_id == gc.group_id {
+                                        replay_312.push(p);
+                                    } else {
+                                        remaining.push(p);
+                                    }
+                                }
+                                s.pending_312 = remaining;
+                            }
+                            Err(crate::e2ee::E2eeError::NoSession(cid)) => {
+                                key_status = format!("no_session({cid})");
+                                should_ack = false;
+                            }
+                            Err(e) => {
+                                key_status = format!("err({e})");
+                            }
+                        }
+                    }
+                }
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 114: gid={} tok={} flags=0x{:x} from_cid={} cnt={} sec_len={} key={} members={}",
+                        gc.group_id,
+                        gc.message_token,
+                        gc.flags,
+                        gc.from_cid,
+                        gc.group_ratchet_count,
+                        gc.encrypted_secret.len(),
+                        key_status,
+                        gc.members.len()
+                    ),
+                );
+                if should_ack {
+                    let ack_seq = sn.alloc_seq();
+                    let _ = sn
+                        .send_packet(
+                            OP_GROUP_CHANGED_ACK,
+                            ack_seq,
+                            0,
+                            &encode_group_changed_ack(gc.group_id, gc.message_token, 0),
+                        )
+                        .await;
+                }
+                // Replay any pending OP 312 messages for this group now that we have its key!
+                for pmsg in replay_312 {
+                    let dec = shared.lock().ok().and_then(|mut s| {
+                        let res = s.e2ee.decrypt_group_312_payload(
+                            pmsg.group_id,
+                            pmsg.sender_cid,
+                            pmsg.nonce_lo,
+                            pmsg.group_ratchet_counter,
+                            &pmsg.encrypted_data,
+                            &pmsg.data_tag,
+                        );
+                        if res.is_ok() {
+                            let path = s.e2ee_path.clone();
+                            s.e2ee.save(&path);
+                        }
+                        res.ok()
+                    });
+                    if let Some(pt) = dec {
+                        save_decrypted_group_312(shared, sn, &pmsg, &pt).await;
+                    }
+                }
             }
+            None
+        }
+
+        // End2EndInitiateSecondarySyncReply (351)
+        OP_END2END_INITIATE_SECONDARY_SYNC_REPLY => {
+            let mut r = crate::codec::Reader::new(body);
+            let seq = r.read_u32_or_default();
+            let status = r.read_u32_or_default();
+            trace_log(shared, &format!("DECODE 351: seq={seq} status={status}"));
             None
         }
 
@@ -3382,7 +3469,7 @@ async fn handle_incoming_packet(
             None
         }
 
-        // End2EndRecvSecureGroupMsg (312 / 0x138) -> decrypt via group "ratc" chain key or request key
+        // End2EndRecvSecureGroupMsg (312 / 0x138) -> decrypt via group "ratc" chain key or request key via OP 350
         OP_END2END_RECV_SECURE_GROUP_MSG => {
             if let Ok(msg) = End2EndRecvSecureGroupMsg::decode(body) {
                 let decrypted = shared.lock().ok().and_then(|mut s| {
@@ -3402,89 +3489,51 @@ async fn handle_incoming_packet(
                 });
 
                 if let Some(pt) = decrypted {
-                    let ack_seq = sn.alloc_seq();
-                    let _ = sn
-                        .send_packet(
-                            OP_MESSAGE_RECEIVED_ACK,
-                            ack_seq,
-                            0,
-                            &encode_message_received_ack_with_status(msg.message_token, 0),
-                        )
-                        .await;
-                    let inner = SecureGroupInnerPlaintext::decode(&pt);
-                    let chat_id = format!("group:{}", msg.group_id);
-                    let ts = if msg.server_time > 0 {
-                        msg.server_time as i64
-                    } else if inner.time_sent_ms > 0 {
-                        inner.time_sent_ms as i64
-                    } else if msg.time_sent > 0 {
-                        msg.time_sent as i64
-                    } else {
-                        now_unix_millis() as i64
-                    };
-                    if let Ok(mut s) = shared.lock() {
-                        let my_phone = s.status.phone_number.clone();
-                        let my_mid = s.status.member_id.clone();
-                        let existing_chat_type = s.storage.get_chat_type(&chat_id);
-                        let is_my_notes = existing_chat_type == Some(4)
-                            || inner.msg_info.contains("\"checkedToken\"");
-                        let is_self_sender = same_phone_str(&msg.sender_mid, &my_phone)
-                            || (!my_mid.is_empty() && msg.sender_mid == my_mid);
-                        let is_outgoing = is_my_notes || is_self_sender;
-                        let sender_name = if is_outgoing {
-                            "You".to_string()
-                        } else {
-                            s.storage.resolve_display_name(&msg.sender_mid, &msg.client_name)
-                        };
-                        let preview = if !inner.text.is_empty() {
-                            inner.text.clone()
-                        } else {
-                            crate::storage::media_preview_label(msg.media_type).to_string()
-                        };
-                        let _ = s.storage.upsert_message(&MessageRecord {
-                            token: msg.message_token,
-                            seq: msg.message_seq,
-                            chat_id: chat_id.clone(),
-                            sender_id: msg.sender_mid,
-                            sender_name: sender_name.clone(),
-                            body: inner.text,
-                            media_type: msg.media_type,
-                            download_id: msg.download_id,
-                            bucket: msg.bucket_name,
-                            timestamp: ts,
-                            is_outgoing,
-                            status: 2,
-                            msg_info: inner.msg_info,
-                            lat: inner.lat,
-                            lon: inner.lon,
-                            duration: inner.duration,
-                            ..Default::default()
-                        });
-                        if !is_outgoing {
-                            s.push_event(CoreEvent::IncomingMessageNotification {
-                                chat_id: chat_id.clone(),
-                                sender_name,
-                                preview,
-                            });
-                        }
-                        s.push_event(CoreEvent::MessagesUpdated { chat_id });
-                        s.push_event(CoreEvent::ChatsUpdated);
-                    }
-                    trace_log(
-                        shared,
-                        &format!(
-                            "DECODE 312 OK: gid={} tok={} cnt={} pt_len={}",
-                            msg.group_id, msg.message_token, msg.group_ratchet_counter, pt.len()
-                        ),
-                    );
+                    save_decrypted_group_312(shared, sn, &msg, &pt).await;
                 } else {
+                    let should_req_350 = if let Ok(mut s) = shared.lock() {
+                        if !s.pending_312.iter().any(|p| p.message_token == msg.message_token) {
+                            if s.pending_312.len() >= 128 {
+                                s.pending_312.remove(0);
+                            }
+                            s.pending_312.push(msg.clone());
+                        }
+                        let now = now_unix_secs();
+                        if !s.e2ee.own_device_sessions.is_empty()
+                            && now.saturating_sub(s.last_e2ee_sync_ts) >= 60
+                        {
+                            s.last_e2ee_sync_ts = now;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     trace_log(
                         shared,
                         &format!(
-                            "DECODE 312 NO_GROUP_KEY: gid={} tok={} cnt={} cid={}",
-                            msg.group_id, msg.message_token, msg.group_ratchet_counter, msg.sender_cid
+                            "DECODE 312 NO_GROUP_KEY: gid={} tok={} cnt={} cid={} req350={}",
+                            msg.group_id,
+                            msg.message_token,
+                            msg.group_ratchet_counter,
+                            msg.sender_cid,
+                            should_req_350
                         ),
                     );
+                    if should_req_350 {
+                        let seq = sn.alloc_seq();
+                        let ok = sn
+                            .send_packet(
+                                OP_END2END_INITIATE_SECONDARY_SYNC,
+                                seq,
+                                0,
+                                &encode_initiate_secondary_sync(seq),
+                            )
+                            .await
+                            .is_ok();
+                        trace_log(shared, &format!("TX_350_GROUP_KEYS: seq={seq} ok={ok}"));
+                    }
                 }
             }
             None
@@ -3645,8 +3694,9 @@ async fn handle_incoming_packet(
                 match action {
                     "Handshake" => {
                         // Phone echoed back Handshake -> send Action: "Request" (0x1404fc4d0)
-                        // which triggers the "Sync chat history?" approval prompt on the phone!
-                        let (should_send, from_token) = if let Ok(mut s) = shared.lock() {
+                        // Omit FromToken (FromToken is an upper-bound pagination watermark for OLDER
+                        // messages; omitting it exports the latest messages from NOW backwards!).
+                        let should_send = if let Ok(mut s) = shared.lock() {
                             let now = now_unix_secs();
                             if now.saturating_sub(s.last_sync_request_ts) >= 3 {
                                 s.last_sync_request_ts = now;
@@ -3655,20 +3705,20 @@ async fn handle_incoming_packet(
                                     stage: "Approve chat history sync on your phone (open Viber on phone)...".into(),
                                     percent: 35,
                                 });
-                                (true, s.storage.latest_message_token())
+                                true
                             } else {
-                                (false, None)
+                                false
                             }
                         } else {
-                            (false, None)
+                            false
                         };
                         if should_send {
-                            let req_json = sync_history_request_json(active_udid, from_token);
+                            let req_json = sync_history_request_json(active_udid, None);
                             let (req_ok, req_enc) =
                                 send_sync_history_json(shared, sn, active_udid, &req_json).await;
                             trace_log(
                                 shared,
-                                &format!("TX_SYNC_REQUEST_483: ok={req_ok} enc={req_enc} has_from_tok={}", from_token.is_some()),
+                                &format!("TX_SYNC_REQUEST_483: ok={req_ok} enc={req_enc} has_from_tok=false"),
                             );
                         }
                     }
@@ -4350,6 +4400,90 @@ async fn handle_incoming_packet(
 
         _ => None,
     }
+}
+
+async fn save_decrypted_group_312(
+    shared: &Arc<Mutex<SharedState>>,
+    sn: &mut SnConnection,
+    msg: &End2EndRecvSecureGroupMsg,
+    pt: &[u8],
+) {
+    let ack_seq = sn.alloc_seq();
+    let _ = sn
+        .send_packet(
+            OP_MESSAGE_RECEIVED_ACK,
+            ack_seq,
+            0,
+            &encode_message_received_ack_with_status(msg.message_token, 0),
+        )
+        .await;
+    let inner = SecureGroupInnerPlaintext::decode(pt);
+    let chat_id = format!("group:{}", msg.group_id);
+    let ts = if msg.server_time > 0 {
+        msg.server_time as i64
+    } else if inner.time_sent_ms > 0 {
+        inner.time_sent_ms as i64
+    } else if msg.time_sent > 0 {
+        msg.time_sent as i64
+    } else {
+        now_unix_millis() as i64
+    };
+    if let Ok(mut s) = shared.lock() {
+        let my_phone = s.status.phone_number.clone();
+        let my_mid = s.status.member_id.clone();
+        let existing_chat_type = s.storage.get_chat_type(&chat_id);
+        let is_my_notes =
+            existing_chat_type == Some(4) || inner.msg_info.contains("\"checkedToken\"");
+        let is_self_sender = same_phone_str(&msg.sender_mid, &my_phone)
+            || (!my_mid.is_empty() && msg.sender_mid == my_mid);
+        let is_outgoing = is_my_notes || is_self_sender;
+        let sender_name = if is_outgoing {
+            "You".to_string()
+        } else {
+            s.storage
+                .resolve_display_name(&msg.sender_mid, &msg.client_name)
+        };
+        let preview = if !inner.text.is_empty() {
+            inner.text.clone()
+        } else {
+            crate::storage::media_preview_label(msg.media_type).to_string()
+        };
+        let _ = s.storage.upsert_message(&MessageRecord {
+            token: msg.message_token,
+            seq: msg.message_seq,
+            chat_id: chat_id.clone(),
+            sender_id: msg.sender_mid.clone(),
+            sender_name: sender_name.clone(),
+            body: inner.text,
+            media_type: msg.media_type,
+            download_id: msg.download_id.clone(),
+            bucket: msg.bucket_name.clone(),
+            timestamp: ts,
+            is_outgoing,
+            status: 2,
+            msg_info: inner.msg_info,
+            lat: inner.lat,
+            lon: inner.lon,
+            duration: inner.duration,
+            ..Default::default()
+        });
+        if !is_outgoing {
+            s.push_event(CoreEvent::IncomingMessageNotification {
+                chat_id: chat_id.clone(),
+                sender_name,
+                preview,
+            });
+        }
+        s.push_event(CoreEvent::MessagesUpdated { chat_id });
+        s.push_event(CoreEvent::ChatsUpdated);
+    }
+    trace_log(
+        shared,
+        &format!(
+            "DECODE 312 OK: gid={} tok={} cnt={} pt_len={}",
+            msg.group_id, msg.message_token, msg.group_ratchet_counter, pt.len()
+        ),
+    );
 }
 
 fn resolve_outgoing_peer(shared: &Arc<Mutex<SharedState>>, chat_id: &str) -> String {

@@ -1264,6 +1264,130 @@ pub fn encode_end2end_start_session_ack(token: u64, status: u32) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Full `CGroupChangedMsg` (opcode 114, binary deserializer `0x1413655b0..0x141367990`),
+/// including `CGroupSecurityAttributes` (`0x1413670f0`) and `FromCID` (`0x141366720`).
+#[derive(Debug, Clone)]
+pub struct GroupChangedMsg {
+    pub group_id: u64,
+    pub message_token: u64,
+    pub time_changed: u64,
+    pub flags: u32,
+    pub origin_phone_number: String,
+    pub client_name: String,
+    pub group_name: String,
+    pub group_old_name: String,
+    pub members: Vec<(String, String, String, u32)>,
+    pub seq_in_pg: u32,
+    pub group_type_flags: u32,
+    pub group_ratchet_count: u32,
+    pub ratchet: [u8; 56],
+    pub encrypted_secret: Vec<u8>,
+    pub message_tag: [u8; 16],
+    pub from_cid: u32,
+}
+
+impl GroupChangedMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64()?;
+        let message_token = r.read_u64()?;
+        let time_changed = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
+        let origin_phone_number = r.read_string_or_default();
+        let _message_type = r.read_u32_or_default(); // 0x141367868 (+0x58)
+        let client_name = r.read_string_or_default();
+        let group_name = r.read_string_or_default();
+        let group_old_name = if !r.is_eof() {
+            r.read_string_or_default()
+        } else {
+            String::new()
+        };
+        // CGroupAttributesChanged (0x141362ff0 at +0xc0):
+        // 5 strings + Tags(u16 count * String) + Location(8B) + Country(String) + Revision(u32) + Flags(u32) + u16
+        if !r.is_eof() {
+            let _attr_name = r.read_string_or_default();
+            let _attr_uri = r.read_string_or_default();
+            let _attr_icon = r.read_string_or_default();
+            let _attr_bg = r.read_string_or_default();
+            let _attr_tagline = r.read_string_or_default();
+            let tag_count = r.read_u16_or_default() as usize;
+            for _ in 0..tag_count.min(256) {
+                if r.is_eof() {
+                    break;
+                }
+                let _ = r.read_string_or_default();
+            }
+            let _loc_lon = r.read_i32_or_default();
+            let _loc_lat = r.read_i32_or_default();
+            let _country = r.read_string_or_default();
+            let _rev = r.read_u32_or_default();
+            let _aflags = r.read_u32_or_default();
+            let _agtype = r.read_u16_or_default();
+        }
+        // Members (0x14021ca70 at +0x1b0): u16 count * (String, String, String, u32)
+        let mut members = Vec::new();
+        if !r.is_eof() {
+            let mcount = r.read_u16_or_default() as usize;
+            for _ in 0..mcount.min(4096) {
+                if r.is_eof() {
+                    break;
+                }
+                let s1 = r.read_string_or_default();
+                let s2 = r.read_string_or_default();
+                let s3 = r.read_string_or_default();
+                let role = r.read_u32_or_default();
+                members.push((s1, s2, s3, role));
+            }
+        }
+        let seq_in_pg = if !r.is_eof() { r.read_u32_or_default() } else { 0 };
+        let _group_type = if !r.is_eof() { r.read_u8_or_default() } else { 0 }; // 0x141367369 (+0x1cc)
+        let group_type_flags = if !r.is_eof() { r.read_u32_or_default() } else { 0 }; // 0x141366f23 (+0x1d0)
+        // CGroupSecurityAttributes (0x1413670f0 at +0x1d8) + FromCID (0x141366791 at +0x240)
+        let mut group_ratchet_count = 0u32;
+        let mut ratchet = [0u8; 56];
+        let mut encrypted_secret = Vec::new();
+        let mut message_tag = [0u8; 16];
+        let mut from_cid = 0u32;
+        if r.remaining() >= 4 + 56 + 4 + 16 {
+            group_ratchet_count = r.read_u32_or_default();
+            if let Ok(rt) = r.read_fixed::<56>() {
+                ratchet = rt;
+            }
+            let sec_len = r.read_u32_or_default() as usize;
+            if sec_len > 0 && sec_len <= 0x100000 && sec_len <= r.remaining() {
+                if let Ok(raw) = r.read_exact(sec_len) {
+                    encrypted_secret = raw.to_vec();
+                }
+            }
+            if let Ok(tag) = r.read_fixed::<16>() {
+                message_tag = tag;
+            }
+            if !r.is_eof() {
+                from_cid = r.read_u32_or_default();
+            }
+        }
+        Ok(Self {
+            group_id,
+            message_token,
+            time_changed,
+            flags,
+            origin_phone_number,
+            client_name,
+            group_name,
+            group_old_name,
+            members,
+            seq_in_pg,
+            group_type_flags,
+            group_ratchet_count,
+            ratchet,
+            encrypted_secret,
+            message_tag,
+            from_cid,
+        })
+    }
+}
+
 /// Leading header of `CGroupChangedMsg` (opcode 114, `0x141316c00`):
 /// `ToUDID(20B) + GroupID(u64) + MessageToken(u64) + TimeChanged(u64) + Flags(u32)`.
 #[derive(Debug, Clone)]

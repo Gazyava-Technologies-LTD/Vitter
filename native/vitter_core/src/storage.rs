@@ -316,6 +316,14 @@ impl Storage {
             );
             let _ = self.set_meta("notes_outgoing_fix_v1", "1");
         }
+        // 4. Unpin My Notes once so newer active chats naturally appear above it (matching Rakuten Viber).
+        if self.get_meta("unpin_my_notes_v1").as_deref() != Some("1") {
+            let _ = self.conn.execute(
+                "UPDATE chats SET is_pinned = 0 WHERE chat_type = 4",
+                [],
+            );
+            let _ = self.set_meta("unpin_my_notes_v1", "1");
+        }
         Ok(())
     }
 
