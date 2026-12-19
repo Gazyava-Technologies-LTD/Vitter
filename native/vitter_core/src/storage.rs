@@ -267,6 +267,15 @@ impl Storage {
             "UPDATE messages SET status = -1 WHERE status = 0 AND is_outgoing = 1",
             [],
         );
+        // Normalize any microsecond timestamps (e.g. ms * 1000) back to Unix milliseconds.
+        let _ = storage.conn.execute(
+            "UPDATE messages SET timestamp = timestamp / 1000 WHERE timestamp >= 10000000000000",
+            [],
+        );
+        let _ = storage.conn.execute(
+            "UPDATE chats SET last_message_time = last_message_time / 1000 WHERE last_message_time >= 10000000000000",
+            [],
+        );
         Ok(storage)
     }
 
@@ -555,6 +564,7 @@ impl Storage {
             ON CONFLICT(id) DO UPDATE SET
                 name = CASE
                     WHEN excluded.name != ''
+                     AND excluded.name != 'You'
                      AND NOT (
                          chats.name != ''
                          AND chats.name NOT LIKE 'Group #%'
@@ -746,6 +756,85 @@ impl Storage {
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn resolve_mid_by_phone(&self, phone: &str) -> Option<String> {
+        let clean = phone.trim_start_matches('+');
+        if clean.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT member_id FROM contacts WHERE (phone_number = ?1 OR id = ?1 OR LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2) AND member_id != '' LIMIT 1",
+                params![phone, clean],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Resolves the canonical 1:1 `chat_id` for an incoming/outgoing peer message, preferring any
+    /// already-existing chat row (which may be keyed by either `peer:<emid>` or `peer:+<phone>`).
+    pub fn resolve_peer_chat_id(&self, phone_or_id: &str, emid: &str) -> String {
+        let mut keys: Vec<String> = Vec::new();
+        let mut push_key = |v: &str| {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        };
+
+        push_key(phone_or_id);
+        let stripped = phone_or_id.trim().trim_start_matches('+');
+        if !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_digit()) {
+            push_key(&format!("+{stripped}"));
+            push_key(stripped);
+        }
+        push_key(emid);
+
+        if !emid.is_empty() {
+            if let Some(p) = self.resolve_phone_by_mid(emid) {
+                push_key(&p);
+                let ps = p.trim_start_matches('+');
+                if !ps.is_empty() {
+                    push_key(&format!("+{ps}"));
+                    push_key(ps);
+                }
+            }
+        }
+        if !phone_or_id.is_empty() {
+            if let Some(m) = self.resolve_mid_by_phone(phone_or_id) {
+                push_key(&m);
+            }
+            if phone_or_id.ends_with('=') {
+                if let Some(p) = self.resolve_phone_by_mid(phone_or_id) {
+                    push_key(&p);
+                }
+            }
+        }
+
+        for k in &keys {
+            let cid = format!("peer:{k}");
+            if let Ok(Some(found)) = self
+                .conn
+                .query_row(
+                    "SELECT id FROM chats WHERE is_group = 0 AND (id = ?1 OR peer_number = ?2) LIMIT 1",
+                    params![cid, k],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                return found;
+            }
+        }
+
+        let primary = if !phone_or_id.trim().is_empty() {
+            phone_or_id.trim()
+        } else {
+            emid.trim()
+        };
+        format!("peer:{primary}")
     }
 
     pub fn update_message_token_by_seq(&self, seq: u32, real_token: u64) -> Result<(), StorageError> {

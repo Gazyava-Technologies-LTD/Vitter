@@ -582,6 +582,43 @@ impl E2eeState {
         Ok(())
     }
 
+    /// Decrypts a peer or own-device `CEnd2EndRecvSecureMsg (306)` payload and optional thumbnail
+    /// atomically (ratchet state is only committed if payload MAC verification succeeds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_peer_306(
+        &mut self,
+        from_cid: u32,
+        is_own_device: bool,
+        ratchet: &[u8; 56],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+        enc_thumb: &[u8],
+        thumb_tag: &[u8; 16],
+    ) -> Result<(Vec<u8>, Vec<u8>), E2eeError> {
+        let sess = if is_own_device {
+            self.own_device_sessions
+                .get_mut(&from_cid)
+                .or_else(|| self.peer_sessions.get_mut(&from_cid))
+        } else {
+            self.peer_sessions
+                .get_mut(&from_cid)
+                .or_else(|| self.own_device_sessions.get_mut(&from_cid))
+        }
+        .ok_or(E2eeError::NoSession(from_cid))?;
+
+        let mut probe = sess.clone();
+        let msg_key = probe.decrypt_msg_key(ratchet)?;
+        let pt = decrypt_viber_payload(&msg_key, ciphertext, tag, SYNC_DATA_NONCE)?;
+        let thumb = if !enc_thumb.is_empty() {
+            decrypt_viber_payload(&msg_key, enc_thumb, thumb_tag, SYNC_DATA_NONCE)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        *sess = probe;
+        Ok((pt, thumb))
+    }
+
     /// Decrypts a peer or own-device `CEnd2EndRecvSecureMsg` payload using `Ratchet` + `nonce`.
     pub fn decrypt_peer_secure_payload(
         &mut self,
@@ -596,12 +633,17 @@ impl E2eeState {
             .get_mut(&from_cid)
             .or_else(|| self.own_device_sessions.get_mut(&from_cid))
             .ok_or(E2eeError::NoSession(from_cid))?;
-        let msg_key = sess.decrypt_msg_key(ratchet)?;
-        decrypt_viber_payload(&msg_key, ciphertext, tag, nonce)
+        let mut probe = sess.clone();
+        let msg_key = probe.decrypt_msg_key(ratchet)?;
+        let pt = decrypt_viber_payload(&msg_key, ciphertext, tag, nonce)?;
+        *sess = probe;
+        Ok(pt)
     }
 
-    /// Decrypts an `OP 312` (`CEnd2EndRecvSecureGroupMsg`) payload using the group's `"ratc"` chain key.
-    pub fn decrypt_group_312_payload(
+    /// Decrypts an `OP 312` (`CEnd2EndRecvSecureGroupMsg`) payload and optional thumbnail
+    /// using the group's `"ratc"` chain key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_group_312_with_thumb(
         &mut self,
         group_id: u64,
         sender_cid: u32,
@@ -609,7 +651,9 @@ impl E2eeState {
         target_counter: u32,
         ciphertext: &[u8],
         tag: &[u8; 16],
-    ) -> Result<Vec<u8>, E2eeError> {
+        enc_thumb: &[u8],
+        thumb_tag: &[u8; 16],
+    ) -> Result<(Vec<u8>, Vec<u8>), E2eeError> {
         let gk = self
             .group_keys
             .get_mut(&group_id)
@@ -623,7 +667,35 @@ impl E2eeState {
             })?;
         let nonce = ((sender_cid as u64) << 32) | (nonce_lo as u64);
         let pt = decrypt_viber_payload(&msg_key, ciphertext, tag, nonce)?;
+        let thumb = if !enc_thumb.is_empty() {
+            decrypt_viber_payload(&msg_key, enc_thumb, thumb_tag, nonce).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         *gk = probe;
+        Ok((pt, thumb))
+    }
+
+    /// Decrypts an `OP 312` (`CEnd2EndRecvSecureGroupMsg`) payload using the group's `"ratc"` chain key.
+    pub fn decrypt_group_312_payload(
+        &mut self,
+        group_id: u64,
+        sender_cid: u32,
+        nonce_lo: u32,
+        target_counter: u32,
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<Vec<u8>, E2eeError> {
+        let (pt, _) = self.decrypt_group_312_with_thumb(
+            group_id,
+            sender_cid,
+            nonce_lo,
+            target_counter,
+            ciphertext,
+            tag,
+            &[],
+            &[0u8; 16],
+        )?;
         Ok(pt)
     }
 

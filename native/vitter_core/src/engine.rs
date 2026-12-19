@@ -4,7 +4,7 @@
 //! Handles SN handshake, QR secondary activation, KeepAlive, contacts/groups recovery,
 //! participant resolution, real-time messaging, typing indicators, and media downloads.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -217,6 +217,8 @@ struct SharedState {
     last_e2ee_sync_ts: u64,
     sync_history_in_flight: bool,
     in_flight_downloads: HashSet<String>,
+    pending_306: Vec<End2EndRecvSecureMsg>,
+    failed_306_counts: HashMap<u64, u8>,
     pending_312: Vec<End2EndRecvSecureGroupMsg>,
 }
 
@@ -296,6 +298,8 @@ impl VitterEngine {
             last_e2ee_sync_ts: 0,
             sync_history_in_flight: false,
             in_flight_downloads: HashSet::new(),
+            pending_306: Vec::new(),
+            failed_306_counts: HashMap::new(),
             pending_312: Vec::new(),
         }));
 
@@ -2592,7 +2596,6 @@ async fn handle_incoming_packet(
                     )
                     .await;
 
-                let chat_id = format!("peer:{}", msg.origin_phone_number);
                 let ts = if msg.server_time > 0 {
                     msg.server_time as i64
                 } else if msg.time_sent > 0 {
@@ -2602,6 +2605,9 @@ async fn handle_incoming_packet(
                 };
 
                 if let Ok(mut s) = shared.lock() {
+                    let chat_id = s
+                        .storage
+                        .resolve_peer_chat_id(&msg.origin_phone_number, &msg.peer_emid);
                     let my_phone = s.status.phone_number.clone();
                     let my_mid = s.status.member_id.clone();
                     let is_outgoing = same_phone_str(&msg.origin_phone_number, &my_phone)
@@ -2616,11 +2622,13 @@ async fn handle_incoming_packet(
                             ..Default::default()
                         });
                     }
+                    let peer_name = s
+                        .storage
+                        .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
                     let display_name = if is_outgoing {
                         "You".to_string()
                     } else {
-                        s.storage
-                            .resolve_display_name(&msg.origin_phone_number, &msg.client_name)
+                        peer_name.clone()
                     };
                     let mut thumb_path = String::new();
                     if !msg.thumbnail.is_empty() {
@@ -2635,7 +2643,11 @@ async fn handle_incoming_packet(
                         is_group: false,
                         group_id: 0,
                         peer_number: msg.origin_phone_number.clone(),
-                        name: display_name.clone(),
+                        name: if is_outgoing {
+                            String::new()
+                        } else {
+                            peer_name
+                        },
                         last_message_time: ts,
                         member_count: 2,
                         chat_type: 0,
@@ -2839,8 +2851,8 @@ async fn handle_incoming_packet(
                     .send_packet(OP_CONVERSATION_SYNCHED_ACK, ack_seq, 0, &ack.into_bytes())
                     .await;
                 if !cs.peer_number.is_empty() {
-                    let chat_id = format!("peer:{}", cs.peer_number);
                     if let Ok(mut s) = shared.lock() {
+                        let chat_id = s.storage.resolve_peer_chat_id(&cs.peer_number, "");
                         let _ = s
                             .storage
                             .mark_chat_messages_seen(&chat_id, cs.last_message_token);
@@ -3322,13 +3334,15 @@ async fn handle_incoming_packet(
                 // Replay any pending OP 312 messages for this group now that we have its key!
                 for pmsg in replay_312 {
                     let dec = shared.lock().ok().and_then(|mut s| {
-                        let res = s.e2ee.decrypt_group_312_payload(
+                        let res = s.e2ee.decrypt_group_312_with_thumb(
                             pmsg.group_id,
                             pmsg.sender_cid,
                             pmsg.nonce_lo,
                             pmsg.group_ratchet_counter,
                             &pmsg.encrypted_data,
                             &pmsg.data_tag,
+                            &pmsg.encrypted_thumb,
+                            &pmsg.thumb_tag,
                         );
                         if res.is_ok() {
                             let path = s.e2ee_path.clone();
@@ -3336,8 +3350,8 @@ async fn handle_incoming_packet(
                         }
                         res.ok()
                     });
-                    if let Some(pt) = dec {
-                        save_decrypted_group_312(shared, sn, &pmsg, &pt).await;
+                    if let Some((pt, thumb)) = dec {
+                        save_decrypted_group_312(shared, sn, &pmsg, &pt, &thumb).await;
                     }
                 }
             }
@@ -3452,6 +3466,81 @@ async fn handle_incoming_packet(
                         msg.sender_cid, is_own_device, status, ack_ok
                     ),
                 );
+                if status == 0 {
+                    // Replay any buffered OP 306 messages from this sender_cid now that session is ready!
+                    let replay_306: Vec<End2EndRecvSecureMsg> = shared
+                        .lock()
+                        .ok()
+                        .map(|mut s| {
+                            let mut matched = Vec::new();
+                            let mut rest = Vec::new();
+                            for p in s.pending_306.drain(..) {
+                                if p.sender_cid == msg.sender_cid {
+                                    matched.push(p);
+                                } else {
+                                    rest.push(p);
+                                }
+                            }
+                            s.pending_306 = rest;
+                            matched
+                        })
+                        .unwrap_or_default();
+                    for pmsg in replay_306 {
+                        let is_own_echo = (pmsg.flags & 0x10) != 0;
+                        let dec = shared.lock().ok().and_then(|mut s| {
+                            let res = s.e2ee.decrypt_peer_306(
+                                pmsg.sender_cid,
+                                is_own_echo,
+                                &pmsg.ratchet,
+                                &pmsg.encrypted_data,
+                                &pmsg.data_tag,
+                                &pmsg.encrypted_thumb,
+                                &pmsg.thumb_tag,
+                            );
+                            if res.is_ok() {
+                                s.failed_306_counts.remove(&pmsg.message_token);
+                                let path = s.e2ee_path.clone();
+                                s.e2ee.save(&path);
+                            }
+                            res.ok()
+                        });
+                        if let Some((pt, thumb)) = dec {
+                            save_decrypted_peer_306(shared, sn, &pmsg, &pt, &thumb).await;
+                        }
+                    }
+
+                    // Replenish prekeys if running low so peers can always initiate new E2EE sessions.
+                    let topup_prekeys: Vec<[u8; 64]> = shared
+                        .lock()
+                        .ok()
+                        .map(|mut s| {
+                            if s.e2ee.account_id_priv().is_some() && s.e2ee.prekeys.len() < 15 {
+                                let pks = s.e2ee.generate_prekeys(30);
+                                let path = s.e2ee_path.clone();
+                                s.e2ee.save(&path);
+                                pks
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .unwrap_or_default();
+                    if !topup_prekeys.is_empty() {
+                        let pk_seq = sn.alloc_seq();
+                        let pk_ok = sn
+                            .send_packet(
+                                OP_SHARE_PREKEYS,
+                                pk_seq,
+                                0,
+                                &encode_share_prekeys(0, &topup_prekeys),
+                            )
+                            .await
+                            .is_ok();
+                        trace_log(
+                            shared,
+                            &format!("TX_301_TOPUP: count={} ok={pk_ok}", topup_prekeys.len()),
+                        );
+                    }
+                }
                 if status == 0 && is_own_device {
                     let should_auto_sync = shared
                         .lock()
@@ -3471,17 +3560,135 @@ async fn handle_incoming_packet(
             None
         }
 
+        // End2EndRecvSecureMsg (306 / 0x132) -> 1:1 E2EE incoming message (peer or own-device echo)
+        OP_END2END_RECV_SECURE_MSG => {
+            match End2EndRecvSecureMsg::decode(body) {
+                Ok(msg) => {
+                    let is_own_echo = (msg.flags & 0x10) != 0;
+                    let dec_res = shared.lock().ok().map(|mut s| {
+                        let res = s.e2ee.decrypt_peer_306(
+                            msg.sender_cid,
+                            is_own_echo,
+                            &msg.ratchet,
+                            &msg.encrypted_data,
+                            &msg.data_tag,
+                            &msg.encrypted_thumb,
+                            &msg.thumb_tag,
+                        );
+                        if res.is_ok() {
+                            s.failed_306_counts.remove(&msg.message_token);
+                            let path = s.e2ee_path.clone();
+                            s.e2ee.save(&path);
+                        }
+                        res
+                    });
+
+                    match dec_res {
+                        Some(Ok((pt, thumb))) => {
+                            save_decrypted_peer_306(shared, sn, &msg, &pt, &thumb).await;
+                        }
+                        Some(Err(e)) => {
+                            let (fail_count, should_req_350) = if let Ok(mut s) = shared.lock() {
+                                if !s
+                                    .pending_306
+                                    .iter()
+                                    .any(|p| p.message_token == msg.message_token)
+                                {
+                                    if s.pending_306.len() >= 64 {
+                                        s.pending_306.remove(0);
+                                    }
+                                    s.pending_306.push(msg.clone());
+                                }
+                                let cnt = s.failed_306_counts.entry(msg.message_token).or_insert(0);
+                                *cnt = cnt.saturating_add(1);
+                                let c = *cnt;
+                                let now = now_unix_secs();
+                                let req350 = is_own_echo
+                                    && now.saturating_sub(s.last_e2ee_sync_ts) >= 60;
+                                if req350 {
+                                    s.last_e2ee_sync_ts = now;
+                                }
+                                (c, req350)
+                            } else {
+                                (1, false)
+                            };
+                            trace_log(
+                                shared,
+                                &format!(
+                                    "DECODE 306 ERR: cid={} tok={} flags=0x{:x} mt={} cnt={fail_count} err={e}",
+                                    msg.sender_cid, msg.message_token, msg.flags, msg.media_type
+                                ),
+                            );
+                            if should_req_350 {
+                                let seq = sn.alloc_seq();
+                                let ok = sn
+                                    .send_packet(
+                                        OP_END2END_INITIATE_SECONDARY_SYNC,
+                                        seq,
+                                        0,
+                                        &encode_initiate_secondary_sync(seq),
+                                    )
+                                    .await
+                                    .is_ok();
+                                trace_log(shared, &format!("TX_350_FOR_306: seq={seq} ok={ok}"));
+                            }
+                            // After repeated failure (no OP 305 arrived in the same batch), send
+                            // Viber's E2EE decryption error ACK (`0x14111a688`) so the sender
+                            // re-establishes a session (`OP 305`) and resends the message.
+                            if fail_count >= 2 {
+                                let err_code: u16 =
+                                    6u16 | (((msg.flags as u16) & 0xFFF0) << 11);
+                                let detail = if is_own_echo {
+                                    "missing"
+                                } else {
+                                    "invalidSessionPeer"
+                                };
+                                let ack_seq = sn.alloc_seq();
+                                let ack_ok = sn
+                                    .send_packet(
+                                        OP_MESSAGE_RECEIVED_ACK,
+                                        ack_seq,
+                                        0,
+                                        &encode_message_received_ack_with_detail(
+                                            msg.message_token,
+                                            err_code,
+                                            detail,
+                                        ),
+                                    )
+                                    .await
+                                    .is_ok();
+                                trace_log(
+                                    shared,
+                                    &format!(
+                                        "TX_76_ERR_306: tok={} err_code=0x{:x} ok={ack_ok}",
+                                        msg.message_token, err_code
+                                    ),
+                                );
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Err(e) => {
+                    trace_log(shared, &format!("DECODE 306 PARSE_ERR: len={} err={e}", body.len()));
+                }
+            }
+            None
+        }
+
         // End2EndRecvSecureGroupMsg (312 / 0x138) -> decrypt via group "ratc" chain key or request key via OP 350
         OP_END2END_RECV_SECURE_GROUP_MSG => {
             if let Ok(msg) = End2EndRecvSecureGroupMsg::decode(body) {
                 let decrypted = shared.lock().ok().and_then(|mut s| {
-                    let res = s.e2ee.decrypt_group_312_payload(
+                    let res = s.e2ee.decrypt_group_312_with_thumb(
                         msg.group_id,
                         msg.sender_cid,
                         msg.nonce_lo,
                         msg.group_ratchet_counter,
                         &msg.encrypted_data,
                         &msg.data_tag,
+                        &msg.encrypted_thumb,
+                        &msg.thumb_tag,
                     );
                     if res.is_ok() {
                         let path = s.e2ee_path.clone();
@@ -3490,8 +3697,8 @@ async fn handle_incoming_packet(
                     res.ok()
                 });
 
-                if let Some(pt) = decrypted {
-                    save_decrypted_group_312(shared, sn, &msg, &pt).await;
+                if let Some((pt, thumb)) = decrypted {
+                    save_decrypted_group_312(shared, sn, &msg, &pt, &thumb).await;
                 } else {
                     let should_req_350 = if let Ok(mut s) = shared.lock() {
                         if !s.pending_312.iter().any(|p| p.message_token == msg.message_token) {
@@ -4461,11 +4668,12 @@ async fn handle_incoming_packet(
     }
 }
 
-async fn save_decrypted_group_312(
+async fn save_decrypted_peer_306(
     shared: &Arc<Mutex<SharedState>>,
     sn: &mut SnConnection,
-    msg: &End2EndRecvSecureGroupMsg,
+    msg: &End2EndRecvSecureMsg,
     pt: &[u8],
+    thumb: &[u8],
 ) {
     let ack_seq = sn.alloc_seq();
     let _ = sn
@@ -4473,35 +4681,70 @@ async fn save_decrypted_group_312(
             OP_MESSAGE_RECEIVED_ACK,
             ack_seq,
             0,
-            &encode_message_received_ack_with_status(msg.message_token, 0),
+            &encode_message_received_ack(msg.message_token),
         )
         .await;
     let inner = SecureGroupInnerPlaintext::decode(pt);
-    let chat_id = format!("group:{}", msg.group_id);
-    let ts = if msg.server_time > 0 {
-        msg.server_time as i64
-    } else if inner.time_sent_ms > 0 {
+    let enc_params_hex = inner.enc_params_hex();
+    let is_own_echo = (msg.flags & 0x10) != 0;
+    let ts = if inner.time_sent_ms > 0 {
         inner.time_sent_ms as i64
-    } else if msg.time_sent > 0 {
-        msg.time_sent as i64
+    } else if msg.server_time > 0 {
+        msg.server_time as i64
     } else {
         now_unix_millis() as i64
     };
+
     if let Ok(mut s) = shared.lock() {
         let my_phone = s.status.phone_number.clone();
         let my_mid = s.status.member_id.clone();
-        let existing_chat_type = s.storage.get_chat_type(&chat_id);
-        let is_my_notes =
-            existing_chat_type == Some(4) || inner.msg_info.contains("\"checkedToken\"");
-        let is_self_sender = same_phone_str(&msg.sender_mid, &my_phone)
-            || (!my_mid.is_empty() && msg.sender_mid == my_mid);
-        let is_outgoing = is_my_notes || is_self_sender;
+        let is_outgoing = is_own_echo
+            || same_phone_str(&msg.origin_phone_number, &my_phone)
+            || (!my_mid.is_empty()
+                && (msg.origin_phone_number == my_mid || msg.peer_emid == my_mid));
+        let chat_id = s
+            .storage
+            .resolve_peer_chat_id(&msg.origin_phone_number, &msg.peer_emid);
+        if !is_outgoing && !msg.client_name.is_empty() {
+            let _ = s.storage.upsert_contact(&ContactRecord {
+                id: msg.origin_phone_number.clone(),
+                phone_number: msg.origin_phone_number.clone(),
+                member_id: msg.peer_emid.clone(),
+                name: msg.client_name.clone(),
+                ..Default::default()
+            });
+        }
+        let peer_name = s
+            .storage
+            .resolve_display_name(&msg.origin_phone_number, &msg.client_name);
         let sender_name = if is_outgoing {
             "You".to_string()
         } else {
-            s.storage
-                .resolve_display_name(&msg.sender_mid, &msg.client_name)
+            peer_name.clone()
         };
+        let mut thumb_path = String::new();
+        if !thumb.is_empty() {
+            let _ = std::fs::create_dir_all(&s.media_dir);
+            let tp = s.media_dir.join(format!("thumb_{}.jpg", msg.message_token));
+            if std::fs::write(&tp, thumb).is_ok() {
+                thumb_path = tp.to_string_lossy().into_owned();
+            }
+        }
+        let _ = s.storage.upsert_chat(&ChatRecord {
+            id: chat_id.clone(),
+            is_group: false,
+            group_id: 0,
+            peer_number: if !msg.origin_phone_number.is_empty() {
+                msg.origin_phone_number.clone()
+            } else {
+                msg.peer_emid.clone()
+            },
+            name: if is_outgoing { String::new() } else { peer_name },
+            last_message_time: ts,
+            member_count: 2,
+            chat_type: 0,
+            ..Default::default()
+        });
         let preview = if !inner.text.is_empty() {
             inner.text.clone()
         } else {
@@ -4511,7 +4754,11 @@ async fn save_decrypted_group_312(
             token: msg.message_token,
             seq: msg.message_seq,
             chat_id: chat_id.clone(),
-            sender_id: msg.sender_mid.clone(),
+            sender_id: if is_outgoing {
+                my_phone
+            } else {
+                msg.origin_phone_number.clone()
+            },
             sender_name: sender_name.clone(),
             body: inner.text,
             media_type: msg.media_type,
@@ -4520,6 +4767,8 @@ async fn save_decrypted_group_312(
             timestamp: ts,
             is_outgoing,
             status: 2,
+            thumb_path,
+            enc_params_hex: enc_params_hex.clone(),
             msg_info: inner.msg_info,
             lat: inner.lat,
             lon: inner.lon,
@@ -4539,8 +4788,116 @@ async fn save_decrypted_group_312(
     trace_log(
         shared,
         &format!(
-            "DECODE 312 OK: gid={} tok={} cnt={} pt_len={}",
-            msg.group_id, msg.message_token, msg.group_ratchet_counter, pt.len()
+            "DECODE 306 OK: cid={} tok={} mt={} pt_len={} thumb_len={} has_dl={} has_enc={} own_echo={}",
+            msg.sender_cid,
+            msg.message_token,
+            msg.media_type,
+            pt.len(),
+            thumb.len(),
+            !msg.download_id.is_empty(),
+            !enc_params_hex.is_empty(),
+            is_own_echo,
+        ),
+    );
+}
+
+async fn save_decrypted_group_312(
+    shared: &Arc<Mutex<SharedState>>,
+    sn: &mut SnConnection,
+    msg: &End2EndRecvSecureGroupMsg,
+    pt: &[u8],
+    thumb: &[u8],
+) {
+    let ack_seq = sn.alloc_seq();
+    let _ = sn
+        .send_packet(
+            OP_MESSAGE_RECEIVED_ACK,
+            ack_seq,
+            0,
+            &encode_message_received_ack_with_status(msg.message_token, 0),
+        )
+        .await;
+    let inner = SecureGroupInnerPlaintext::decode(pt);
+    let enc_params_hex = inner.enc_params_hex();
+    let chat_id = format!("group:{}", msg.group_id);
+    let ts = if inner.time_sent_ms > 0 {
+        inner.time_sent_ms as i64
+    } else if msg.time_sent > 0 {
+        msg.time_sent as i64
+    } else if msg.server_time > 0 {
+        msg.server_time as i64
+    } else {
+        now_unix_millis() as i64
+    };
+    if let Ok(mut s) = shared.lock() {
+        let my_phone = s.status.phone_number.clone();
+        let my_mid = s.status.member_id.clone();
+        let existing_chat_type = s.storage.get_chat_type(&chat_id);
+        let is_my_notes =
+            existing_chat_type == Some(4) || inner.msg_info.contains("\"checkedToken\"");
+        let is_self_sender = same_phone_str(&msg.sender_mid, &my_phone)
+            || (!my_mid.is_empty() && msg.sender_mid == my_mid);
+        let is_outgoing = is_my_notes || is_self_sender;
+        let sender_name = if is_outgoing {
+            "You".to_string()
+        } else {
+            s.storage
+                .resolve_display_name(&msg.sender_mid, &msg.client_name)
+        };
+        let mut thumb_path = String::new();
+        if !thumb.is_empty() {
+            let _ = std::fs::create_dir_all(&s.media_dir);
+            let tp = s.media_dir.join(format!("thumb_{}.jpg", msg.message_token));
+            if std::fs::write(&tp, thumb).is_ok() {
+                thumb_path = tp.to_string_lossy().into_owned();
+            }
+        }
+        let preview = if !inner.text.is_empty() {
+            inner.text.clone()
+        } else {
+            crate::storage::media_preview_label(msg.media_type).to_string()
+        };
+        let _ = s.storage.upsert_message(&MessageRecord {
+            token: msg.message_token,
+            seq: msg.message_seq,
+            chat_id: chat_id.clone(),
+            sender_id: msg.sender_mid.clone(),
+            sender_name: sender_name.clone(),
+            body: inner.text,
+            media_type: msg.media_type,
+            download_id: msg.download_id.clone(),
+            bucket: msg.bucket_name.clone(),
+            timestamp: ts,
+            is_outgoing,
+            status: 2,
+            thumb_path,
+            enc_params_hex: enc_params_hex.clone(),
+            msg_info: inner.msg_info,
+            lat: inner.lat,
+            lon: inner.lon,
+            duration: inner.duration,
+            ..Default::default()
+        });
+        if !is_outgoing {
+            s.push_event(CoreEvent::IncomingMessageNotification {
+                chat_id: chat_id.clone(),
+                sender_name,
+                preview,
+            });
+        }
+        s.push_event(CoreEvent::MessagesUpdated { chat_id });
+        s.push_event(CoreEvent::ChatsUpdated);
+    }
+    trace_log(
+        shared,
+        &format!(
+            "DECODE 312 OK: gid={} tok={} cnt={} pt_len={} thumb_len={} has_enc={}",
+            msg.group_id,
+            msg.message_token,
+            msg.group_ratchet_counter,
+            pt.len(),
+            thumb.len(),
+            !enc_params_hex.is_empty(),
         ),
     );
 }

@@ -59,6 +59,7 @@ pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
 pub const OP_SHARE_PREKEYS: u16 = 301;
 pub const OP_END2END_RECV_START_SESSION: u16 = 305;
+pub const OP_END2END_RECV_SECURE_MSG: u16 = 306;
 pub const OP_END2END_RECV_SECURE_GROUP_MSG: u16 = 312;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
 pub const OP_END2END_RECV_START_SESSION_ACK: u16 = 324;
@@ -122,6 +123,20 @@ pub fn now_unix_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Normalizes a Viber wire timestamp (which may arrive in seconds, milliseconds, or microseconds)
+/// to Unix milliseconds.
+pub fn normalize_viber_ts_ms(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else if raw >= 10_000_000_000_000 {
+        raw / 1000
+    } else if raw >= 1_000_000_000_000 {
+        raw
+    } else {
+        raw.saturating_mul(1000)
+    }
 }
 
 // =========================================================================
@@ -616,7 +631,7 @@ impl MessageReceivedMsg {
             to_udid,
             message_token,
             text,
-            time_sent,
+            time_sent: normalize_viber_ts_ms(time_sent),
             flags,
             message_seq,
             media_type,
@@ -626,7 +641,7 @@ impl MessageReceivedMsg {
             download_id,
             thumbnail,
             client_name,
-            server_time,
+            server_time: normalize_viber_ts_ms(server_time),
             duration,
             msg_info,
             peer_emid,
@@ -694,11 +709,11 @@ impl GroupMessageReceivedMsg {
             message_token,
             origin_phone_number,
             text,
-            time_sent,
+            time_sent: normalize_viber_ts_ms(time_sent),
             flags,
             message_seq,
             client_name,
-            server_time,
+            server_time: normalize_viber_ts_ms(server_time),
             lon,
             lat,
             media_type,
@@ -711,19 +726,112 @@ impl GroupMessageReceivedMsg {
     }
 }
 
-/// `CMessageReceivedAckMsg` (opcode 76).
+/// `CMessageReceivedAckMsg` (opcode 76, `0x141134e50` + `0x141131800`).
 pub fn encode_message_received_ack(token: u64) -> Vec<u8> {
-    encode_message_received_ack_with_status(token, 0)
+    encode_message_received_ack_with_detail(token, 0, "")
 }
 
 /// `CMessageReceivedAckMsg` (opcode 76) with explicit `decryption_status` (`0 = OK`, `6 = MISSING_KEY`).
 pub fn encode_message_received_ack_with_status(token: u64, decryption_status: u16) -> Vec<u8> {
+    encode_message_received_ack_with_detail(token, decryption_status, "")
+}
+
+/// Full `CMessageReceivedAckMsg` (opcode 76, `0x141134e50` -> `0x141131800`):
+/// `token(u64) + flags(u16) + decryption_status(u16) + client_status(u16) + str1 + str2 + err_detail`.
+pub fn encode_message_received_ack_with_detail(
+    token: u64,
+    decryption_status: u16,
+    err_detail: &str,
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u64(token);
     w.write_u16(0); // flags
     w.write_u16(decryption_status);
     w.write_u16(0); // client_status
+    w.write_string("");
+    w.write_string("");
+    w.write_string(err_detail);
     w.into_bytes()
+}
+
+/// `CEnd2EndRecvSecureMsg` (opcode 306 / `0x132`, verified 1:1 against `0x141364480..0x1413491b0`
+/// and `0x14111a450`).
+#[derive(Debug, Clone)]
+pub struct End2EndRecvSecureMsg {
+    pub to_udid: [u8; 20],
+    pub message_token: u64,
+    pub message_seq: u32,
+    pub origin_phone_number: String,
+    pub sender_cid: u32,
+    pub flags: u32,
+    pub media_type: u8,
+    pub download_id: String,
+    pub bucket_name: String,
+    pub client_name: String,
+    pub server_time: u64,
+    pub ratchet: [u8; 56],
+    pub encrypted_data: Vec<u8>,
+    pub data_tag: [u8; 16],
+    pub encrypted_thumb: Vec<u8>,
+    pub thumb_tag: [u8; 16],
+    pub chat_type: u16,
+    pub timebomb: u32,
+    pub peer_emid: String,
+    pub extra_str: String,
+}
+
+impl End2EndRecvSecureMsg {
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        // `sub_141364480`
+        let to_udid = r.read_fixed::<20>()?;
+        let message_token = r.read_u64()?;
+        let message_seq = r.read_u32()?;
+        let origin_phone_number = r.read_string()?;
+        let sender_cid = r.read_u32()?;
+        let flags = r.read_u32()?;
+        let media_type = r.read_u8()?;
+        // `sub_1413608B0`: note wire order in 306 is download_id (`+88` -> `v55`),
+        // bucket_name (`+120` -> `v54`), client_name (`+152` -> `v59`).
+        let download_id = r.read_string()?;
+        let bucket_name = r.read_string()?;
+        let client_name = r.read_string()?;
+        let server_time_secs = r.read_u64()?;
+        let ratchet = r.read_fixed::<56>()?;
+        let encrypted_data = r.read_bytes_u16_or_default();
+        let data_tag = r.read_fixed::<16>()?;
+        // `sub_14135D810`
+        let encrypted_thumb = r.read_bytes_u16_or_default();
+        let thumb_tag = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+        let chat_type = r.read_u16_or_default();
+        // `sub_141359240`
+        let timebomb = r.read_u32_or_default();
+        let peer_emid = r.read_string_or_default();
+        // `sub_1413491B0`
+        let extra_str = r.read_string_or_default();
+        Ok(Self {
+            to_udid,
+            message_token,
+            message_seq,
+            origin_phone_number,
+            sender_cid,
+            flags,
+            media_type,
+            download_id,
+            bucket_name,
+            client_name,
+            server_time: normalize_viber_ts_ms(server_time_secs),
+            ratchet,
+            encrypted_data,
+            data_tag,
+            encrypted_thumb,
+            thumb_tag,
+            chat_type,
+            timebomb,
+            peer_emid,
+            extra_str,
+        })
+    }
 }
 
 /// `CEnd2EndRecvSecureGroupMsg` (opcode 312 / `0x138`, verified 1:1 against `0x1413645f0..0x141353810`).
@@ -777,12 +885,12 @@ impl End2EndRecvSecureGroupMsg {
             flags,
             message_token,
             group_id,
-            server_time,
+            server_time: normalize_viber_ts_ms(server_time),
             media_type,
             bucket_name,
             download_id,
             client_name,
-            time_sent,
+            time_sent: normalize_viber_ts_ms(time_sent),
             message_seq,
             nonce_lo,
             group_ratchet_counter,
@@ -794,7 +902,8 @@ impl End2EndRecvSecureGroupMsg {
     }
 }
 
-/// Decrypted inner payload of `CEnd2EndRecvSecureGroupMsg` (`0x1410f03a0`).
+/// Decrypted inner payload of `CEnd2EndRecvSecureMsg (306)` and `CEnd2EndRecvSecureGroupMsg (312)`
+/// (`0x1410f03a0` + trailing `0x1410f8bd0` media encryption params).
 #[derive(Debug, Clone, Default)]
 pub struct SecureGroupInnerPlaintext {
     pub text: String,
@@ -804,6 +913,9 @@ pub struct SecureGroupInnerPlaintext {
     pub duration: u32,
     pub upload_duration: u32,
     pub msg_info: String,
+    pub enc_key: [u8; 16],
+    pub enc_tag: [u8; 16],
+    pub enc_flags: u16,
 }
 
 impl SecureGroupInnerPlaintext {
@@ -816,15 +928,39 @@ impl SecureGroupInnerPlaintext {
         let duration = r.read_u32_or_default();
         let upload_duration = r.read_u32_or_default();
         let msg_info = r.read_string_or_default();
+        // `sub_1410F8BD0`: optional 16B key + 16B tag + optional u16 flags
+        let (enc_key, enc_tag, enc_flags) = if r.remaining() >= 32 {
+            let k = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+            let t = r.read_fixed::<16>().unwrap_or([0u8; 16]);
+            let f = r.read_u16_or_default();
+            (k, t, f)
+        } else {
+            ([0u8; 16], [0u8; 16], 0)
+        };
         Self {
             text,
-            time_sent_ms: time_sent_secs.saturating_mul(1000),
+            time_sent_ms: normalize_viber_ts_ms(time_sent_secs),
             lon,
             lat,
             duration,
             upload_duration,
             msg_info,
+            enc_key,
+            enc_tag,
+            enc_flags,
         }
+    }
+
+    /// Returns 34-byte hex (`key[16] || tag[16] || flags[u16_le]`) if a non-zero media key is present.
+    pub fn enc_params_hex(&self) -> String {
+        if self.enc_key.iter().all(|&b| b == 0) {
+            return String::new();
+        }
+        let mut buf = Vec::with_capacity(34);
+        buf.extend_from_slice(&self.enc_key);
+        buf.extend_from_slice(&self.enc_tag);
+        buf.extend_from_slice(&self.enc_flags.to_le_bytes());
+        hex::encode(buf)
     }
 }
 
@@ -2809,8 +2945,63 @@ mod tests {
         assert!(inner.msg_info.contains("quotedMessage"));
 
         let ack = encode_message_received_ack_with_status(123456, 6);
-        assert_eq!(ack.len(), 14);
+        assert_eq!(ack.len(), 23); // 14 header + 3 empty NUL-terminated strings (`0x141134e50` + `0x141131800`)
         assert_eq!(u64::from_le_bytes(ack[0..8].try_into().unwrap()), 123456);
         assert_eq!(u16::from_le_bytes(ack[10..12].try_into().unwrap()), 6);
+    }
+
+    #[test]
+    fn decode_end2end_recv_secure_msg_306_and_enc_params() {
+        let mut w = Writer::new();
+        w.write_raw(&[0x11u8; 20]); // to_udid
+        w.write_u64(6315057533417450196); // message_token
+        w.write_u32(42); // message_seq
+        w.write_string("+375291112233"); // origin_phone_number
+        w.write_u32(1274476457); // sender_cid
+        w.write_u32(0x1000); // flags
+        w.write_u8(1); // media_type = Photo
+        w.write_string("0-02-abc123"); // download_id (`+88`)
+        w.write_string("viber-media"); // bucket_name (`+120`)
+        w.write_string("Alice"); // client_name (`+152`)
+        w.write_u64(1797681000); // server_time_secs
+        w.write_raw(&[0x22u8; 56]); // ratchet
+        w.write_bytes_u16(&[0x33u8; 12]); // encrypted_data
+        w.write_raw(&[0x44u8; 16]); // data_tag
+        w.write_bytes_u16(&[0x55u8; 8]); // encrypted_thumb
+        w.write_raw(&[0x66u8; 16]); // thumb_tag
+        w.write_u16(0); // chat_type
+        w.write_u32(0); // timebomb
+        w.write_string("peer_emid=="); // peer_emid
+        w.write_string(""); // extra_str
+
+        let msg = End2EndRecvSecureMsg::decode(&w.into_bytes()).expect("decode 306");
+        assert_eq!(msg.message_token, 6315057533417450196);
+        assert_eq!(msg.sender_cid, 1274476457);
+        assert_eq!(msg.media_type, 1);
+        assert_eq!(msg.download_id, "0-02-abc123");
+        assert_eq!(msg.bucket_name, "viber-media");
+        assert_eq!(msg.client_name, "Alice");
+        assert_eq!(msg.server_time, 1797681000 * 1000);
+        assert_eq!(msg.encrypted_data.len(), 12);
+        assert_eq!(msg.encrypted_thumb.len(), 8);
+        assert_eq!(msg.peer_emid, "peer_emid==");
+
+        let mut iw = Writer::new();
+        iw.write_string("Check this photo");
+        iw.write_u64(1797681000);
+        iw.write_i32(0);
+        iw.write_i32(0);
+        iw.write_u32(0);
+        iw.write_u32(0);
+        iw.write_string("{}");
+        iw.write_raw(&[0xAAu8; 16]); // media enc key
+        iw.write_raw(&[0xBBu8; 16]); // media enc tag
+        iw.write_u16(1); // media enc flags
+        let inner = SecureGroupInnerPlaintext::decode(&iw.into_bytes());
+        assert_eq!(inner.text, "Check this photo");
+        assert_eq!(inner.enc_key, [0xAAu8; 16]);
+        assert_eq!(inner.enc_tag, [0xBBu8; 16]);
+        assert_eq!(inner.enc_flags, 1);
+        assert_eq!(inner.enc_params_hex().len(), 68);
     }
 }
