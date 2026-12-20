@@ -199,6 +199,8 @@ pub struct EngineStatus {
     pub phone_number: String,
     pub member_id: String,
     pub display_name: String,
+    pub avatar_download_id: String,
+    pub avatar_local_path: String,
     pub qr_uri: String,
     pub last_error: String,
     pub needs_metadata_resync: bool,
@@ -231,6 +233,42 @@ impl SharedState {
             self.last_pg_token = token;
             let _ = self.storage.set_meta_u64("last_pg_token", token);
         }
+    }
+
+    /// Refreshes the user's own `display_name`, `avatar_download_id`, and `avatar_local_path`
+    /// from the `contacts` table and persists any newly discovered profile fields into `account`.
+    fn refresh_self_profile_from_storage(&mut self) -> bool {
+        let Some((cname, av_dl, av_local)) = self
+            .storage
+            .lookup_self_profile(&self.status.phone_number, &self.status.member_id)
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if !crate::storage::is_low_quality_name(&cname)
+            && (crate::storage::is_low_quality_name(&self.status.display_name)
+                || self.status.display_name == self.status.phone_number)
+        {
+            self.status.display_name = cname;
+            changed = true;
+        }
+        if !av_dl.is_empty() && self.status.avatar_download_id != av_dl {
+            self.status.avatar_download_id = av_dl;
+            changed = true;
+        }
+        if !av_local.is_empty() && self.status.avatar_local_path != av_local {
+            self.status.avatar_local_path = av_local;
+            changed = true;
+        }
+        if changed {
+            if let Ok(Some(mut acc)) = self.storage.load_account() {
+                acc.display_name = self.status.display_name.clone();
+                acc.avatar_download_id = self.status.avatar_download_id.clone();
+                acc.avatar_local_path = self.status.avatar_local_path.clone();
+                let _ = self.storage.save_account(&acc);
+            }
+        }
+        changed
     }
 
     /// Suppresses desktop notifications for offline catch-up/backlog messages delivered on startup
@@ -294,7 +332,30 @@ impl VitterEngine {
         std::fs::create_dir_all(&media_dir).ok();
         let storage = Storage::open(&db_path)?;
         let e2ee = E2eeState::load(&e2ee_path);
-        let saved_acc = storage.load_account()?.unwrap_or_default();
+        let mut saved_acc = storage.load_account()?.unwrap_or_default();
+        if let Some((cname, av_dl, av_local)) =
+            storage.lookup_self_profile(&saved_acc.phone_number, &saved_acc.member_id)
+        {
+            let mut acc_changed = false;
+            if !crate::storage::is_low_quality_name(&cname)
+                && (crate::storage::is_low_quality_name(&saved_acc.display_name)
+                    || saved_acc.display_name == saved_acc.phone_number)
+            {
+                saved_acc.display_name = cname;
+                acc_changed = true;
+            }
+            if !av_dl.is_empty() && saved_acc.avatar_download_id.is_empty() {
+                saved_acc.avatar_download_id = av_dl;
+                acc_changed = true;
+            }
+            if !av_local.is_empty() && saved_acc.avatar_local_path.is_empty() {
+                saved_acc.avatar_local_path = av_local;
+                acc_changed = true;
+            }
+            if acc_changed && saved_acc.activated {
+                let _ = storage.save_account(&saved_acc);
+            }
+        }
 
         let status = EngineStatus {
             state: if saved_acc.activated {
@@ -307,6 +368,8 @@ impl VitterEngine {
             phone_number: saved_acc.phone_number.clone(),
             member_id: saved_acc.member_id.clone(),
             display_name: saved_acc.display_name.clone(),
+            avatar_download_id: saved_acc.avatar_download_id.clone(),
+            avatar_local_path: saved_acc.avatar_local_path.clone(),
             qr_uri: String::new(),
             last_error: String::new(),
             needs_metadata_resync: storage.needs_metadata_resync(),
@@ -369,6 +432,8 @@ impl VitterEngine {
                 phone_number: String::new(),
                 member_id: String::new(),
                 display_name: String::new(),
+                avatar_download_id: String::new(),
+                avatar_local_path: String::new(),
                 qr_uri: String::new(),
                 last_error: "lock poisoned".into(),
                 needs_metadata_resync: false,
@@ -2292,6 +2357,9 @@ async fn handle_command(
                         || download_id.starts_with("0-05-");
                     if let Ok(mut s) = shared.lock() {
                         let _ = s.storage.update_media_local_path(&download_id, &p_str);
+                        if !download_id.is_empty() && s.status.avatar_download_id == download_id {
+                            s.status.avatar_local_path = p_str.clone();
+                        }
                         s.push_event(CoreEvent::MediaDownloaded {
                             download_id,
                             local_path: p_str,
@@ -2385,6 +2453,9 @@ async fn handle_command(
                                 || download_id.starts_with("0-05-");
                             if let Ok(mut s) = shared_bg.lock() {
                                 let _ = s.storage.update_media_local_path(&download_id, &p_str);
+                                if !download_id.is_empty() && s.status.avatar_download_id == download_id {
+                                    s.status.avatar_local_path = p_str.clone();
+                                }
                                 s.push_event(CoreEvent::MediaDownloaded {
                                     download_id: download_id.clone(),
                                     local_path: p_str,
@@ -2558,6 +2629,7 @@ async fn handle_incoming_packet(
                                 encrypted_member_id: String::new(),
                                 display_name: phone.clone(),
                                 activated: true,
+                                ..Default::default()
                             };
                             if let Ok(mut s) = shared.lock() {
                                 let _ = s.storage.save_account(&acc);
@@ -4324,8 +4396,35 @@ async fn handle_incoming_packet(
         OP_GET_RECENT_MESSAGES_REPLY => {
             let status = body.get(20).copied().unwrap_or(0);
             trace_log(shared, &format!("DECODE 134: status={status} sn_cid={}", sn.cid));
-            if let Ok(mut s) = shared.lock() {
+            let self_details_query: Option<(Vec<String>, u8)> = if let Ok(mut s) = shared.lock() {
                 s.initial_backlog_done = true;
+                s.refresh_self_profile_from_storage();
+                let need_self = s.status.avatar_download_id.is_empty()
+                    || crate::storage::is_low_quality_name(&s.status.display_name);
+                if need_self {
+                    if !s.status.member_id.is_empty() {
+                        Some((vec![s.status.member_id.clone()], 1))
+                    } else if !s.status.phone_number.is_empty() {
+                        Some((vec![s.status.phone_number.clone()], 0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((ids, input_type)) = self_details_query {
+                let seq_u = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_GET_USERS_DETAILS_V2,
+                        seq_u,
+                        0,
+                        &encode_get_users_details_v2(active_udid, &ids, input_type, seq_u),
+                    )
+                    .await;
             }
             let seq_g2 = sn.alloc_seq();
             let r_g2 = sn
@@ -4619,6 +4718,12 @@ async fn handle_incoming_packet(
                         }
                     }
                     let _ = s.storage.commit_transaction();
+                    if s.refresh_self_profile_from_storage() {
+                        let st = s.status.state.clone();
+                        let c_ok = s.status.connected;
+                        let err = s.status.last_error.clone();
+                        s.set_state(&st, c_ok, &err);
+                    }
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
             }
@@ -4956,11 +5061,21 @@ async fn handle_incoming_packet(
                     shared,
                     &format!("DECODE 161: tok={} -> TX 162 ok={ack_ok}", upd.token),
                 );
-                if !upd.display_name.trim().is_empty() {
+                if !upd.display_name.trim().is_empty() || !upd.download_id.trim().is_empty() {
                     if let Ok(mut s) = shared.lock() {
-                        s.status.display_name = upd.display_name.trim().to_string();
+                        if !upd.display_name.trim().is_empty() {
+                            s.status.display_name = upd.display_name.trim().to_string();
+                        }
+                        if !upd.download_id.trim().is_empty() {
+                            if s.status.avatar_download_id != upd.download_id.trim() {
+                                s.status.avatar_download_id = upd.download_id.trim().to_string();
+                                s.status.avatar_local_path.clear();
+                            }
+                        }
                         if let Ok(Some(mut acc)) = s.storage.load_account() {
                             acc.display_name = s.status.display_name.clone();
+                            acc.avatar_download_id = s.status.avatar_download_id.clone();
+                            acc.avatar_local_path = s.status.avatar_local_path.clone();
                             let _ = s.storage.save_account(&acc);
                         }
                         let st = s.status.state.clone();
@@ -5857,6 +5972,8 @@ mod preview_tests {
                 phone_number: String::new(),
                 member_id: String::new(),
                 display_name: String::new(),
+                avatar_download_id: String::new(),
+                avatar_local_path: String::new(),
                 qr_uri: String::new(),
                 last_error: String::new(),
                 needs_metadata_resync: false,

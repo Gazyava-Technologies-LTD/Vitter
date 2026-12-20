@@ -434,8 +434,8 @@ class VitterController extends ChangeNotifier {
         return;
       }
 
-      _syncStatusFromCore();
       _reloadContacts();
+      _syncStatusFromCore();
       _reloadChats();
 
       final status = ffi.getStatus();
@@ -593,6 +593,8 @@ class VitterController extends ChangeNotifier {
             _requestedMediaDownloads.remove(dlId);
             _failedMediaDownloads.remove(dlId);
           }
+          needStatus = true;
+          needContacts = true;
           needChats = true;
           needMessages = true;
           break;
@@ -644,7 +646,10 @@ class VitterController extends ChangeNotifier {
 
     if (needStatus) _syncStatusFromCore();
     if (_phase == ViberSessionPhase.authenticated) {
-      if (needContacts) _reloadContacts();
+      if (needContacts) {
+        _reloadContacts();
+        _syncStatusFromCore();
+      }
       if (needChats) _reloadChats();
       final cid = _selectedChatId;
       if (cid != null) {
@@ -666,15 +671,42 @@ class VitterController extends ChangeNotifier {
     final activated = status['activated'] == true;
     final phone = status['phone_number'] as String? ?? '';
     final memberId = status['member_id'] as String? ?? '';
-    final displayName = status['display_name'] as String? ?? '';
+    final rawDisplayName = (status['display_name'] as String? ?? '').trim();
+    var avatarDownloadId = (status['avatar_download_id'] as String? ?? '').trim();
+    var avatarPath = (status['avatar_local_path'] as String? ?? '').trim();
     final qrUri = status['qr_uri'] as String? ?? '';
     final lastError = status['last_error'] as String? ?? '';
     _needsMetadataResync = status['needs_metadata_resync'] == true;
 
+    final selfContact = lookupContact(memberId) ?? lookupContact(phone);
+    final resolvedDisplayName = !_isLowQualityName(rawDisplayName)
+        ? rawDisplayName
+        : (selfContact != null && !_isLowQualityName(selfContact.name)
+            ? selfContact.name
+            : (rawDisplayName.isNotEmpty ? rawDisplayName : phone));
+    if (avatarDownloadId.isEmpty &&
+        selfContact != null &&
+        selfContact.avatarDownloadId.isNotEmpty) {
+      avatarDownloadId = selfContact.avatarDownloadId;
+    }
+    if ((avatarPath.isEmpty || !FileMediaCache.exists(avatarPath)) &&
+        selfContact != null &&
+        selfContact.avatarPath.isNotEmpty) {
+      avatarPath = selfContact.avatarPath;
+    }
+    if (avatarDownloadId.isNotEmpty &&
+        (avatarPath.isEmpty || !FileMediaCache.exists(avatarPath)) &&
+        !_requestedMediaDownloads.contains(avatarDownloadId) &&
+        !_failedMediaDownloads.contains(avatarDownloadId)) {
+      _requestedMediaDownloads.add(avatarDownloadId);
+      ffi.downloadMedia(avatarDownloadId, isPhoto: true);
+    }
+
     _account = ViberAccount(
       contactId: memberId,
       phone: phone,
-      displayName: displayName.isNotEmpty ? displayName : phone,
+      displayName: resolvedDisplayName,
+      avatarPath: avatarPath,
       connected: connected,
     );
 

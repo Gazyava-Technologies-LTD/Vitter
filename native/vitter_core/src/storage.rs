@@ -24,6 +24,10 @@ pub struct AccountState {
     pub encrypted_member_id: String,
     pub display_name: String,
     pub activated: bool,
+    #[serde(default)]
+    pub avatar_download_id: String,
+    #[serde(default)]
+    pub avatar_local_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -259,6 +263,14 @@ impl Storage {
             "ALTER TABLE messages ADD COLUMN note_checked INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE account ADD COLUMN avatar_download_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE account ADD COLUMN avatar_local_path TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let storage = Self { conn };
         let _ = storage.backfill_chat_types();
         let _ = storage.run_one_time_data_fixes();
@@ -429,7 +441,7 @@ impl Storage {
         let row = self
             .conn
             .query_row(
-                "SELECT udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated FROM account WHERE id = 1",
+                "SELECT udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated, avatar_download_id, avatar_local_path FROM account WHERE id = 1",
                 [],
                 |r| {
                     Ok(AccountState {
@@ -440,6 +452,8 @@ impl Storage {
                         encrypted_member_id: r.get(4)?,
                         display_name: r.get(5)?,
                         activated: r.get::<_, i64>(6)? != 0,
+                        avatar_download_id: r.get::<_, String>(7).unwrap_or_default(),
+                        avatar_local_path: r.get::<_, String>(8).unwrap_or_default(),
                     })
                 },
             )
@@ -450,8 +464,8 @@ impl Storage {
     pub fn save_account(&self, acc: &AccountState) -> Result<(), StorageError> {
         self.conn.execute(
             r#"
-            INSERT INTO account (id, udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated)
-            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO account (id, udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated, avatar_download_id, avatar_local_path)
+            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 udid_hex = excluded.udid_hex,
                 device_key_hex = excluded.device_key_hex,
@@ -459,7 +473,9 @@ impl Storage {
                 member_id = excluded.member_id,
                 encrypted_member_id = excluded.encrypted_member_id,
                 display_name = excluded.display_name,
-                activated = excluded.activated
+                activated = excluded.activated,
+                avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE account.avatar_download_id END,
+                avatar_local_path = CASE WHEN excluded.avatar_local_path != '' THEN excluded.avatar_local_path ELSE account.avatar_local_path END
             "#,
             params![
                 acc.udid_hex,
@@ -469,9 +485,46 @@ impl Storage {
                 acc.encrypted_member_id,
                 acc.display_name,
                 if acc.activated { 1 } else { 0 },
+                acc.avatar_download_id,
+                acc.avatar_local_path,
             ],
         )?;
         Ok(())
+    }
+
+    /// Looks up the current user's own profile `(name, avatar_download_id, avatar_local_path)`
+    /// from the `contacts` table by phone number or member ID.
+    pub fn lookup_self_profile(&self, phone: &str, mid: &str) -> Option<(String, String, String)> {
+        let p = phone.trim();
+        let m = mid.trim();
+        if p.is_empty() && m.is_empty() {
+            return None;
+        }
+        let clean = normalize_phone_digits(p);
+        self.conn
+            .query_row(
+                r#"
+                SELECT name, avatar_download_id, avatar_local_path
+                FROM contacts
+                WHERE (?1 != '' AND (phone_number = ?1 OR id = ?1 OR LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2))
+                   OR (?3 != '' AND (member_id = ?3 OR id = ?3))
+                ORDER BY
+                    CASE WHEN avatar_local_path != '' THEN 0 WHEN avatar_download_id != '' THEN 1 ELSE 2 END,
+                    CASE WHEN name != '' THEN 0 ELSE 1 END
+                LIMIT 1
+                "#,
+                params![p, clean, m],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn clear_account(&self) -> Result<(), StorageError> {
@@ -1182,6 +1235,10 @@ impl Storage {
         )?;
         self.conn.execute(
             "UPDATE chats SET avatar_local_path = ?2 WHERE is_group = 0 AND avatar_local_path = '' AND EXISTS (SELECT 1 FROM contacts k WHERE (k.phone_number = chats.peer_number OR k.member_id = chats.peer_number OR k.id = chats.peer_number) AND k.avatar_download_id = ?1)",
+            params![download_id, local_path],
+        )?;
+        self.conn.execute(
+            "UPDATE account SET avatar_local_path = ?2 WHERE avatar_download_id = ?1",
             params![download_id, local_path],
         )?;
         Ok(())

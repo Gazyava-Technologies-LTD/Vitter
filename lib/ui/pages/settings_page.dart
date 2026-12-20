@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 
 import '../../core/app_strings.dart';
 import '../../core/desktop_shell.dart';
+import '../../core/file_cache.dart';
 import '../../core/update_service.dart';
 import '../../core/vitter_controller.dart';
 import '../widgets/update_dialog.dart';
@@ -98,7 +99,19 @@ class _SettingsPageState extends State<SettingsPage> {
                       child: Column(
                         children: [
                           ListTile(
-                            leading: const Icon(Icons.person_rounded),
+                            leading: FileMediaCache.exists(acc.avatarPath)
+                                ? CircleAvatar(
+                                    radius: 20,
+                                    backgroundImage:
+                                        FileMediaCache.resizedFileImage(
+                                      acc.avatarPath,
+                                      cacheWidth: 96,
+                                    ),
+                                  )
+                                : const CircleAvatar(
+                                    radius: 20,
+                                    child: Icon(Icons.person_rounded),
+                                  ),
                             title: Text(
                               acc.displayName.isNotEmpty &&
                                       !(ctrl.hideOwnPhone &&
