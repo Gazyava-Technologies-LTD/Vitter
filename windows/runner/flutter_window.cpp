@@ -1,5 +1,8 @@
 #include "flutter_window.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,6 +47,114 @@ void CopyTruncated(wchar_t* dst, size_t dst_count, const std::wstring& src) {
     wcsncpy_s(dst, dst_count, src.c_str(), n);
   }
   dst[n] = L'\0';
+}
+
+float DistToSegment(float px, float py, float ax, float ay, float bx, float by) {
+  float vx = bx - ax;
+  float vy = by - ay;
+  float wx = px - ax;
+  float wy = py - ay;
+  float len2 = vx * vx + vy * vy;
+  float t = len2 > 1e-6f ? std::clamp((wx * vx + wy * vy) / len2, 0.0f, 1.0f) : 0.0f;
+  float dx = px - (ax + t * vx);
+  float dy = py - (ay + t * vy);
+  return std::sqrt(dx * dx + dy * dy);
+}
+
+HICON CreateVitterPlusIcon(int size, uint32_t bg_argb, uint32_t fg_argb) {
+  BITMAPV5HEADER bi{};
+  bi.bV5Size = sizeof(BITMAPV5HEADER);
+  bi.bV5Width = size;
+  bi.bV5Height = -size;  // top-down
+  bi.bV5Planes = 1;
+  bi.bV5BitCount = 32;
+  bi.bV5Compression = BI_BITFIELDS;
+  bi.bV5RedMask = 0x00FF0000;
+  bi.bV5GreenMask = 0x0000FF00;
+  bi.bV5BlueMask = 0x000000FF;
+  bi.bV5AlphaMask = 0xFF000000;
+
+  void* bits = nullptr;
+  HDC hdc = GetDC(nullptr);
+  HBITMAP color_bmp = CreateDIBSection(
+      hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+  ReleaseDC(nullptr, hdc);
+  if (!color_bmp || !bits) {
+    if (color_bmp) DeleteObject(color_bmp);
+    return nullptr;
+  }
+
+  auto* pixels = static_cast<uint32_t*>(bits);
+  const float bg_r = static_cast<float>((bg_argb >> 16) & 0xFF);
+  const float bg_g = static_cast<float>((bg_argb >> 8) & 0xFF);
+  const float bg_b = static_cast<float>(bg_argb & 0xFF);
+  const float fg_r = static_cast<float>((fg_argb >> 16) & 0xFF);
+  const float fg_g = static_cast<float>((fg_argb >> 8) & 0xFF);
+  const float fg_b = static_cast<float>(fg_argb & 0xFF);
+
+  const float half = size * 0.5f;
+  const float pad = size * 0.06f;
+  const float box_half = half - pad;
+  const float radius = size * 0.24f;
+  const float stroke = size * 0.085f;
+
+  // "V" glyph control points in pixel space
+  const float ax = size * 0.27f, ay = size * 0.28f;
+  const float bx = size * 0.50f, by = size * 0.74f;
+  const float cx = size * 0.73f, cy = size * 0.28f;
+
+  for (int y = 0; y < size; ++y) {
+    const float py = y + 0.5f;
+    const float gy = static_cast<float>(y) / static_cast<float>(size);
+    // Subtle top-to-bottom highlight/shade for depth
+    const float shade = 1.08f - 0.16f * gy;
+    for (int x = 0; x < size; ++x) {
+      const float px = x + 0.5f;
+      // Rounded-rect SDF
+      const float qx = std::fabs(px - half) - (box_half - radius);
+      const float qy = std::fabs(py - half) - (box_half - radius);
+      const float out_x = std::max(qx, 0.0f);
+      const float out_y = std::max(qy, 0.0f);
+      const float sdf_bg =
+          std::sqrt(out_x * out_x + out_y * out_y) +
+          std::min(std::max(qx, qy), 0.0f) - radius;
+      const float alpha_bg = std::clamp(0.5f - sdf_bg, 0.0f, 1.0f);
+
+      if (alpha_bg <= 0.001f) {
+        pixels[y * size + x] = 0;
+        continue;
+      }
+
+      const float d1 = DistToSegment(px, py, ax, ay, bx, by);
+      const float d2 = DistToSegment(px, py, bx, by, cx, cy);
+      const float d_glyph = std::min(d1, d2) - stroke;
+      const float alpha_fg = std::clamp(0.5f - d_glyph, 0.0f, 1.0f);
+
+      const float r_bg = std::clamp(bg_r * shade, 0.0f, 255.0f);
+      const float g_bg = std::clamp(bg_g * shade, 0.0f, 255.0f);
+      const float b_bg = std::clamp(bg_b * shade, 0.0f, 255.0f);
+
+      const float r = r_bg * (1.0f - alpha_fg) + fg_r * alpha_fg;
+      const float g = g_bg * (1.0f - alpha_fg) + fg_g * alpha_fg;
+      const float b = b_bg * (1.0f - alpha_fg) + fg_b * alpha_fg;
+
+      const uint32_t a8 = static_cast<uint32_t>(std::round(alpha_bg * 255.0f));
+      const uint32_t r8 = static_cast<uint32_t>(std::round(r));
+      const uint32_t g8 = static_cast<uint32_t>(std::round(g));
+      const uint32_t b8 = static_cast<uint32_t>(std::round(b));
+      pixels[y * size + x] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+    }
+  }
+
+  HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, nullptr);
+  ICONINFO ii{};
+  ii.fIcon = TRUE;
+  ii.hbmMask = mask_bmp;
+  ii.hbmColor = color_bmp;
+  HICON icon = CreateIconIndirect(&ii);
+  DeleteObject(mask_bmp);
+  DeleteObject(color_bmp);
+  return icon;
 }
 
 }  // namespace
@@ -123,6 +234,25 @@ void FlutterWindow::SetupDesktopShell() {
         if (method == "setMinimizeToTray") {
           if (const auto* val = std::get_if<bool>(call.arguments())) {
             minimize_to_tray_ = *val;
+          }
+          result->Success();
+        } else if (method == "setAppIconColor") {
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            uint32_t bg = 0xFF7360F2;
+            uint32_t fg = 0xFFFFFFFF;
+            auto read_u32 = [&](const char* key, uint32_t& out) {
+              auto it = map->find(flutter::EncodableValue(key));
+              if (it == map->end()) return;
+              if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+                out = static_cast<uint32_t>(*v32);
+              } else if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+                out = static_cast<uint32_t>(*v64);
+              }
+            };
+            read_u32("bg", bg);
+            read_u32("fg", fg);
+            ApplyCustomAppIcon(bg, fg);
           }
           result->Success();
         } else if (method == "showNotification") {
@@ -211,8 +341,46 @@ void FlutterWindow::ShowTrayNotification(const std::wstring& title,
   }
 }
 
+void FlutterWindow::ApplyCustomAppIcon(uint32_t bg_argb, uint32_t fg_argb) {
+  HICON new_big = CreateVitterPlusIcon(64, bg_argb, fg_argb);
+  HICON new_small = CreateVitterPlusIcon(32, bg_argb, fg_argb);
+  if (!new_big || !new_small) {
+    if (new_big) DestroyIcon(new_big);
+    if (new_small) DestroyIcon(new_small);
+    return;
+  }
+
+  HWND hwnd = GetHandle();
+  if (hwnd) {
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(new_big));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+                 reinterpret_cast<LPARAM>(new_small));
+  }
+  if (tray_icon_added_) {
+    tray_icon_.uFlags = NIF_ICON;
+    tray_icon_.hIcon = new_small;
+    Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
+  }
+
+  DestroyCustomIcons();
+  custom_icon_big_ = new_big;
+  custom_icon_small_ = new_small;
+}
+
+void FlutterWindow::DestroyCustomIcons() {
+  if (custom_icon_big_) {
+    DestroyIcon(custom_icon_big_);
+    custom_icon_big_ = nullptr;
+  }
+  if (custom_icon_small_) {
+    DestroyIcon(custom_icon_small_);
+    custom_icon_small_ = nullptr;
+  }
+}
+
 void FlutterWindow::OnDestroy() {
   RemoveTrayIcon();
+  DestroyCustomIcons();
   desktop_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;

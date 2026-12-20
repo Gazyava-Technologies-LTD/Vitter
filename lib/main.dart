@@ -28,8 +28,10 @@ class VitterApp extends StatefulWidget {
 class _VitterAppState extends State<VitterApp> {
   final VitterController _controller = VitterController();
   bool? _lastMinimizeToTray;
+  String? _lastAppliedIconId;
   late ThemeMode _themeMode;
   late bool _useDynamicColor;
+  late String _viberPlusIconId;
   Locale? _localeOverride;
 
   // Cached ThemeData instances so switching chats or receiving messages NEVER
@@ -39,12 +41,14 @@ class _VitterAppState extends State<VitterApp> {
   ColorScheme? _lastLightDyn;
   ColorScheme? _lastDarkDyn;
   bool? _lastUseDyn;
+  String? _lastThemeIconId;
 
   @override
   void initState() {
     super.initState();
     _themeMode = _controller.themeMode;
     _useDynamicColor = _controller.useDynamicColor;
+    _viberPlusIconId = _controller.viberPlusIconId;
     _localeOverride = _controller.localeOverride;
     _controller.addListener(_onControllerPrefsChanged);
     _controller.onIncomingNotification = (chatId, sender, preview) {
@@ -65,15 +69,25 @@ class _VitterAppState extends State<VitterApp> {
       _lastMinimizeToTray = nextTray;
       unawaited(DesktopShell.setMinimizeToTray(nextTray));
     }
+    final nextIconId = _controller.viberPlusIconId;
+    if (_lastAppliedIconId != nextIconId) {
+      _lastAppliedIconId = nextIconId;
+      final preset = ViberPlusIconPreset.byId(nextIconId);
+      unawaited(
+        DesktopShell.setAppIconColor(preset.iconBgArgb, preset.iconFgArgb),
+      );
+    }
     final nextMode = _controller.themeMode;
     final nextDyn = _controller.useDynamicColor;
     final nextLocale = _controller.localeOverride;
     if (nextMode != _themeMode ||
         nextDyn != _useDynamicColor ||
+        nextIconId != _viberPlusIconId ||
         nextLocale?.languageCode != _localeOverride?.languageCode) {
       setState(() {
         _themeMode = nextMode;
         _useDynamicColor = nextDyn;
+        _viberPlusIconId = nextIconId;
         _localeOverride = nextLocale;
       });
     }
@@ -93,19 +107,24 @@ class _VitterAppState extends State<VitterApp> {
         if (_cachedLight == null ||
             _cachedDark == null ||
             _lastUseDyn != _useDynamicColor ||
+            _lastThemeIconId != _viberPlusIconId ||
             (_useDynamicColor &&
                 (!identical(_lastLightDyn, lightDynamic) ||
                     !identical(_lastDarkDyn, darkDynamic)))) {
           _lastUseDyn = _useDynamicColor;
+          _lastThemeIconId = _viberPlusIconId;
           _lastLightDyn = lightDynamic;
           _lastDarkDyn = darkDynamic;
+          final plusPreset = ViberPlusIconPreset.byId(_viberPlusIconId);
           _cachedLight = buildVitterTheme(
             brightness: Brightness.light,
             dynamicScheme: _useDynamicColor ? lightDynamic : null,
+            plusPreset: plusPreset,
           );
           _cachedDark = buildVitterTheme(
             brightness: Brightness.dark,
             dynamicScheme: _useDynamicColor ? darkDynamic : null,
+            plusPreset: plusPreset,
           );
         }
         return MaterialApp(

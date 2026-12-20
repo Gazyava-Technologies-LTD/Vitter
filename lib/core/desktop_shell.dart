@@ -52,6 +52,16 @@ class DesktopShell {
     } catch (_) {}
   }
 
+  static Future<void> setAppIconColor(int bgArgb, int fgArgb) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setAppIconColor', {
+        'bg': bgArgb,
+        'fg': fgArgb,
+      });
+    } catch (_) {}
+  }
+
   static Future<void> showNotification({
     required String title,
     required String body,

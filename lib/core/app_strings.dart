@@ -394,4 +394,27 @@ class AppStrings {
       ? 'Предыдущая версия'
       : 'Previous version';
   String get closeLabel => isRu ? 'Закрыть' : 'Close';
+
+  // Viber Plus (Morphe UnlockViberPlusPatch)
+  String get settingsViberPlus => 'Viber Plus';
+  String get viberPlusAppIconTitle =>
+      isRu ? 'Иконка приложения и акцент' : 'App icon & accent';
+  String get viberPlusAppIconDesc => isRu
+      ? 'Меняет иконку окна, трея и акцентную палитру Vitter'
+      : 'Changes window icon, system tray icon, and Vitter accent palette';
+  String get viberPlusBadgeTitle =>
+      isRu ? 'Значок PLUS в профиле' : 'Show PLUS badge in profile';
+  String get viberPlusBadgeDesc => isRu
+      ? 'Отображать значок Viber Plus рядом с именем в вашем профиле'
+      : 'Display the Viber Plus badge next to your name in profile and settings';
+  String viberPlusPresetName(String id) => switch (id) {
+        'classic' => isRu ? 'Классика' : 'Classic',
+        'midnight' => isRu ? 'Полночь' : 'Midnight',
+        'gold' => isRu ? 'Золото' : 'Gold',
+        'neon' => isRu ? 'Неон' : 'Neon',
+        'emerald' => isRu ? 'Изумруд' : 'Emerald',
+        'rose' => isRu ? 'Роза' : 'Rose',
+        'ocean' => isRu ? 'Океан' : 'Ocean',
+        _ => id,
+      };
 }

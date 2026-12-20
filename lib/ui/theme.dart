@@ -4,6 +4,109 @@ import 'package:material_ui/material_ui.dart';
 /// Signature Viber Violet seed color.
 const int kVitterSeedArgb = 0xFF7360F2;
 
+/// Viber Plus app icon & accent presets (unlocked via Morphe Viber Plus patch).
+class ViberPlusIconPreset {
+  const ViberPlusIconPreset({
+    required this.id,
+    required this.primary,
+    required this.lightAccent,
+    required this.bubbleDark,
+    required this.bubbleLight,
+    required this.iconBgArgb,
+    this.iconFgArgb = 0xFFFFFFFF,
+  });
+
+  final String id;
+  final Color primary;
+  final Color lightAccent;
+  final Color bubbleDark;
+  final Color bubbleLight;
+  final int iconBgArgb;
+  final int iconFgArgb;
+
+  static const classic = ViberPlusIconPreset(
+    id: 'classic',
+    primary: Color(0xFF7360F2),
+    lightAccent: Color(0xFF8C7BF7),
+    bubbleDark: Color(0xFF6B59E8),
+    bubbleLight: Color(0xFF7360F2),
+    iconBgArgb: 0xFF7360F2,
+  );
+
+  static const midnight = ViberPlusIconPreset(
+    id: 'midnight',
+    primary: Color(0xFF5C6BC0),
+    lightAccent: Color(0xFF8E99F3),
+    bubbleDark: Color(0xFF394263),
+    bubbleLight: Color(0xFF3F4B73),
+    iconBgArgb: 0xFF23273A,
+    iconFgArgb: 0xFFB8C4FF,
+  );
+
+  static const gold = ViberPlusIconPreset(
+    id: 'gold',
+    primary: Color(0xFFD49B2A),
+    lightAccent: Color(0xFFF0BE52),
+    bubbleDark: Color(0xFFA67617),
+    bubbleLight: Color(0xFFB8831C),
+    iconBgArgb: 0xFFD49B2A,
+    iconFgArgb: 0xFF1A1405,
+  );
+
+  static const neon = ViberPlusIconPreset(
+    id: 'neon',
+    primary: Color(0xFFD946EF),
+    lightAccent: Color(0xFFF07BFF),
+    bubbleDark: Color(0xFFA828BF),
+    bubbleLight: Color(0xFFC026D3),
+    iconBgArgb: 0xFFD946EF,
+  );
+
+  static const emerald = ViberPlusIconPreset(
+    id: 'emerald',
+    primary: Color(0xFF10B981),
+    lightAccent: Color(0xFF34D399),
+    bubbleDark: Color(0xFF0E8F64),
+    bubbleLight: Color(0xFF059669),
+    iconBgArgb: 0xFF10B981,
+  );
+
+  static const rose = ViberPlusIconPreset(
+    id: 'rose',
+    primary: Color(0xFFEC4899),
+    lightAccent: Color(0xFFF472B6),
+    bubbleDark: Color(0xFFBE2B73),
+    bubbleLight: Color(0xFFDB2777),
+    iconBgArgb: 0xFFEC4899,
+  );
+
+  static const ocean = ViberPlusIconPreset(
+    id: 'ocean',
+    primary: Color(0xFF0EA5E9),
+    lightAccent: Color(0xFF38BDF8),
+    bubbleDark: Color(0xFF0A7DB3),
+    bubbleLight: Color(0xFF0284C7),
+    iconBgArgb: 0xFF0EA5E9,
+  );
+
+  static const List<ViberPlusIconPreset> all = [
+    classic,
+    midnight,
+    gold,
+    neon,
+    emerald,
+    rose,
+    ocean,
+  ];
+
+  static ViberPlusIconPreset byId(String id) {
+    for (final p in all) {
+      if (p.id == id) return p;
+    }
+    return classic;
+  }
+}
+
 /// Semantic color tokens matching official Rakuten Viber Desktop (Dark & Light).
 @immutable
 class ViberColors extends ThemeExtension<ViberColors> {
@@ -242,14 +345,30 @@ ThemeData buildVitterTheme({
   required Brightness brightness,
   ColorScheme? dynamicScheme,
   Color seedColor = const Color(kVitterSeedArgb),
+  ViberPlusIconPreset plusPreset = ViberPlusIconPreset.classic,
   IconShape iconShape = IconShape.square,
 }) {
   final isDark = brightness == Brightness.dark;
-  final viber = isDark ? ViberColors.dark : ViberColors.light;
+  final baseViber = isDark ? ViberColors.dark : ViberColors.light;
+  final viber = plusPreset.id == ViberPlusIconPreset.classic.id
+      ? baseViber
+      : baseViber.copyWith(
+          viberPurple: plusPreset.primary,
+          viberPurpleLight: plusPreset.lightAccent,
+          outgoingBubble:
+              isDark ? plusPreset.bubbleDark : plusPreset.bubbleLight,
+          selectedChatBg: isDark
+              ? baseViber.selectedChatBg
+              : Color.lerp(Colors.white, plusPreset.primary, 0.12),
+        );
+
+  final effectiveSeed = plusPreset.id == ViberPlusIconPreset.classic.id
+      ? seedColor
+      : plusPreset.primary;
 
   final baseScheme = dynamicScheme ??
       ColorScheme.fromSeed(
-        seedColor: seedColor,
+        seedColor: effectiveSeed,
         brightness: brightness,
       );
 

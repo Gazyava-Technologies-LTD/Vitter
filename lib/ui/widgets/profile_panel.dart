@@ -259,6 +259,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     required ViberColors viber,
     bool isMyNotes = false,
     bool isBusiness = false,
+    bool showPlusBadge = false,
     bool showBack = false,
     List<Widget> trailingActions = const [],
   }) {
@@ -428,7 +429,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                             ),
                             const SizedBox(width: 5),
                           ],
-                          Expanded(
+                          Flexible(
                             child: Text(
                               title,
                               maxLines: 1,
@@ -446,6 +447,33 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
                               ),
                             ),
                           ),
+                          if (showPlusBadge) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5.5,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                gradient: const LinearGradient(
+                                  colors: [
+                                    Color(0xFF9C7CF8),
+                                    Color(0xFF6B59E8),
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: const Text(
+                                'PLUS',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.5,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                       if (subtitle.isNotEmpty) ...[
@@ -575,6 +603,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
               acc.connected ? viber.onlineGreen : Colors.white70,
           imagePath: acc.avatarPath,
           viber: viber,
+          showPlusBadge: widget.controller.showPlusBadge,
           trailingActions: [
             _heroIconBtn(
               icon: Icons.settings_outlined,

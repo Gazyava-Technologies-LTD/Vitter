@@ -7,6 +7,7 @@ import '../../core/desktop_shell.dart';
 import '../../core/file_cache.dart';
 import '../../core/update_service.dart';
 import '../../core/vitter_controller.dart';
+import '../theme.dart';
 import '../widgets/update_dialog.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -112,14 +113,49 @@ class _SettingsPageState extends State<SettingsPage> {
                                     radius: 20,
                                     child: Icon(Icons.person_rounded),
                                   ),
-                            title: Text(
-                              acc.displayName.isNotEmpty &&
-                                      !(ctrl.hideOwnPhone &&
-                                          acc.displayName == acc.phone)
-                                  ? acc.displayName
-                                  : (!ctrl.hideOwnPhone && acc.phone.isNotEmpty
-                                      ? acc.phone
-                                      : 'Viber'),
+                            title: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    acc.displayName.isNotEmpty &&
+                                            !(ctrl.hideOwnPhone &&
+                                                acc.displayName == acc.phone)
+                                        ? acc.displayName
+                                        : (!ctrl.hideOwnPhone &&
+                                                acc.phone.isNotEmpty
+                                            ? acc.phone
+                                            : 'Viber'),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (ctrl.showPlusBadge) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      gradient: const LinearGradient(
+                                        colors: [
+                                          Color(0xFF9C7CF8),
+                                          Color(0xFF6B59E8),
+                                        ],
+                                      ),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      'PLUS',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.6,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                             subtitle: Text(
                               [
@@ -159,6 +195,48 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 20),
                   ],
+
+                  // Viber Plus (Morphe UnlockViberPlusPatch)
+                  _SectionTitle(tr.settingsViberPlus),
+                  Card(
+                    elevation: 0,
+                    color: cs.surfaceContainerLow,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ListTile(
+                          leading: const Icon(Icons.auto_awesome_rounded),
+                          title: Text(tr.viberPlusAppIconTitle),
+                          subtitle: Text(tr.viberPlusAppIconDesc),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: Wrap(
+                            spacing: 12,
+                            runSpacing: 12,
+                            children: [
+                              for (final preset in ViberPlusIconPreset.all)
+                                _PlusIconTile(
+                                  preset: preset,
+                                  label: tr.viberPlusPresetName(preset.id),
+                                  selected: ctrl.viberPlusIconId == preset.id,
+                                  onTap: () =>
+                                      ctrl.setViberPlusIconId(preset.id),
+                                ),
+                            ],
+                          ),
+                        ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.verified_rounded),
+                          title: Text(tr.viberPlusBadgeTitle),
+                          subtitle: Text(tr.viberPlusBadgeDesc),
+                          value: ctrl.showPlusBadge,
+                          onChanged: ctrl.setShowPlusBadge,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
 
                   // Privacy
                   _SectionTitle(tr.settingsPrivacy),
@@ -458,6 +536,116 @@ class _SectionTitle extends StatelessWidget {
         style: theme.textTheme.titleSmall?.copyWith(
           color: theme.colorScheme.primary,
           fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
+class _PlusIconTile extends StatelessWidget {
+  const _PlusIconTile({
+    required this.preset,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ViberPlusIconPreset preset;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = Color(preset.iconBgArgb);
+    final fg = Color(preset.iconFgArgb);
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        child: SizedBox(
+          width: 72,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                width: 54,
+                height: 54,
+                padding: const EdgeInsets.all(2.5),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: selected ? cs.primary : Colors.transparent,
+                    width: 2.2,
+                  ),
+                ),
+                child: Stack(
+                  children: [
+                    Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12.5),
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Color.lerp(bg, Colors.white, 0.1) ?? bg,
+                            Color.lerp(bg, Colors.black, 0.14) ?? bg,
+                          ],
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          'V',
+                          style: TextStyle(
+                            color: fg,
+                            fontSize: 24,
+                            fontWeight: FontWeight.w800,
+                            height: 1,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (selected)
+                      Positioned(
+                        right: 2,
+                        bottom: 2,
+                        child: Container(
+                          width: 17,
+                          height: 17,
+                          decoration: BoxDecoration(
+                            color: cs.primary,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: cs.surface,
+                              width: 1.5,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.check_rounded,
+                            size: 11,
+                            color: cs.onPrimary,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

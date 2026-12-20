@@ -59,6 +59,8 @@ class VitterController extends ChangeNotifier {
   bool _keepEditHistory = true;
   bool _hideTypingStatus = false;
   bool _hideReadReceipts = false;
+  String _viberPlusIconId = 'classic';
+  bool _showPlusBadge = true;
   bool _autoDownloadPhotos = true;
   bool _autoDownloadVideos = false;
   bool _notificationsEnabled = true;
@@ -102,6 +104,8 @@ class VitterController extends ChangeNotifier {
   bool get keepEditHistory => _keepEditHistory;
   bool get hideTypingStatus => _hideTypingStatus;
   bool get hideReadReceipts => _hideReadReceipts;
+  String get viberPlusIconId => _viberPlusIconId;
+  bool get showPlusBadge => _showPlusBadge;
   bool get autoDownloadPhotos => _autoDownloadPhotos;
   bool get autoDownloadVideos => _autoDownloadVideos;
   bool get notificationsEnabled => _notificationsEnabled;
@@ -263,6 +267,20 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setViberPlusIconId(String id) {
+    if (_viberPlusIconId == id) return;
+    _viberPlusIconId = id;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
+  void setShowPlusBadge(bool value) {
+    if (_showPlusBadge == value) return;
+    _showPlusBadge = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
   void _syncPrivacyPrefsToCore() {
     _ffi?.command('set_privacy_prefs', {
       'keep_deleted': _keepDeletedMessages,
@@ -395,6 +413,11 @@ class VitterController extends ChangeNotifier {
           _keepEditHistory = decoded['keep_edit_history'] != false;
           _hideTypingStatus = decoded['hide_typing_status'] == true;
           _hideReadReceipts = decoded['hide_read_receipts'] == true;
+          final iconId = decoded['viber_plus_icon_id'] as String?;
+          if (iconId != null && iconId.isNotEmpty) {
+            _viberPlusIconId = iconId;
+          }
+          _showPlusBadge = decoded['show_plus_badge'] != false;
           _autoDownloadPhotos = decoded['auto_download_photos'] != false;
           _autoDownloadVideos = decoded['auto_download_videos'] == true;
           _notificationsEnabled = decoded['notifications_enabled'] != false;
@@ -449,6 +472,8 @@ class VitterController extends ChangeNotifier {
           'keep_edit_history': _keepEditHistory,
           'hide_typing_status': _hideTypingStatus,
           'hide_read_receipts': _hideReadReceipts,
+          'viber_plus_icon_id': _viberPlusIconId,
+          'show_plus_badge': _showPlusBadge,
           'auto_download_photos': _autoDownloadPhotos,
           'auto_download_videos': _autoDownloadVideos,
           'notifications_enabled': _notificationsEnabled,

@@ -33,6 +33,8 @@ class FlutterWindow : public Win32Window {
   void ShowTrayNotification(const std::wstring& title,
                             const std::wstring& body,
                             bool play_sound);
+  void ApplyCustomAppIcon(uint32_t bg_argb, uint32_t fg_argb);
+  void DestroyCustomIcons();
 
   // The project to run.
   flutter::DartProject project_;
@@ -46,6 +48,8 @@ class FlutterWindow : public Win32Window {
   bool tray_icon_added_ = false;
   bool minimize_to_tray_ = true;
   bool force_quit_ = false;
+  HICON custom_icon_big_ = nullptr;
+  HICON custom_icon_small_ = nullptr;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
