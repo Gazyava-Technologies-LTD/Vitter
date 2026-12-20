@@ -188,8 +188,24 @@ enum Command {
         bucket: String,
         is_photo: bool,
     },
+    SetChatArchived {
+        chat_id: String,
+        archived: bool,
+    },
+    ClearChatHistory {
+        chat_id: String,
+    },
+    DeleteChat {
+        chat_id: String,
+    },
     Logout,
     Shutdown,
+}
+
+enum IncomingAction {
+    ReconnectActivated([u8; 20], [u8; 32]),
+    DisconnectReconnect,
+    UnlinkedLogout,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -657,27 +673,22 @@ impl VitterEngine {
     }
 
     pub fn set_chat_archived(&self, chat_id: &str, archived: bool) {
-        if let Ok(mut s) = self.shared.lock() {
-            let _ = s.storage.set_chat_archived(chat_id, archived);
-            s.push_event(CoreEvent::ChatsUpdated);
-        }
+        let _ = self.cmd_tx.send(Command::SetChatArchived {
+            chat_id: chat_id.to_string(),
+            archived,
+        });
     }
 
     pub fn clear_chat_history(&self, chat_id: &str) {
-        if let Ok(mut s) = self.shared.lock() {
-            let _ = s.storage.clear_chat_history(chat_id);
-            s.push_event(CoreEvent::MessagesUpdated {
-                chat_id: chat_id.to_string(),
-            });
-            s.push_event(CoreEvent::ChatsUpdated);
-        }
+        let _ = self.cmd_tx.send(Command::ClearChatHistory {
+            chat_id: chat_id.to_string(),
+        });
     }
 
     pub fn delete_chat(&self, chat_id: &str) {
-        if let Ok(mut s) = self.shared.lock() {
-            let _ = s.storage.delete_chat(chat_id);
-            s.push_event(CoreEvent::ChatsUpdated);
-        }
+        let _ = self.cmd_tx.send(Command::DeleteChat {
+            chat_id: chat_id.to_string(),
+        });
     }
 
     pub fn add_contact(&self, phone: String, name: String) {
@@ -968,24 +979,36 @@ async fn run_engine_loop(
                                 &hdr,
                                 &body,
                             ).await;
-                            if let Some((new_udid, new_key)) = should_reconnect {
-                                // Activation succeeded! Reconnect with the real device key.
-                                drop(conn.take());
-                                active_udid = new_udid;
-                                match connect_authenticated(&shared, &new_udid, &new_key).await {
-                                    Ok((c, ka)) => {
-                                        keep_alive_secs = ka.clamp(15, 60);
-                                        ka_interval = new_ka_interval(keep_alive_secs);
-                                        conn = Some(c);
-                                    }
-                                    Err(e) => {
-                                        trace_log(&shared, &format!("POST_ACT_CONNECT_ERR: {e}"));
-                                        reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                                        if let Ok(mut s) = shared.lock() {
-                                            s.set_state("error", false, &e.to_string());
+                            match should_reconnect {
+                                Some(IncomingAction::ReconnectActivated(new_udid, new_key)) => {
+                                    // Activation succeeded! Reconnect with the real device key.
+                                    drop(conn.take());
+                                    active_udid = new_udid;
+                                    match connect_authenticated(&shared, &new_udid, &new_key).await {
+                                        Ok((c, ka)) => {
+                                            keep_alive_secs = ka.clamp(15, 60);
+                                            ka_interval = new_ka_interval(keep_alive_secs);
+                                            conn = Some(c);
+                                        }
+                                        Err(e) => {
+                                            trace_log(&shared, &format!("POST_ACT_CONNECT_ERR: {e}"));
+                                            reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                            if let Ok(mut s) = shared.lock() {
+                                                s.set_state("error", false, &e.to_string());
+                                            }
                                         }
                                     }
                                 }
+                                Some(IncomingAction::DisconnectReconnect) => {
+                                    drop(conn.take());
+                                    reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                }
+                                Some(IncomingAction::UnlinkedLogout) => {
+                                    drop(conn.take());
+                                    pending_qr = None;
+                                    reconnect_at = None;
+                                }
+                                None => {}
                             }
                         }
                         Err(e) => {
@@ -1991,6 +2014,7 @@ async fn handle_command(
             false
         }
         Command::ToggleReaction { token, emoji } => {
+            let mut reaction_ctx: Option<(String, bool)> = None;
             if let Ok(mut s) = shared.lock() {
                 let actor = if s.status.display_name.is_empty() {
                     "You".to_string()
@@ -1998,8 +2022,46 @@ async fn handle_command(
                     s.status.display_name.clone()
                 };
                 if let Ok(Some(cid)) = s.storage.toggle_message_reaction(token, &emoji, &actor) {
+                    let added = s
+                        .storage
+                        .get_message_by_token(token)
+                        .and_then(|m| {
+                            serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(
+                                &m.reactions,
+                            )
+                            .ok()
+                        })
+                        .and_then(|map| map.get(&emoji).map(|v| v.iter().any(|x| x == &actor)))
+                        .unwrap_or(true);
+                    reaction_ctx = Some((cid.clone(), added));
                     s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                 }
+            }
+            if let (Some((cid, added)), Some(sn)) = (reaction_ctx, conn.as_mut()) {
+                let gid = if cid.starts_with("group:") {
+                    cid.trim_start_matches("group:").parse::<u64>().unwrap_or(0)
+                } else {
+                    0
+                };
+                let seq = sn.alloc_seq();
+                let body = encode_like_group_message(
+                    active_udid,
+                    gid,
+                    token,
+                    seq,
+                    if added { 1 } else { 0 },
+                    0,
+                    0,
+                    &emoji,
+                );
+                let ok = sn
+                    .send_packet(OP_LIKE_GROUP_MESSAGE, seq, 0, &body)
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!("TX_REACTION_335: gid={gid} tok={token} added={added} ok={ok}"),
+                );
             }
             false
         }
@@ -2015,33 +2077,57 @@ async fn handle_command(
                 });
                 s.push_event(CoreEvent::ChatsUpdated);
             }
-            if chat_id.starts_with("group:") {
-                if let Some(sn) = conn.as_mut() {
+            if let Some(sn) = conn.as_mut() {
+                let seq = sn.alloc_seq();
+                let pin_info = serde_json::json!({
+                    "pin": {
+                        "action": if pinned { "create" } else { "delete" },
+                        "token": token.to_string(),
+                    }
+                })
+                .to_string();
+                let opts = SendMessageOptions {
+                    msg_info: &pin_info,
+                    ex_flags: if pinned { 1 << 0 } else { 1 << 1 },
+                    ..Default::default()
+                };
+                if chat_id.starts_with("group:") {
                     let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
-                    let seq = sn.alloc_seq();
-                    let pin_info = serde_json::json!({
-                        "pin": {
-                            "action": if pinned { "create" } else { "delete" },
-                            "token": token.to_string(),
-                        }
-                    })
-                    .to_string();
-                    let opts = SendMessageOptions {
-                        msg_info: &pin_info,
-                        ex_flags: if pinned { 1 << 0 } else { 1 << 1 },
-                        ..Default::default()
-                    };
                     let body = encode_send_group_message_with_options(active_udid, gid, seq, "", &opts);
                     let _ = sn.send_packet(OP_SEND_GROUP_MSG, seq, 0, &body).await;
+                } else {
+                    let to_number = resolve_outgoing_peer(shared, &chat_id);
+                    if !to_number.is_empty() {
+                        let body = encode_send_message_with_options(active_udid, &to_number, "", seq, &opts);
+                        let _ = sn.send_packet(OP_SEND_MESSAGE, seq, 0, &body).await;
+                    }
                 }
             }
             false
         }
         Command::ToggleNoteChecked { token } => {
+            let mut checked_state: Option<bool> = None;
             if let Ok(mut s) = shared.lock() {
                 if let Ok(Some(cid)) = s.storage.toggle_note_checked(token) {
+                    checked_state = s
+                        .storage
+                        .get_message_by_token(token)
+                        .map(|m| m.note_checked);
                     s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                 }
+            }
+            if let (Some(checked), Some(sn)) = (checked_state, conn.as_mut()) {
+                let sync_json = serde_json::json!({
+                    "Action": "NoteCheck",
+                    "Token": token.to_string(),
+                    "Checked": checked,
+                })
+                .to_string();
+                let (ok, enc) = send_sync_history_json(shared, sn, active_udid, &sync_json).await;
+                trace_log(
+                    shared,
+                    &format!("TX_NOTE_CHECK_483: tok={token} checked={checked} ok={ok} enc={enc}"),
+                );
             }
             false
         }
@@ -2049,6 +2135,7 @@ async fn handle_command(
             token,
             option_index,
         } => {
+            let mut poll_chat_id: Option<String> = None;
             if let Ok(mut s) = shared.lock() {
                 let voter = if s.status.phone_number.is_empty() {
                     "You".to_string()
@@ -2056,7 +2143,33 @@ async fn handle_command(
                     s.status.phone_number.clone()
                 };
                 if let Ok(Some(cid)) = s.storage.vote_poll(token, option_index, &voter) {
+                    poll_chat_id = Some(cid.clone());
                     s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
+                }
+            }
+            if let (Some(cid), Some(sn)) = (poll_chat_id, conn.as_mut()) {
+                if cid.starts_with("group:") {
+                    let gid = cid.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
+                    if gid > 0 {
+                        let seq = sn.alloc_seq();
+                        let vote_info = serde_json::json!({
+                            "poll_vote": {
+                                "token": token.to_string(),
+                                "option": option_index,
+                            }
+                        })
+                        .to_string();
+                        let opts = SendMessageOptions {
+                            msg_info: &vote_info,
+                            ..Default::default()
+                        };
+                        let body = encode_send_group_message_with_options(active_udid, gid, seq, "", &opts);
+                        let ok = sn.send_packet(OP_SEND_GROUP_MSG, seq, 0, &body).await.is_ok();
+                        trace_log(
+                            shared,
+                            &format!("TX_VOTE_POLL: gid={gid} tok={token} opt={option_index} ok={ok}"),
+                        );
+                    }
                 }
             }
             false
@@ -2512,6 +2625,101 @@ async fn handle_command(
             });
             false
         }
+        Command::SetChatArchived { chat_id, archived } => {
+            if let Ok(mut s) = shared.lock() {
+                let _ = s.storage.set_chat_archived(&chat_id, archived);
+                s.push_event(CoreEvent::ChatsUpdated);
+            }
+            if let Some(sn) = conn.as_mut() {
+                let sync_json = serde_json::json!({
+                    "Action": "ChatArchive",
+                    "ChatId": chat_id,
+                    "Archived": archived,
+                })
+                .to_string();
+                let (ok, enc) = send_sync_history_json(shared, sn, active_udid, &sync_json).await;
+                trace_log(
+                    shared,
+                    &format!("TX_CHAT_ARCHIVE_483: archived={archived} ok={ok} enc={enc}"),
+                );
+            }
+            false
+        }
+        Command::ClearChatHistory { chat_id } => {
+            let last_tok = if let Ok(mut s) = shared.lock() {
+                let tok = s.storage.get_last_message_token(&chat_id).unwrap_or(0);
+                let _ = s.storage.clear_chat_history(&chat_id);
+                s.push_event(CoreEvent::MessagesUpdated {
+                    chat_id: chat_id.clone(),
+                });
+                s.push_event(CoreEvent::ChatsUpdated);
+                tok
+            } else {
+                0
+            };
+            if let Some(sn) = conn.as_mut() {
+                if last_tok > 0 {
+                    let seq = sn.alloc_seq();
+                    if chat_id.starts_with("group:") {
+                        let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
+                        if gid > 0 {
+                            let body = encode_sync_group(active_udid, gid, 1 << 2, last_tok, seq);
+                            let _ = sn.send_packet(OP_SYNC_GROUP, seq, 0, &body).await;
+                        }
+                    } else {
+                        let peer = resolve_outgoing_peer(shared, &chat_id);
+                        if !peer.is_empty() {
+                            let body = encode_sync_conversation(active_udid, &peer, last_tok, 1 << 2, seq);
+                            let _ = sn.send_packet(OP_SYNC_CONVERSATION, seq, 0, &body).await;
+                        }
+                    }
+                }
+                let sync_json = serde_json::json!({
+                    "Action": "ClearChat",
+                    "ChatId": chat_id,
+                    "LastToken": last_tok.to_string(),
+                })
+                .to_string();
+                let _ = send_sync_history_json(shared, sn, active_udid, &sync_json).await;
+            }
+            false
+        }
+        Command::DeleteChat { chat_id } => {
+            let last_tok = if let Ok(mut s) = shared.lock() {
+                let tok = s.storage.get_last_message_token(&chat_id).unwrap_or(0);
+                let _ = s.storage.delete_chat(&chat_id);
+                s.push_event(CoreEvent::ChatsUpdated);
+                tok
+            } else {
+                0
+            };
+            if let Some(sn) = conn.as_mut() {
+                if last_tok > 0 {
+                    let seq = sn.alloc_seq();
+                    if chat_id.starts_with("group:") {
+                        let gid = chat_id.trim_start_matches("group:").parse::<u64>().unwrap_or(0);
+                        if gid > 0 {
+                            let body = encode_sync_group(active_udid, gid, 1 << 2, last_tok, seq);
+                            let _ = sn.send_packet(OP_SYNC_GROUP, seq, 0, &body).await;
+                        }
+                    } else {
+                        let peer = resolve_outgoing_peer(shared, &chat_id);
+                        if !peer.is_empty() {
+                            let body = encode_sync_conversation(active_udid, &peer, last_tok, 1 << 2, seq);
+                            let _ = sn.send_packet(OP_SYNC_CONVERSATION, seq, 0, &body).await;
+                        }
+                    }
+                }
+                let sync_json = serde_json::json!({
+                    "Action": "DeleteChat",
+                    "ChatId": chat_id,
+                    "LastToken": last_tok.to_string(),
+                })
+                .to_string();
+                let _ = send_sync_history_json(shared, sn, active_udid, &sync_json).await;
+            }
+            false
+        }
         Command::Logout => {
             *conn = None;
             *pending_qr = None;
@@ -2534,7 +2742,7 @@ async fn handle_command(
 }
 
 /// Processes one incoming SN packet.
-/// Returns `Some((udid, real_user_key))` when QR secondary activation completes and we must reconnect.
+/// Returns `Some(IncomingAction)` when the connection must reconnect or reset session.
 async fn handle_incoming_packet(
     shared: &Arc<Mutex<SharedState>>,
     web: &WebApiClient,
@@ -2543,7 +2751,7 @@ async fn handle_incoming_packet(
     pending_qr: &mut Option<(QrKeyPair, [u8; 20], String)>,
     hdr: &crate::codec::PacketHeader,
     body: &[u8],
-) -> Option<([u8; 20], [u8; 32])> {
+) -> Option<IncomingAction> {
     let opcode = hdr.opcode;
     trace_log(
         shared,
@@ -2673,7 +2881,7 @@ async fn handle_incoming_packet(
                                 s.status.member_id = act.member_id;
                                 s.status.activated = true;
                             }
-                            return Some((qr_udid, real_key));
+                            return Some(IncomingAction::ReconnectActivated(qr_udid, real_key));
                         }
                         Err(e) => {
                             if let Ok(mut s) = shared.lock() {
@@ -3606,7 +3814,8 @@ async fn handle_incoming_packet(
                 if decrypted_ok {
                     // Let SN process TX 292 before reconnecting with the newly unlocked E2EE identity key.
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    return reconnect_creds;
+                    return reconnect_creds
+                        .map(|(u, k)| IncomingAction::ReconnectActivated(u, k));
                 }
             }
             None
@@ -5539,18 +5748,45 @@ async fn handle_incoming_packet(
             None
         }
 
-        // DisconnectNotification (5) & SecondaryUnregisteredNotify (191)
-        OP_DISCONNECT_NOTIFICATION | OP_SECONDARY_UNREGISTERED_NOTIFY => {
+        // DisconnectNotification (5): server requests reconnect
+        OP_DISCONNECT_NOTIFICATION => {
             trace_log(
                 shared,
-                &format!(
-                    "DECODE {}: {} len={}",
-                    hdr.opcode,
-                    non_call_opcode_name(hdr.opcode).unwrap_or("Disconnect"),
-                    body.len()
-                ),
+                &format!("DECODE 5: DisconnectNotification len={}", body.len()),
             );
-            None
+            if let Ok(mut s) = shared.lock() {
+                if s.status.activated {
+                    s.set_state("connecting", false, "");
+                }
+            }
+            Some(IncomingAction::DisconnectReconnect)
+        }
+
+        // SecondaryUnregisteredNotify (191): device was unlinked from primary phone -> reset session
+        OP_SECONDARY_UNREGISTERED_NOTIFY => {
+            trace_log(
+                shared,
+                &format!("DECODE 191: SecondaryUnregisteredNotify len={}", body.len()),
+            );
+            if let Ok(mut s) = shared.lock() {
+                let _ = s.storage.clear_account();
+                s.e2ee = E2eeState::default();
+                let path = s.e2ee_path.clone();
+                s.e2ee.save(&path);
+                s.status.activated = false;
+                s.status.phone_number.clear();
+                s.status.member_id.clear();
+                s.status.display_name.clear();
+                s.status.avatar_download_id.clear();
+                s.status.avatar_local_path.clear();
+                s.status.qr_uri.clear();
+                s.set_state("logged_out", false, "Device was unlinked from your phone");
+                s.push_event(CoreEvent::Error {
+                    message: "Device was unlinked from your phone. Please scan the QR code again."
+                        .to_string(),
+                });
+            }
+            Some(IncomingAction::UnlinkedLogout)
         }
 
         op => {

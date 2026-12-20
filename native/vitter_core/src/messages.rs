@@ -1197,6 +1197,29 @@ pub fn encode_group_message_like_ack(like_token: u64) -> Vec<u8> {
     like_token.to_le_bytes().to_vec()
 }
 
+/// `CLikeGroupMessageMsg` (opcode 335 / `0x14F`): send or remove a reaction/like on a message.
+pub fn encode_like_group_message(
+    udid: &[u8; 20],
+    group_id: u64,
+    message_token: u64,
+    seq: u32,
+    action: u8, // 1 = add reaction, 0 = remove reaction
+    action_type: u32,
+    reaction: u32,
+    emoji: &str,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u64(message_token);
+    w.write_u32(seq);
+    w.write_u8(action);
+    w.write_u32(action_type);
+    w.write_u32(reaction);
+    w.write_string(emoji);
+    w.into_bytes()
+}
+
 /// `CMessageDeliveredMsg` (opcode 85).
 #[derive(Debug, Clone)]
 pub struct MessageDeliveredMsg {
@@ -4189,5 +4212,13 @@ mod tests {
         assert_eq!(encode_send_again_messages_ack(42).len(), 8);
         assert_eq!(non_call_opcode_name(382), Some("CSyncPeerTrustTimestampRecvMsg"));
         assert_eq!(non_call_opcode_name(46), None); // call opcode excluded
+
+        // 9. OP 335 CLikeGroupMessageMsg encoder
+        let like_bytes = encode_like_group_message(&udid, 12345, 999888, 7, 1, 0, 0, "👍");
+        assert_eq!(&like_bytes[0..20], &udid);
+        assert_eq!(u64::from_le_bytes(like_bytes[20..28].try_into().unwrap()), 12345);
+        assert_eq!(u64::from_le_bytes(like_bytes[28..36].try_into().unwrap()), 999888);
+        assert_eq!(u32::from_le_bytes(like_bytes[36..40].try_into().unwrap()), 7);
+        assert_eq!(like_bytes[40], 1);
     }
 }

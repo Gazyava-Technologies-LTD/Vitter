@@ -718,6 +718,42 @@ impl E2eeState {
         Some((ct, tag, rmap))
     }
 
+    /// Encrypts a 1:1 outgoing payload for an established peer device ratchet session (`peer_cid`),
+    /// returning `(ciphertext, auth_tag, 56-byte ratchet header)`.
+    /// Compatible with `decrypt_peer_306`.
+    pub fn encrypt_peer_message(
+        &mut self,
+        peer_cid: u32,
+        plaintext: &[u8],
+        nonce_lo: u32,
+    ) -> Option<(Vec<u8>, [u8; 16], [u8; 56])> {
+        let sess = self.peer_sessions.get_mut(&peer_cid)?;
+        let mut msg_key = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut msg_key);
+        let nonce = ((peer_cid as u64) << 32) | (nonce_lo as u64);
+        let (ct, tag) = encrypt_viber_payload(&msg_key, plaintext, nonce);
+        let ratchet = sess.encrypt_msg_key(&msg_key);
+        Some((ct, tag, ratchet))
+    }
+
+    /// Encrypts an outgoing group payload using our established symmetric group chain key
+    /// for `(group_id, sender_cid)`, advancing the ratchet counter by 1.
+    /// Returns `(ciphertext, auth_tag, used_counter)`. Compatible with `decrypt_group_312_payload`.
+    pub fn encrypt_group_message(
+        &mut self,
+        group_id: u64,
+        sender_cid: u32,
+        plaintext: &[u8],
+        nonce_lo: u32,
+    ) -> Option<(Vec<u8>, [u8; 16], u32)> {
+        let st = self.group_keys.get_mut(&group_id)?;
+        let target_counter = st.counter.saturating_add(1);
+        let msg_key = st.derive_key_for(target_counter)?;
+        let nonce = ((sender_cid as u64) << 32) | (nonce_lo as u64);
+        let (ct, tag) = encrypt_viber_payload(&msg_key, plaintext, nonce);
+        Some((ct, tag, target_counter))
+    }
+
     /// Decrypts a `CGroupChangedMsg (114)` `SecurityAttributes` payload to extract the 16-byte
     /// symmetric group chain key (`0x1410d2080..0x1410d2227` + `0x1410f2d20`) and stores it in `group_keys`.
     pub fn decrypt_group_key_114(
@@ -987,5 +1023,17 @@ mod tests {
             .expect("decrypt out-of-order 114");
         assert_eq!(st.group_keys[&9999].counter, 4871);
         assert_eq!(st.group_keys[&9999].chain_key, [0x7Eu8; 16]);
+
+        // Outgoing group message encryption roundtrips through decrypt_group_312_payload
+        let mut peer_st = E2eeState::default();
+        peer_st.group_keys.insert(9999, st.group_keys[&9999].clone());
+        let (gct, gtag, used_ctr) = st
+            .encrypt_group_message(9999, 222, b"hello group e2ee", 77)
+            .expect("encrypt group");
+        assert_eq!(used_ctr, 4872);
+        let gpt = peer_st
+            .decrypt_group_312_payload(9999, 222, 77, used_ctr, &gct, &gtag)
+            .expect("decrypt group");
+        assert_eq!(gpt, b"hello group e2ee");
     }
 }
