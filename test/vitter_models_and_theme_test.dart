@@ -79,6 +79,10 @@ void main() {
       expect(en.deletedBySenderBadge, 'Deleted by sender');
       expect(ru.viberPlusPresetName('gold'), 'Золото');
       expect(en.viberPlusPresetName('gold'), 'Gold');
+      expect(ru.onlineNowLabel, 'в сети');
+      expect(ru.offlineLabel, 'не в сети');
+      expect(en.onlineNowLabel, 'online');
+      expect(en.offlineLabel, 'offline');
     });
   });
 }

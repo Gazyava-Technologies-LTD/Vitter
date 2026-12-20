@@ -110,7 +110,7 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
 
   String _formatOnlineSubtitle(ViberOnlineStatus st, AppStrings tr) {
     if (st.isOnline) return tr.onlineNowLabel;
-    if (st.lastOnlineMs <= 0) return '';
+    if (st.lastOnlineMs <= 0) return tr.offlineLabel;
     final dt = DateTime.fromMillisecondsSinceEpoch(st.lastOnlineMs).toLocal();
     final now = DateTime.now();
     final hh = dt.hour.toString().padLeft(2, '0');
@@ -718,13 +718,23 @@ class _ViberProfilePanelState extends State<ViberProfilePanel> {
     final avatarPath =
         m.avatarPath.isNotEmpty ? m.avatarPath : (contact?.avatarPath ?? '');
     final directPeer = displayPhone.isNotEmpty ? displayPhone : m.contactId;
+    final onlineStatus = widget.controller.onlineStatusFor(directPeer);
+    final onlineText =
+        onlineStatus != null ? _formatOnlineSubtitle(onlineStatus, tr) : '';
+    final memberSubtitle = [
+      if (onlineText.isNotEmpty) onlineText,
+      if (m.isAdmin) tr.adminBadge,
+    ].join(' · ');
 
     return ListView(
       padding: EdgeInsets.zero,
       children: [
         _buildHeroHeader(
           title: m.name,
-          subtitle: m.isAdmin ? tr.adminBadge : '',
+          subtitle: memberSubtitle,
+          subtitleColor: onlineStatus?.isOnline == true
+              ? viber.onlineGreen
+              : Colors.white70,
           imagePath: avatarPath,
           viber: viber,
           showBack: true,

@@ -19,6 +19,9 @@ class VitterController extends ChangeNotifier {
   Timer? _qrExpiryTimer;
   Timer? _typingStopTimer;
   Timer? _syncSafetyTimer;
+  Timer? _onlinePollTimer;
+  DateTime? _lastBatchOnlineFetchAt;
+  bool _initialOnlineFetched = false;
   final Map<String, Timer> _typingClearTimers = {};
 
   bool _disposed = false;
@@ -136,12 +139,113 @@ class VitterController extends ChangeNotifier {
 
   List<ViberChat> get filteredBusinessChats => _filterChatList(businessChats);
 
-  ViberOnlineStatus? onlineStatusFor(String phone) {
-    if (phone.isEmpty) return null;
-    final clean = phone.startsWith('+') ? phone.substring(1) : phone;
-    return _onlineByPhone[phone] ??
+  ViberOnlineStatus? onlineStatusFor(String phoneOrId) {
+    if (phoneOrId.isEmpty) return null;
+    final clean =
+        phoneOrId.startsWith('+') ? phoneOrId.substring(1) : phoneOrId;
+    final direct = _onlineByPhone[phoneOrId] ??
         _onlineByPhone['+$clean'] ??
         _onlineByPhone[clean];
+    if (direct != null) return direct;
+
+    final contact = lookupContact(phoneOrId);
+    if (contact != null) {
+      if (contact.phoneNumber.isNotEmpty) {
+        final cClean = contact.phoneNumber.startsWith('+')
+            ? contact.phoneNumber.substring(1)
+            : contact.phoneNumber;
+        final byPhone = _onlineByPhone[contact.phoneNumber] ??
+            _onlineByPhone['+$cClean'] ??
+            _onlineByPhone[cClean];
+        if (byPhone != null) return byPhone;
+      }
+      if (contact.memberId.isNotEmpty) {
+        final byMid = _onlineByPhone[contact.memberId];
+        if (byMid != null) return byMid;
+      }
+    }
+    return null;
+  }
+
+  /// Requests online / last-seen status in batches from Viber SN (`OP 158 -> OP 159`)
+  /// for the active direct chat, top direct chats, and optionally contacts.
+  void refreshOnlineStatuses({
+    List<String>? extraPhones,
+    bool includeContacts = false,
+    bool force = false,
+  }) {
+    final ffi = _ffi;
+    if (ffi == null ||
+        _disposed ||
+        _phase != ViberSessionPhase.authenticated ||
+        !_account.connected) {
+      return;
+    }
+    final now = DateTime.now();
+    if (!force &&
+        extraPhones == null &&
+        _lastBatchOnlineFetchAt != null &&
+        now.difference(_lastBatchOnlineFetchAt!).inSeconds < 20) {
+      return;
+    }
+
+    final targets = <String>{};
+    void addTarget(String raw) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return;
+      final contact = lookupContact(trimmed);
+      if (contact != null && contact.phoneNumber.isNotEmpty) {
+        targets.add(contact.phoneNumber);
+      } else {
+        targets.add(trimmed);
+      }
+    }
+
+    if (extraPhones != null) {
+      for (final p in extraPhones) {
+        addTarget(p);
+      }
+    }
+
+    final current = selectedChat;
+    if (current != null &&
+        !current.isGroup &&
+        !current.isBusiness &&
+        !current.isMyNotes) {
+      addTarget(current.peerNumber);
+    }
+
+    if (extraPhones == null) {
+      _lastBatchOnlineFetchAt = now;
+      var chatCount = 0;
+      for (final c in _chats) {
+        if (c.isGroup || c.isBusiness || c.isMyNotes || c.peerNumber.isEmpty) {
+          continue;
+        }
+        addTarget(c.peerNumber);
+        chatCount++;
+        if (chatCount >= 30) break;
+      }
+      if (includeContacts) {
+        var contactCount = 0;
+        for (final c in _contacts) {
+          if (c.phoneNumber.isEmpty) continue;
+          addTarget(c.phoneNumber);
+          contactCount++;
+          if (contactCount >= 40) break;
+        }
+      }
+    }
+
+    if (targets.isEmpty) return;
+    final list = targets.toList();
+    const chunkSize = 25;
+    for (var i = 0; i < list.length; i += chunkSize) {
+      final end = (i + chunkSize < list.length) ? i + chunkSize : list.length;
+      ffi.command('request_last_online', {
+        'phones': list.sublist(i, end),
+      });
+    }
   }
 
   void setShowArchived(bool value) {
@@ -561,6 +665,11 @@ class VitterController extends ChangeNotifier {
       const Duration(milliseconds: 100),
       (_) => _drainEvents(),
     );
+    _onlinePollTimer?.cancel();
+    _onlinePollTimer = Timer.periodic(
+      const Duration(seconds: 45),
+      (_) => refreshOnlineStatuses(),
+    );
   }
 
   void _drainEvents() {
@@ -719,6 +828,15 @@ class VitterController extends ChangeNotifier {
             _onlineByPhone[phone] = st;
             _onlineByPhone[clean] = st;
             _onlineByPhone['+$clean'] = st;
+            final contact = lookupContact(phone) ?? lookupContact('+$clean');
+            if (contact != null) {
+              if (contact.memberId.isNotEmpty) {
+                _onlineByPhone[contact.memberId] = st;
+              }
+              if (contact.id.isNotEmpty) {
+                _onlineByPhone[contact.id] = st;
+              }
+            }
           }
           break;
 
@@ -776,6 +894,10 @@ class VitterController extends ChangeNotifier {
         _syncStatusFromCore();
       }
       if (needChats) _reloadChats();
+      if (_account.connected && !_initialOnlineFetched && _chats.isNotEmpty) {
+        _initialOnlineFetched = true;
+        refreshOnlineStatuses(force: true);
+      }
       final cid = _selectedChatId;
       if (cid != null) {
         if (needParticipants) _reloadParticipants(cid);
@@ -1477,18 +1599,23 @@ class VitterController extends ChangeNotifier {
       _reloadParticipants(chatId);
       _reloadMessages(chatId);
 
-      // Throttle network metadata requests (GroupInfo / LastOnline) to once per 2 minutes per chat.
+      // Throttle GroupInfo to 2 minutes, but refresh 1:1 LastOnline more frequently (20s).
       final now = DateTime.now();
       final lastFetch = _chatMetaFetchedAt[chatId];
-      if (lastFetch == null || now.difference(lastFetch).inSeconds >= 120) {
-        _chatMetaFetchedAt[chatId] = now;
-        final chat = selectedChat;
-        if (chat != null && chat.isGroup && chat.groupId > 0) {
+      final chat = selectedChat;
+      if (chat != null && chat.isGroup && chat.groupId > 0) {
+        if (lastFetch == null || now.difference(lastFetch).inSeconds >= 120) {
+          _chatMetaFetchedAt[chatId] = now;
           ffi.requestGroupInfo(chat.groupId);
-        } else if (chat != null && !chat.isGroup && chat.peerNumber.isNotEmpty) {
-          ffi.command('request_last_online', {
-            'phones': [chat.peerNumber],
-          });
+        }
+      } else if (chat != null &&
+          !chat.isGroup &&
+          !chat.isBusiness &&
+          !chat.isMyNotes &&
+          chat.peerNumber.isNotEmpty) {
+        if (lastFetch == null || now.difference(lastFetch).inSeconds >= 20) {
+          _chatMetaFetchedAt[chatId] = now;
+          refreshOnlineStatuses(extraPhones: [chat.peerNumber], force: true);
         }
       }
     }
@@ -1891,6 +2018,7 @@ class VitterController extends ChangeNotifier {
     _qrExpiryTimer?.cancel();
     _typingStopTimer?.cancel();
     _syncSafetyTimer?.cancel();
+    _onlinePollTimer?.cancel();
     for (final t in _typingClearTimers.values) {
       t.cancel();
     }

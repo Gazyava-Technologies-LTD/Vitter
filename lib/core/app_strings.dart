@@ -280,6 +280,7 @@ class AppStrings {
   String get globalSearchEmpty =>
       isRu ? 'Введите запрос для поиска по всем чатам' : 'Type to search across all chats';
   String get onlineNowLabel => isRu ? 'в сети' : 'online';
+  String get offlineLabel => isRu ? 'не в сети' : 'offline';
   String lastSeenLabel(String time) =>
       isRu ? 'был(а) в сети $time' : 'last seen $time';
   String get archivedChatsLabel => isRu ? 'Архив' : 'Archived';

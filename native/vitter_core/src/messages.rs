@@ -3654,10 +3654,14 @@ impl GetLastOnlineReplyMsg {
             let phone = r.read_string_or_default();
             let is_online = r.read_u8_or_default() != 0;
             let raw_ts = r.read_u64_or_default();
-            let last_online_ms = if raw_ts > 100_000_000_000 {
+            let last_online_ms = if raw_ts == 0 || raw_ts == u64::MAX || raw_ts == u32::MAX as u64 {
+                0
+            } else if (1_000_000_000_000..=4_102_444_800_000).contains(&raw_ts) {
                 raw_ts as i64
+            } else if (1_000_000_000..=4_102_444_800).contains(&raw_ts) {
+                (raw_ts * 1000) as i64
             } else {
-                (raw_ts.saturating_mul(1000)) as i64
+                0
             };
             if !phone.is_empty() {
                 entries.push(LastOnlineEntry {
@@ -4220,5 +4224,29 @@ mod tests {
         assert_eq!(u64::from_le_bytes(like_bytes[28..36].try_into().unwrap()), 999888);
         assert_eq!(u32::from_le_bytes(like_bytes[36..40].try_into().unwrap()), 7);
         assert_eq!(like_bytes[40], 1);
+
+        // 10. OP 159 CGetLastOnlineReplyMsg decoder (online, sec, ms, sentinel)
+        let mut w = Writer::new();
+        w.write_raw(&udid);
+        w.write_u16(3);
+        w.write_string("+375291112233");
+        w.write_u8(1);
+        w.write_u64(0);
+        w.write_string("+375294445566");
+        w.write_u8(0);
+        w.write_u64(1_797_785_000);
+        w.write_string("+375297778899");
+        w.write_u8(0);
+        w.write_u64(u64::MAX);
+        w.write_u32(42);
+        w.write_u8(0);
+        let lo = GetLastOnlineReplyMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(lo.entries.len(), 3);
+        assert!(lo.entries[0].is_online);
+        assert_eq!(lo.entries[0].last_online_ms, 0);
+        assert!(!lo.entries[1].is_online);
+        assert_eq!(lo.entries[1].last_online_ms, 1_797_785_000_000);
+        assert!(!lo.entries[2].is_online);
+        assert_eq!(lo.entries[2].last_online_ms, 0);
     }
 }

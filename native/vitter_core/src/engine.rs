@@ -3378,9 +3378,15 @@ async fn handle_incoming_packet(
         // GetLastOnlineReply (159)
         OP_GET_LAST_ONLINE_REPLY => {
             if let Ok(rep) = GetLastOnlineReplyMsg::decode(body) {
+                let online_count = rep.entries.iter().filter(|e| e.is_online).count();
                 trace_log(
                     shared,
-                    &format!("DECODE 159: entries={} status={}", rep.entries.len(), rep.status),
+                    &format!(
+                        "DECODE 159: entries={} online={} status={}",
+                        rep.entries.len(),
+                        online_count,
+                        rep.status
+                    ),
                 );
                 if let Ok(mut s) = shared.lock() {
                     for e in rep.entries {

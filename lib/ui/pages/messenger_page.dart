@@ -872,7 +872,7 @@ class _MessengerPageState extends State<MessengerPage> {
 
   String _formatOnlineSubtitle(ViberOnlineStatus st, AppStrings tr) {
     if (st.isOnline) return tr.onlineNowLabel;
-    if (st.lastOnlineMs <= 0) return '';
+    if (st.lastOnlineMs <= 0) return tr.offlineLabel;
     final dt = DateTime.fromMillisecondsSinceEpoch(st.lastOnlineMs).toLocal();
     final now = DateTime.now();
     final hh = dt.hour.toString().padLeft(2, '0');
@@ -883,6 +883,35 @@ class _MessengerPageState extends State<MessengerPage> {
     final dd = dt.day.toString().padLeft(2, '0');
     final mo = dt.month.toString().padLeft(2, '0');
     return tr.lastSeenLabel('$dd.$mo $hh:$mm');
+  }
+
+  Widget _withOnlineDot(
+    Widget avatar,
+    bool isOnline,
+    ViberColors viber,
+    Color ringColor, {
+    double dotSize = 11,
+  }) {
+    if (!isOnline) return avatar;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        avatar,
+        Positioned(
+          right: -0.5,
+          bottom: -0.5,
+          child: Container(
+            width: dotSize,
+            height: dotSize,
+            decoration: BoxDecoration(
+              color: viber.onlineGreen,
+              shape: BoxShape.circle,
+              border: Border.all(color: ringColor, width: 2),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   void _openChatInfo() {
@@ -908,6 +937,13 @@ class _MessengerPageState extends State<MessengerPage> {
   }
 
   void _openMemberProfile(ViberMember member) {
+    final target = member.phone.isNotEmpty ? member.phone : member.contactId;
+    if (target.isNotEmpty) {
+      widget.controller.refreshOnlineStatuses(
+        extraPhones: [target],
+        force: true,
+      );
+    }
     setState(() {
       _profileMode = ProfilePanelMode.memberProfile;
       _profileMember = member;
@@ -1579,7 +1615,10 @@ class _MessengerPageState extends State<MessengerPage> {
           pill(
             label: tr.navContacts,
             active: _sidebarTab == _SidebarTab.contacts,
-            onTap: () => setState(() => _sidebarTab = _SidebarTab.contacts),
+            onTap: () {
+              setState(() => _sidebarTab = _SidebarTab.contacts);
+              widget.controller.refreshOnlineStatuses(includeContacts: true);
+            },
           ),
         ],
       ),
@@ -1754,6 +1793,38 @@ class _MessengerPageState extends State<MessengerPage> {
             ? displayName.characters.first.toUpperCase()
             : '?';
         final hasAvatar = FileMediaCache.exists(c.avatarPath);
+        final contactKey = c.phoneNumber.isNotEmpty
+            ? c.phoneNumber
+            : (c.memberId.isNotEmpty ? c.memberId : c.id);
+        final onlineStatus = widget.controller.onlineStatusFor(contactKey);
+        final onlineStr = onlineStatus != null
+            ? _formatOnlineSubtitle(onlineStatus, tr)
+            : '';
+        final showPhone = !widget.controller.hideOthersPhones &&
+            _isReadablePhone(c.phoneNumber) &&
+            c.phoneNumber != displayName;
+        final phoneFormatted = c.phoneNumber.startsWith('+')
+            ? c.phoneNumber
+            : '+${c.phoneNumber}';
+        final avatarWidget = hasAvatar
+            ? CircleAvatar(
+                radius: 21,
+                backgroundImage: FileMediaCache.resizedFileImage(
+                  c.avatarPath,
+                  cacheWidth: 96,
+                ),
+              )
+            : CircleAvatar(
+                radius: 21,
+                backgroundColor: viber.searchFill,
+                foregroundColor: viber.incomingText,
+                child: Text(
+                  initial,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              );
         final radius = BorderRadius.circular(10);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 1.5),
@@ -1776,25 +1847,12 @@ class _MessengerPageState extends State<MessengerPage> {
                   ),
                   child: Row(
                     children: [
-                      hasAvatar
-                          ? CircleAvatar(
-                              radius: 21,
-                              backgroundImage: FileMediaCache.resizedFileImage(
-                                c.avatarPath,
-                                cacheWidth: 96,
-                              ),
-                            )
-                          : CircleAvatar(
-                              radius: 21,
-                              backgroundColor: viber.searchFill,
-                              foregroundColor: viber.incomingText,
-                              child: Text(
-                                initial,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
+                      _withOnlineDot(
+                        avatarWidget,
+                        onlineStatus?.isOnline == true,
+                        viber,
+                        viber.sidebarBg,
+                      ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -1810,13 +1868,24 @@ class _MessengerPageState extends State<MessengerPage> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            if (!widget.controller.hideOthersPhones &&
-                                _isReadablePhone(c.phoneNumber) &&
-                                c.phoneNumber != displayName)
+                            if (onlineStr.isNotEmpty)
                               Text(
-                                c.phoneNumber.startsWith('+')
-                                    ? c.phoneNumber
-                                    : '+${c.phoneNumber}',
+                                onlineStr,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: onlineStatus?.isOnline == true
+                                      ? viber.onlineGreen
+                                      : viber.incomingMuted,
+                                  fontSize: 12,
+                                  fontWeight: onlineStatus?.isOnline == true
+                                      ? FontWeight.w500
+                                      : FontWeight.w400,
+                                ),
+                              )
+                            else if (showPhone)
+                              Text(
+                                phoneFormatted,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -2025,7 +2094,19 @@ class _MessengerPageState extends State<MessengerPage> {
                     ),
                     child: Row(
                       children: [
-                        _buildAvatar(chat, viber, radius: 22),
+                        _withOnlineDot(
+                          _buildAvatar(chat, viber, radius: 22),
+                          !chat.isGroup &&
+                              !chat.isBusiness &&
+                              !chat.isMyNotes &&
+                              widget.controller
+                                      .onlineStatusFor(chat.peerNumber)
+                                      ?.isOnline ==
+                                  true,
+                          viber,
+                          selected ? viber.selectedChatBg : viber.sidebarBg,
+                          dotSize: 12,
+                        ),
                         const SizedBox(width: 11),
                         Expanded(
                           child: Column(
@@ -2563,7 +2644,13 @@ class _MessengerPageState extends State<MessengerPage> {
                         ),
                         child: Row(
                           children: [
-                            _buildAvatar(chat, viber, radius: 18),
+                            _withOnlineDot(
+                              _buildAvatar(chat, viber, radius: 18),
+                              onlineStatus?.isOnline == true,
+                              viber,
+                              viber.headerBg,
+                              dotSize: 10.5,
+                            ),
                             const SizedBox(width: 11),
                             Expanded(
                               child: Column(
@@ -2596,16 +2683,43 @@ class _MessengerPageState extends State<MessengerPage> {
                                     ],
                                   ),
                                   if (subtitleText.isNotEmpty)
-                                    Text(
-                                      subtitleText,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: typing != null
-                                            ? viber.viberPurpleLight
-                                            : (onlineStatus?.isOnline == true
-                                                ? viber.onlineGreen
-                                                : viber.incomingMuted),
-                                      ),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (typing == null &&
+                                            onlineStatus != null) ...[
+                                          Container(
+                                            width: 7,
+                                            height: 7,
+                                            margin: const EdgeInsets.only(
+                                              right: 5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: onlineStatus.isOnline
+                                                  ? viber.onlineGreen
+                                                  : viber.incomingMuted
+                                                      .withValues(alpha: 0.55),
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                        ],
+                                        Flexible(
+                                          child: Text(
+                                            subtitleText,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: typing != null
+                                                  ? viber.viberPurpleLight
+                                                  : (onlineStatus?.isOnline ==
+                                                          true
+                                                      ? viber.onlineGreen
+                                                      : viber.incomingMuted),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                 ],
                               ),
