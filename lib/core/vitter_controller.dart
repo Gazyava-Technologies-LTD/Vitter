@@ -55,6 +55,10 @@ class VitterController extends ChangeNotifier {
   bool _hideOwnPhone = false;
   bool _hideOthersPhones = false;
   bool _deleteWithoutTrace = true;
+  bool _keepDeletedMessages = true;
+  bool _keepEditHistory = true;
+  bool _hideTypingStatus = false;
+  bool _hideReadReceipts = false;
   bool _autoDownloadPhotos = true;
   bool _autoDownloadVideos = false;
   bool _notificationsEnabled = true;
@@ -94,6 +98,10 @@ class VitterController extends ChangeNotifier {
   bool get hideOwnPhone => _hideOwnPhone;
   bool get hideOthersPhones => _hideOthersPhones;
   bool get deleteWithoutTrace => _deleteWithoutTrace;
+  bool get keepDeletedMessages => _keepDeletedMessages;
+  bool get keepEditHistory => _keepEditHistory;
+  bool get hideTypingStatus => _hideTypingStatus;
+  bool get hideReadReceipts => _hideReadReceipts;
   bool get autoDownloadPhotos => _autoDownloadPhotos;
   bool get autoDownloadVideos => _autoDownloadVideos;
   bool get notificationsEnabled => _notificationsEnabled;
@@ -223,6 +231,47 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setKeepDeletedMessages(bool value) {
+    if (_keepDeletedMessages == value) return;
+    _keepDeletedMessages = value;
+    _saveUiPrefs();
+    _syncPrivacyPrefsToCore();
+    notifyListeners();
+  }
+
+  void setKeepEditHistory(bool value) {
+    if (_keepEditHistory == value) return;
+    _keepEditHistory = value;
+    _saveUiPrefs();
+    _syncPrivacyPrefsToCore();
+    notifyListeners();
+  }
+
+  void setHideTypingStatus(bool value) {
+    if (_hideTypingStatus == value) return;
+    _hideTypingStatus = value;
+    _saveUiPrefs();
+    _syncPrivacyPrefsToCore();
+    notifyListeners();
+  }
+
+  void setHideReadReceipts(bool value) {
+    if (_hideReadReceipts == value) return;
+    _hideReadReceipts = value;
+    _saveUiPrefs();
+    _syncPrivacyPrefsToCore();
+    notifyListeners();
+  }
+
+  void _syncPrivacyPrefsToCore() {
+    _ffi?.command('set_privacy_prefs', {
+      'keep_deleted': _keepDeletedMessages,
+      'keep_edit_history': _keepEditHistory,
+      'hide_typing': _hideTypingStatus,
+      'hide_read_receipts': _hideReadReceipts,
+    });
+  }
+
   void setAutoDownloadPhotos(bool value) {
     if (_autoDownloadPhotos == value) return;
     _autoDownloadPhotos = value;
@@ -342,6 +391,10 @@ class VitterController extends ChangeNotifier {
           _hideOwnPhone = decoded['hide_own_phone'] == true;
           _hideOthersPhones = decoded['hide_others_phones'] == true;
           _deleteWithoutTrace = decoded['delete_without_trace'] != false;
+          _keepDeletedMessages = decoded['keep_deleted_messages'] != false;
+          _keepEditHistory = decoded['keep_edit_history'] != false;
+          _hideTypingStatus = decoded['hide_typing_status'] == true;
+          _hideReadReceipts = decoded['hide_read_receipts'] == true;
           _autoDownloadPhotos = decoded['auto_download_photos'] != false;
           _autoDownloadVideos = decoded['auto_download_videos'] == true;
           _notificationsEnabled = decoded['notifications_enabled'] != false;
@@ -392,6 +445,10 @@ class VitterController extends ChangeNotifier {
           'hide_own_phone': _hideOwnPhone,
           'hide_others_phones': _hideOthersPhones,
           'delete_without_trace': _deleteWithoutTrace,
+          'keep_deleted_messages': _keepDeletedMessages,
+          'keep_edit_history': _keepEditHistory,
+          'hide_typing_status': _hideTypingStatus,
+          'hide_read_receipts': _hideReadReceipts,
           'auto_download_photos': _autoDownloadPhotos,
           'auto_download_videos': _autoDownloadVideos,
           'notifications_enabled': _notificationsEnabled,
@@ -445,6 +502,7 @@ class VitterController extends ChangeNotifier {
         return;
       }
 
+      _syncPrivacyPrefsToCore();
       _reloadContacts();
       _syncStatusFromCore();
       _reloadChats();
@@ -539,7 +597,8 @@ class VitterController extends ChangeNotifier {
             _syncSafetyTimer = Timer(timeout, () {
               if (_disposed || !_syncState.active) return;
               _syncState = const ViberSyncState(active: false, progress: 1.0);
-              _reloadContacts();
+              _syncPrivacyPrefsToCore();
+      _reloadContacts();
               _reloadChats();
               if (_selectedChatId != null) {
                 _reloadMessages(_selectedChatId!);
@@ -658,7 +717,8 @@ class VitterController extends ChangeNotifier {
     if (needStatus) _syncStatusFromCore();
     if (_phase == ViberSessionPhase.authenticated) {
       if (needContacts) {
-        _reloadContacts();
+        _syncPrivacyPrefsToCore();
+      _reloadContacts();
         _syncStatusFromCore();
       }
       if (needChats) _reloadChats();
@@ -1091,6 +1151,29 @@ class VitterController extends ChangeNotifier {
         } catch (_) {}
       }
 
+      final editHistoryRaw = m['edit_history'] as String? ?? '';
+      final editHistory = <ViberEditHistoryEntry>[];
+      if (editHistoryRaw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(editHistoryRaw);
+          if (decoded is List) {
+            for (final item in decoded) {
+              if (item is Map<String, dynamic>) {
+                final prevBody = (item['body'] as String? ?? '').trim();
+                if (prevBody.isNotEmpty) {
+                  editHistory.add(
+                    ViberEditHistoryEntry(
+                      body: prevBody,
+                      editedAtMs: (item['edited_at'] as num?)?.toInt() ?? 0,
+                    ),
+                  );
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
       return ViberMessage(
         id: token != 0 ? '$token' : 'seq_$seq',
         chatId: m['chat_id'] as String? ?? _selectedChatId ?? '',
@@ -1114,6 +1197,8 @@ class VitterController extends ChangeNotifier {
         isPinned: m['is_pinned'] == true,
         reactions: reactions,
         noteChecked: m['note_checked'] == true,
+        isDeletedRemotely: m['is_deleted_remotely'] == true,
+        editHistory: editHistory,
       );
     }).toList();
 
@@ -1636,6 +1721,7 @@ class VitterController extends ChangeNotifier {
   }
 
   void notifyTyping() {
+    if (_hideTypingStatus) return;
     final chatId = _selectedChatId;
     final ffi = _ffi;
     if (chatId == null || ffi == null) return;
@@ -1718,6 +1804,7 @@ class VitterController extends ChangeNotifier {
     _syncSafetyTimer = Timer(const Duration(seconds: 8), () {
       if (_disposed || !_syncState.active) return;
       _syncState = const ViberSyncState(active: false, progress: 1.0);
+      _syncPrivacyPrefsToCore();
       _reloadContacts();
       _reloadChats();
       notifyListeners();

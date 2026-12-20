@@ -497,6 +497,31 @@ pub unsafe extern "C" fn vitter_command(
             eng.set_contact_blocked(str_field("id"), bool_field("blocked"));
             0
         }
+        "set_privacy_prefs" => {
+            let keep_deleted = v
+                .get("keep_deleted")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let keep_edit_history = v
+                .get("keep_edit_history")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let hide_typing = v
+                .get("hide_typing")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let hide_read_receipts = v
+                .get("hide_read_receipts")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            eng.set_privacy_prefs(
+                keep_deleted,
+                keep_edit_history,
+                hide_typing,
+                hide_read_receipts,
+            );
+            0
+        }
         _ => -4,
     }
 }

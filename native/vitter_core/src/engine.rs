@@ -570,6 +570,25 @@ impl VitterEngine {
         });
     }
 
+    pub fn set_privacy_prefs(
+        &self,
+        keep_deleted: bool,
+        keep_edit_history: bool,
+        hide_typing: bool,
+        hide_read_receipts: bool,
+    ) {
+        if let Ok(s) = self.shared.lock() {
+            let _ = s.storage.set_meta_bool("morphe_keep_deleted", keep_deleted);
+            let _ = s
+                .storage
+                .set_meta_bool("morphe_keep_edit_history", keep_edit_history);
+            let _ = s.storage.set_meta_bool("morphe_hide_typing", hide_typing);
+            let _ = s
+                .storage
+                .set_meta_bool("morphe_hide_read_receipts", hide_read_receipts);
+        }
+    }
+
     pub fn forward_message(&self, from_token: u64, target_chat_id: String) {
         let _ = self.cmd_tx.send(Command::ForwardMessage {
             from_token,
@@ -2216,6 +2235,13 @@ async fn handle_command(
             false
         }
         Command::SendTyping { chat_id, active } => {
+            let hide_typing = shared
+                .lock()
+                .map(|s| s.storage.get_meta_bool("morphe_hide_typing", false))
+                .unwrap_or(false);
+            if hide_typing {
+                return false;
+            }
             if let Some(sn) = conn.as_mut() {
                 let seq = sn.alloc_seq();
                 if chat_id.starts_with("group:") {
@@ -2290,14 +2316,16 @@ async fn handle_command(
             false
         }
         Command::MarkChatRead { chat_id } => {
-            let last_tok = if let Ok(mut s) = shared.lock() {
+            let (last_tok, hide_read_receipts) = if let Ok(mut s) = shared.lock() {
                 let _ = s.storage.mark_chat_read(&chat_id);
                 s.push_event(CoreEvent::ChatsUpdated);
-                s.storage.get_last_message_token(&chat_id).unwrap_or(0)
+                let tok = s.storage.get_last_message_token(&chat_id).unwrap_or(0);
+                let hide = s.storage.get_meta_bool("morphe_hide_read_receipts", false);
+                (tok, hide)
             } else {
-                0
+                (0, false)
             };
-            if last_tok > 0 {
+            if last_tok > 0 && !hide_read_receipts {
                 if let Some(sn) = conn.as_mut() {
                     let seq = sn.alloc_seq();
                     if chat_id.starts_with("group:") {
@@ -3039,7 +3067,13 @@ async fn handle_incoming_packet(
                     )
                     .await;
                 if let Ok(mut s) = shared.lock() {
-                    if let Ok(Some(cid)) = s.storage.delete_message(del.message_token) {
+                    let keep_deleted = s.storage.get_meta_bool("morphe_keep_deleted", true);
+                    let res = if keep_deleted {
+                        s.storage.mark_message_deleted_remotely(del.message_token)
+                    } else {
+                        s.storage.delete_message(del.message_token)
+                    };
+                    if let Ok(Some(cid)) = res {
                         s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
@@ -5008,15 +5042,26 @@ async fn handle_incoming_packet(
                         let _ = s.storage.mark_chat_read(&cid);
                         changed_chats.insert(cid);
                     }
+                    let keep_deleted = s.storage.get_meta_bool("morphe_keep_deleted", true);
                     for (_, tok) in &ms.deleted_tokens {
                         ack_del.push(*tok);
-                        if let Ok(Some(cid)) = s.storage.delete_message(*tok) {
+                        let res = if keep_deleted {
+                            s.storage.mark_message_deleted_remotely(*tok)
+                        } else {
+                            s.storage.delete_message(*tok)
+                        };
+                        if let Ok(Some(cid)) = res {
                             changed_chats.insert(cid);
                         }
                     }
                     for (_, tok) in &ms.deleted_group_tokens {
                         ack_del.push(*tok);
-                        if let Ok(Some(cid)) = s.storage.delete_message(*tok) {
+                        let res = if keep_deleted {
+                            s.storage.mark_message_deleted_remotely(*tok)
+                        } else {
+                            s.storage.delete_message(*tok)
+                        };
+                        if let Ok(Some(cid)) = res {
                             changed_chats.insert(cid);
                         }
                     }

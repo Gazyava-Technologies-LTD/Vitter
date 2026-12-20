@@ -115,6 +115,10 @@ pub struct MessageRecord {
     pub reactions: String,
     #[serde(default)]
     pub note_checked: bool,
+    #[serde(default)]
+    pub is_deleted_remotely: bool,
+    #[serde(default)]
+    pub edit_history: String,
 }
 
 pub struct Storage {
@@ -264,6 +268,14 @@ impl Storage {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN is_deleted_remotely INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edit_history TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE account ADD COLUMN avatar_download_id TEXT NOT NULL DEFAULT ''",
             [],
         );
@@ -390,6 +402,18 @@ impl Storage {
 
     pub fn set_meta_u64(&self, key: &str, value: u64) -> Result<(), StorageError> {
         self.set_meta(key, &value.to_string())
+    }
+
+    pub fn get_meta_bool(&self, key: &str, default: bool) -> bool {
+        match self.get_meta(key).as_deref() {
+            Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
+            _ => default,
+        }
+    }
+
+    pub fn set_meta_bool(&self, key: &str, value: bool) -> Result<(), StorageError> {
+        self.set_meta(key, if value { "1" } else { "0" })
     }
 
     /// True if the DB has imported non-text messages (URL/Location/File) from before
@@ -921,19 +945,29 @@ impl Storage {
         m: &MessageRecord,
         increment_unread: bool,
     ) -> Result<bool, StorageError> {
-        let already_exists = if m.token != 0 {
+        let existing_body_opt: Option<String> = if m.token != 0 {
             self.conn
                 .query_row(
-                    "SELECT 1 FROM messages WHERE token = ?1 LIMIT 1",
+                    "SELECT body FROM messages WHERE token = ?1 LIMIT 1",
                     params![m.token as i64],
-                    |_| Ok(1i64),
+                    |r| r.get::<_, String>(0),
                 )
                 .optional()?
-                .is_some()
         } else {
-            false
+            None
         };
+        let already_exists = existing_body_opt.is_some();
         let was_inserted = !already_exists;
+        // If an incoming edit arrives via message redelivery with a different body, preserve edit history.
+        if let Some(ref old_body) = existing_body_opt {
+            if !old_body.is_empty()
+                && !m.body.is_empty()
+                && old_body != &m.body
+                && self.get_meta_bool("morphe_keep_edit_history", true)
+            {
+                let _ = self.append_edit_history_entry(m.token, old_body);
+            }
+        }
         let resolved_sender = if m.is_outgoing {
             "You".to_string()
         } else {
@@ -1364,6 +1398,8 @@ impl Storage {
             is_pinned: r.get::<_, i64>(20).unwrap_or(0) != 0,
             reactions: r.get::<_, String>(21).unwrap_or_default(),
             note_checked: r.get::<_, i64>(22).unwrap_or(0) != 0,
+            is_deleted_remotely: r.get::<_, i64>(23).unwrap_or(0) != 0,
+            edit_history: r.get::<_, String>(24).unwrap_or_default(),
         })
     }
 
@@ -1379,7 +1415,7 @@ impl Storage {
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
                        m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration,
-                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
                 FROM messages m
                 WHERE m.chat_id = ?1 AND m.timestamp < ?2
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -1392,7 +1428,7 @@ impl Storage {
                 SELECT m.token, m.seq, m.chat_id, m.sender_id,
                        COALESCE(NULLIF(m.sender_name, ''), NULLIF((SELECT name FROM contacts WHERE phone_number = m.sender_id OR member_id = m.sender_id LIMIT 1), ''), NULLIF((SELECT name FROM participants WHERE chat_id = m.chat_id AND (phone_number = m.sender_id OR member_id = m.sender_id) LIMIT 1), ''), m.sender_id),
                        m.body, m.media_type, m.download_id, m.bucket, m.local_path, m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex, m.msg_info, m.lat, m.lon, m.duration,
-                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
                 FROM messages m
                 WHERE m.chat_id = ?1
                 ORDER BY m.timestamp DESC, m.token DESC
@@ -1444,7 +1480,7 @@ impl Storage {
                    m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                    m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
                    m.msg_info, m.lat, m.lon, m.duration,
-                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
             FROM messages m
             WHERE m.chat_id = ?1 AND {filter_sql}
             ORDER BY m.timestamp DESC, m.token DESC
@@ -1478,7 +1514,7 @@ impl Storage {
                    m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                    m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
                    m.msg_info, m.lat, m.lon, m.duration,
-                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
             FROM messages m
             WHERE m.chat_id = ?1 AND (m.body LIKE ?2 OR m.msg_info LIKE ?2)
             ORDER BY m.timestamp DESC, m.token DESC
@@ -1511,7 +1547,7 @@ impl Storage {
                    m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                    m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
                    m.msg_info, m.lat, m.lon, m.duration,
-                   m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                   m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
             FROM messages m
             WHERE m.body LIKE ?1 OR m.msg_info LIKE ?1
             ORDER BY m.timestamp DESC, m.token DESC
@@ -1534,7 +1570,7 @@ impl Storage {
                        m.body, m.media_type, m.download_id, m.bucket, m.local_path,
                        m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
                        m.msg_info, m.lat, m.lon, m.duration,
-                       m.is_edited, m.is_pinned, m.reactions, m.note_checked
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
                 FROM messages m
                 WHERE m.token = ?1
                 LIMIT 1
@@ -1626,14 +1662,74 @@ impl Storage {
         Ok(())
     }
 
+    fn append_edit_history_entry(&self, token: u64, previous_body: &str) -> Result<(), StorageError> {
+        let cur_hist: String = self
+            .conn
+            .query_row(
+                "SELECT edit_history FROM messages WHERE token = ?1",
+                params![token as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let mut entries: Vec<serde_json::Value> =
+            serde_json::from_str(&cur_hist).unwrap_or_default();
+        let edited_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        if entries
+            .last()
+            .and_then(|v| v.get("body"))
+            .and_then(|b| b.as_str())
+            != Some(previous_body)
+        {
+            entries.push(serde_json::json!({
+                "body": previous_body,
+                "edited_at": edited_at,
+            }));
+            if entries.len() > 25 {
+                let drop_n = entries.len() - 25;
+                entries.drain(0..drop_n);
+            }
+            let next_json = serde_json::to_string(&entries).unwrap_or_default();
+            self.conn.execute(
+                "UPDATE messages SET is_edited = 1, edit_history = ?2 WHERE token = ?1",
+                params![token as i64, next_json],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn edit_message(&self, token: u64, new_body: &str) -> Result<Option<String>, StorageError> {
         let chat_id = self.find_chat_id_by_message_token(token);
         if let Some(ref cid) = chat_id {
+            if self.get_meta_bool("morphe_keep_edit_history", true) {
+                if let Some(prev) = self.get_message_by_token(token) {
+                    if !prev.body.is_empty() && prev.body != new_body {
+                        let _ = self.append_edit_history_entry(token, &prev.body);
+                    }
+                }
+            }
             self.conn.execute(
                 "UPDATE messages SET body = ?2, is_edited = 1 WHERE token = ?1",
                 params![token as i64, new_body],
             )?;
             let _ = self.refresh_chat_last_message(cid);
+        }
+        Ok(chat_id)
+    }
+
+    pub fn mark_message_deleted_remotely(
+        &self,
+        token: u64,
+    ) -> Result<Option<String>, StorageError> {
+        let chat_id = self.find_chat_id_by_message_token(token);
+        if chat_id.is_some() {
+            self.conn.execute(
+                "UPDATE messages SET is_deleted_remotely = 1 WHERE token = ?1",
+                params![token as i64],
+            )?;
         }
         Ok(chat_id)
     }
@@ -2747,6 +2843,85 @@ mod tests {
         let msgs = db.list_messages(&papa_chat.id, 10, None).unwrap();
         assert_eq!(msgs.len(), 2, "messages from duplicate chat moved into surviving chat");
         assert!(msgs.iter().all(|m| m.sender_name == "Папа"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn morphe_keep_deleted_and_edit_history_preserve_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_test_morphe_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Storage::open(&dir).unwrap();
+
+        db.upsert_chat(&ChatRecord {
+            id: "peer:+375291112233".into(),
+            peer_number: "+375291112233".into(),
+            name: "Тест".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message_with_options(
+            &MessageRecord {
+                token: 9001,
+                chat_id: "peer:+375291112233".into(),
+                sender_id: "+375291112233".into(),
+                sender_name: "Тест".into(),
+                body: "Версия 1".into(),
+                timestamp: 1000,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        // Local edit appends previous version to edit_history
+        db.edit_message(9001, "Версия 2").unwrap();
+        let after_edit = db.get_message_by_token(9001).unwrap();
+        assert_eq!(after_edit.body, "Версия 2");
+        assert!(after_edit.is_edited);
+        let hist: Vec<serde_json::Value> = serde_json::from_str(&after_edit.edit_history).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["body"], "Версия 1");
+
+        // Incoming redelivered edit also appends previous version
+        db.upsert_message_with_options(
+            &MessageRecord {
+                token: 9001,
+                chat_id: "peer:+375291112233".into(),
+                sender_id: "+375291112233".into(),
+                sender_name: "Тест".into(),
+                body: "Версия 3".into(),
+                timestamp: 1000,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let after_remote_edit = db.get_message_by_token(9001).unwrap();
+        assert_eq!(after_remote_edit.body, "Версия 3");
+        let hist2: Vec<serde_json::Value> =
+            serde_json::from_str(&after_remote_edit.edit_history).unwrap();
+        assert_eq!(hist2.len(), 2);
+        assert_eq!(hist2[1]["body"], "Версия 2");
+
+        // Remote deletion keeps message text & history, sets is_deleted_remotely
+        let cid = db.mark_message_deleted_remotely(9001).unwrap();
+        assert_eq!(cid.as_deref(), Some("peer:+375291112233"));
+        let kept = db.get_message_by_token(9001).unwrap();
+        assert!(kept.is_deleted_remotely);
+        assert_eq!(kept.body, "Версия 3");
+        assert!(!kept.edit_history.is_empty());
+
+        // Meta bool helper persists preferences
+        assert!(db.get_meta_bool("morphe_keep_deleted", true));
+        db.set_meta_bool("morphe_keep_deleted", false).unwrap();
+        assert!(!db.get_meta_bool("morphe_keep_deleted", true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

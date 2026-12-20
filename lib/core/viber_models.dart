@@ -89,6 +89,16 @@ class ViberChat {
   bool get isMyNotes => chatType == 4;
 }
 
+class ViberEditHistoryEntry {
+  const ViberEditHistoryEntry({
+    required this.body,
+    this.editedAtMs = 0,
+  });
+
+  final String body;
+  final int editedAtMs;
+}
+
 class ViberMessage {
   const ViberMessage({
     required this.id,
@@ -113,6 +123,8 @@ class ViberMessage {
     this.isPinned = false,
     this.reactions = const {},
     this.noteChecked = false,
+    this.isDeletedRemotely = false,
+    this.editHistory = const [],
   });
 
   final String id;
@@ -137,6 +149,8 @@ class ViberMessage {
   final bool isPinned;
   final Map<String, List<String>> reactions;
   final bool noteChecked;
+  final bool isDeletedRemotely;
+  final List<ViberEditHistoryEntry> editHistory;
 
   int get tokenInt => int.tryParse(id) ?? 0;
 }

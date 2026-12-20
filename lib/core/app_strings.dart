@@ -352,4 +352,46 @@ class AppStrings {
   String get qrScanHint => isRu
       ? 'Откройте Viber на телефоне → Ещё → значок QR в правом верхнем углу'
       : 'Open Viber on your phone → More → QR icon in the top-right corner';
+
+  // Morphe privacy patches
+  String get keepDeletedMessagesTitle => isRu
+      ? 'Сохранять удалённые сообщения'
+      : 'Keep deleted messages';
+  String get keepDeletedMessagesDesc => isRu
+      ? 'Не удалять сообщения, которые стёр собеседник, а помечать их бейджем'
+      : 'Keep messages deleted by peers and mark them with a badge';
+  String get keepEditHistoryTitle => isRu
+      ? 'Сохранять историю изменений'
+      : 'Keep edit history';
+  String get keepEditHistoryDesc => isRu
+      ? 'Записывать предыдущие версии отредактированных сообщений'
+      : 'Store previous versions of edited messages';
+  String get hideTypingStatusTitle => isRu
+      ? 'Скрывать статус набора текста'
+      : 'Hide typing status';
+  String get hideTypingStatusDesc => isRu
+      ? 'Не отправлять собеседникам индикатор «печатает…»'
+      : 'Never send typing indicators to chats or groups';
+  String get hideReadReceiptsTitle => isRu
+      ? 'Скрывать отметки о прочтении'
+      : 'Disable read receipts';
+  String get hideReadReceiptsDesc => isRu
+      ? 'Не отправлять синие галочки прочтения собеседникам (режим невидимки)'
+      : 'Clear unread count locally without sending read receipts to peers';
+  String get deletedBySenderBadge => isRu
+      ? 'Удалено собеседником'
+      : 'Deleted by sender';
+  String get actionEditHistory => isRu
+      ? 'История изменений'
+      : 'Edit history';
+  String get editHistoryTitle => isRu
+      ? 'История изменений'
+      : 'Edit history';
+  String get editHistoryCurrent => isRu
+      ? 'Текущая версия'
+      : 'Current version';
+  String get editHistoryPrevious => isRu
+      ? 'Предыдущая версия'
+      : 'Previous version';
+  String get closeLabel => isRu ? 'Закрыть' : 'Close';
 }

@@ -455,6 +455,11 @@ class _MessengerPageState extends State<MessengerPage> {
   ) async {
     final tr = AppStrings.of(context);
     final hasFile = msg.mediaPath.isNotEmpty && File(msg.mediaPath).existsSync();
+    final hasThumb =
+        msg.thumbPath.isNotEmpty && File(msg.thumbPath).existsSync();
+    final canSaveMedia = hasFile ||
+        hasThumb ||
+        (msg.downloadId.isNotEmpty && msg.mediaType != 0);
     final canEdit = msg.isOutgoing && msg.mediaType == 0 && msg.text.isNotEmpty;
     final res = await showMenu<String>(
       context: context,
@@ -537,7 +542,17 @@ class _MessengerPageState extends State<MessengerPage> {
               title: Text(tr.actionCopy),
             ),
           ),
-        if (hasFile)
+        if (msg.editHistory.isNotEmpty)
+          PopupMenuItem(
+            value: 'edit_history',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.history_rounded, size: 18),
+              title: Text(tr.actionEditHistory),
+            ),
+          ),
+        if (canSaveMedia)
           PopupMenuItem(
             value: 'save',
             child: ListTile(
@@ -611,9 +626,26 @@ class _MessengerPageState extends State<MessengerPage> {
           );
         }
         break;
+      case 'edit_history':
+        await _showEditHistoryDialog(context, msg);
+        break;
       case 'save':
+        final sourcePath = hasFile ? msg.mediaPath : (hasThumb ? msg.thumbPath : '');
+        if (sourcePath.isEmpty) {
+          widget.controller.ensureMediaDownloaded(msg);
+          if (context.mounted) {
+            LiquidToast.show(
+              LiquidToast(
+                icon: Icons.download_rounded,
+                color: Theme.of(context).colorScheme.primaryContainer,
+                message: Text(tr.updateDownloading),
+              ),
+            );
+          }
+          break;
+        }
         final suggested = ViberMessageContent.extractFileName(msg);
-        final rawBytes = await File(msg.mediaPath).readAsBytes();
+        final rawBytes = await File(sourcePath).readAsBytes();
         final savedUri = await FilePicker.saveFile(
           fileName: suggested.isNotEmpty ? suggested : 'vitter_file',
           bytes: rawBytes,
@@ -657,6 +689,125 @@ class _MessengerPageState extends State<MessengerPage> {
         }
         break;
     }
+  }
+
+  String _formatEditHistoryTime(int ms) {
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+    final dd = dt.day.toString().padLeft(2, '0');
+    final mm = dt.month.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$dd.$mm.${dt.year} $hh:$min';
+  }
+
+  Future<void> _showEditHistoryDialog(
+    BuildContext context,
+    ViberMessage msg,
+  ) async {
+    final tr = AppStrings.of(context);
+    final cs = Theme.of(context).colorScheme;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.history_rounded, size: 20),
+            const SizedBox(width: 8),
+            Expanded(child: Text(tr.editHistoryTitle)),
+          ],
+        ),
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        tr.editHistoryCurrent,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        msg.text,
+                        style: const TextStyle(fontSize: 13.5),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                for (int i = msg.editHistory.length - 1; i >= 0; i--) ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '${tr.editHistoryPrevious} #${i + 1}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                            if (msg.editHistory[i].editedAtMs > 0)
+                              Text(
+                                _formatEditHistoryTime(
+                                  msg.editHistory[i].editedAtMs,
+                                ),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurfaceVariant,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          msg.editHistory[i].body,
+                          style: const TextStyle(fontSize: 13.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(tr.closeLabel),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _showChatContextMenu(
@@ -2160,14 +2311,39 @@ class _MessengerPageState extends State<MessengerPage> {
           const SizedBox(width: 4),
         ],
         if (msg.isEdited) ...[
-          Text(
-            tr.editedLabel,
-            style: TextStyle(
-              color: textColor,
-              fontSize: 11,
-              fontStyle: FontStyle.italic,
+          if (msg.editHistory.isNotEmpty)
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                onTap: () => _showEditHistoryDialog(context, msg),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.history_rounded, size: 11, color: textColor),
+                    const SizedBox(width: 2),
+                    Text(
+                      tr.editedLabel,
+                      style: TextStyle(
+                        color: textColor,
+                        fontSize: 11,
+                        fontStyle: FontStyle.italic,
+                        decoration: TextDecoration.underline,
+                        decorationColor: textColor.withValues(alpha: 0.6),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else
+            Text(
+              tr.editedLabel,
+              style: TextStyle(
+                color: textColor,
+                fontSize: 11,
+                fontStyle: FontStyle.italic,
+              ),
             ),
-          ),
           const SizedBox(width: 4),
         ],
         if (msg.timestamp.isNotEmpty)
@@ -2817,6 +2993,58 @@ class _MessengerPageState extends State<MessengerPage> {
                                             CrossAxisAlignment.start,
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
+                                          if (msg.isDeletedRemotely)
+                                            Padding(
+                                              padding: EdgeInsets.fromLTRB(
+                                                isFullPhoto ? 8 : 0,
+                                                isFullPhoto ? 6 : 0,
+                                                isFullPhoto ? 8 : 0,
+                                                4,
+                                              ),
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 7,
+                                                  vertical: 2.5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: viber.dangerRed
+                                                      .withValues(alpha: 0.16),
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Icon(
+                                                      Icons
+                                                          .delete_outline_rounded,
+                                                      size: 12,
+                                                      color: msg.isOutgoing
+                                                          ? const Color(
+                                                              0xFFFFB4AB,
+                                                            )
+                                                          : viber.dangerRed,
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    Text(
+                                                      tr.deletedBySenderBadge,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: msg.isOutgoing
+                                                            ? const Color(
+                                                                0xFFFFB4AB,
+                                                              )
+                                                            : viber.dangerRed,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
                                           if (isGroupIncoming &&
                                               !sameSenderAsPrev &&
                                               msg.senderName.isNotEmpty)
