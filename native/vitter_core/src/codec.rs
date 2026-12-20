@@ -6,6 +6,8 @@ use thiserror::Error;
 
 pub const PACKET_MAGIC: u32 = 0x8003_FFFC;
 pub const HEADER_LEN: usize = 20;
+pub const MAX_PACKET_LEN: usize = u16::MAX as usize;
+pub const MAX_BODY_LEN: usize = MAX_PACKET_LEN - HEADER_LEN;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -15,6 +17,10 @@ pub enum CodecError {
     InvalidMagic(u32),
     #[error("packet too short: {0} bytes")]
     PacketTooShort(usize),
+    #[error("packet length mismatch: declared {declared}, buffer has {actual}")]
+    LengthMismatch { declared: usize, actual: usize },
+    #[error("packet too large: {len} bytes (max {max})")]
+    PacketTooLarge { len: usize, max: usize },
     #[error("invalid utf-8 string")]
     InvalidUtf8,
 }
@@ -31,8 +37,9 @@ pub struct PacketHeader {
 
 impl PacketHeader {
     pub fn new(cid: u32, opcode: u16, seq: u32, flags: u32, body_len: usize) -> Self {
+        let clamped_total = HEADER_LEN.saturating_add(body_len).min(MAX_PACKET_LEN) as u16;
         Self {
-            length: (HEADER_LEN + body_len) as u16,
+            length: clamped_total,
             cid,
             magic: PACKET_MAGIC,
             opcode,
@@ -41,20 +48,29 @@ impl PacketHeader {
         }
     }
 
-    pub fn encode_packet(&self, body: &[u8]) -> Vec<u8> {
-        let total = HEADER_LEN + body.len();
+    pub fn try_encode_packet(&self, body: &[u8]) -> Result<Vec<u8>, CodecError> {
+        let total = HEADER_LEN.saturating_add(body.len());
+        let total_u16 = u16::try_from(total).map_err(|_| CodecError::PacketTooLarge {
+            len: total,
+            max: MAX_PACKET_LEN,
+        })?;
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&(total as u16).to_le_bytes());
+        out.extend_from_slice(&total_u16.to_le_bytes());
         out.extend_from_slice(&self.cid.to_le_bytes());
         out.extend_from_slice(&self.magic.to_le_bytes());
         out.extend_from_slice(&self.opcode.to_le_bytes());
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
         out.extend_from_slice(body);
-        out
+        Ok(out)
     }
 
-    /// Parses a full 20-byte header + body frame.
+    pub fn encode_packet(&self, body: &[u8]) -> Vec<u8> {
+        self.try_encode_packet(body)
+            .expect("Viber packet exceeds MAX_PACKET_LEN (65535 bytes)")
+    }
+
+    /// Parses a full 20-byte header + body frame, validating declared length and route magic.
     ///
     /// Wire layout (`sub_141378400`):
     /// - `0..2`: `u16_le` total packet length
@@ -68,6 +84,13 @@ impl PacketHeader {
             return Err(CodecError::PacketTooShort(buf.len()));
         }
         let length = u16::from_le_bytes([buf[0], buf[1]]);
+        let declared = length as usize;
+        if declared < HEADER_LEN || declared > buf.len() {
+            return Err(CodecError::LengthMismatch {
+                declared,
+                actual: buf.len(),
+            });
+        }
         let src_id = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
         let dst_id = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
         let opcode = u16::from_le_bytes([buf[10], buf[11]]) & 0x7FFF;
@@ -75,8 +98,10 @@ impl PacketHeader {
         let flags = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
         let (cid, route_id) = if (src_id & 0x8000_0000) != 0 {
             (dst_id, src_id)
-        } else {
+        } else if (dst_id & 0x8000_0000) != 0 {
             (src_id, dst_id)
+        } else {
+            return Err(CodecError::InvalidMagic(dst_id));
         };
         Ok((
             Self {
@@ -87,7 +112,7 @@ impl PacketHeader {
                 seq,
                 flags,
             },
-            &buf[HEADER_LEN..],
+            &buf[HEADER_LEN..declared],
         ))
     }
 }
@@ -144,9 +169,15 @@ impl Writer {
     }
 
     /// Writes a Viber NUL-terminated string (`u16_le(len + 1)` + utf8 bytes + `0x00`).
+    /// Clamps on a UTF-8 char boundary if the input would overflow `u16` wire length.
     /// Matches `sub_14116FFD0` / `sub_140201DD0`.
     pub fn write_string(&mut self, s: &str) {
-        let bytes = s.as_bytes();
+        let max_bytes = (u16::MAX as usize) - 1;
+        let mut end = s.len().min(max_bytes);
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bytes = &s.as_bytes()[..end];
         let len_with_nul = (bytes.len() + 1) as u16;
         self.write_u16(len_with_nul);
         self.buf.extend_from_slice(bytes);
@@ -156,25 +187,29 @@ impl Writer {
     /// Writes a raw byte buffer (`u16_le(len)` + raw bytes, no NUL).
     /// Matches `sub_1402039E0` / `sub_141043AB0`.
     pub fn write_bytes_u16(&mut self, data: &[u8]) {
-        self.write_u16(data.len() as u16);
-        self.buf.extend_from_slice(data);
+        let slice = &data[..data.len().min(u16::MAX as usize)];
+        self.write_u16(slice.len() as u16);
+        self.buf.extend_from_slice(slice);
     }
 
     pub fn write_bytes_u32(&mut self, data: &[u8]) {
-        self.write_u32(data.len() as u32);
-        self.buf.extend_from_slice(data);
+        let slice = &data[..data.len().min(u32::MAX as usize)];
+        self.write_u32(slice.len() as u32);
+        self.buf.extend_from_slice(slice);
     }
 
     pub fn write_string_array_u16(&mut self, items: &[String]) {
-        self.write_u16(items.len() as u16);
-        for item in items {
+        let slice = &items[..items.len().min(u16::MAX as usize)];
+        self.write_u16(slice.len() as u16);
+        for item in slice {
             self.write_string(item);
         }
     }
 
     pub fn write_u64_array_u16(&mut self, items: &[u64]) {
-        self.write_u16(items.len() as u16);
-        for &item in items {
+        let slice = &items[..items.len().min(u16::MAX as usize)];
+        self.write_u16(slice.len() as u16);
+        for &item in slice {
             self.write_u64(item);
         }
     }
@@ -184,8 +219,9 @@ impl Writer {
         let mut sub = Writer::new();
         f(&mut sub);
         let bytes = sub.into_bytes();
-        self.write_u16(bytes.len() as u16);
-        self.buf.extend_from_slice(&bytes);
+        let slice = &bytes[..bytes.len().min(u16::MAX as usize)];
+        self.write_u16(slice.len() as u16);
+        self.buf.extend_from_slice(slice);
     }
 }
 
@@ -278,6 +314,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads a Viber string (`u16_le` len; trims trailing `\0` if present).
+    /// Uses lossy UTF-8 decoding for wire compatibility with legacy Viber clients.
     /// Matches `sub_140201DD0`.
     pub fn read_string(&mut self) -> Result<String, CodecError> {
         let len = self.read_u16()? as usize;
@@ -290,6 +327,22 @@ impl<'a> Reader<'a> {
             _ => raw,
         };
         Ok(String::from_utf8_lossy(trimmed).into_owned())
+    }
+
+    /// Reads a Viber string with strict UTF-8 validation.
+    pub fn read_string_strict(&mut self) -> Result<String, CodecError> {
+        let len = self.read_u16()? as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+        let raw = self.read_exact(len)?;
+        let trimmed = match raw.last() {
+            Some(0) => &raw[..raw.len() - 1],
+            _ => raw,
+        };
+        std::str::from_utf8(trimmed)
+            .map(str::to_owned)
+            .map_err(|_| CodecError::InvalidUtf8)
     }
 
     pub fn read_string_or_default(&mut self) -> String {
@@ -372,5 +425,60 @@ mod tests {
         assert_eq!(sub.read_u32().unwrap(), 0x12345678);
         assert_eq!(sub.read_string().unwrap(), "inner");
         assert!(r.is_eof());
+    }
+
+    #[test]
+    fn decode_packet_rejects_short_mismatched_and_invalid_magic() {
+        // 1. Header shorter than 20 bytes
+        assert!(matches!(
+            PacketHeader::decode_packet(&[0u8; 10]),
+            Err(CodecError::PacketTooShort(10))
+        ));
+
+        // 2. Declared length < HEADER_LEN
+        let mut bad_short = PacketHeader::new(1, 6, 1, 0, 0).encode_packet(&[]);
+        bad_short[0..2].copy_from_slice(&12u16.to_le_bytes());
+        assert!(matches!(
+            PacketHeader::decode_packet(&bad_short),
+            Err(CodecError::LengthMismatch { declared: 12, actual: 20 })
+        ));
+
+        // 3. Declared length > actual buffer length (truncated body)
+        let mut truncated = PacketHeader::new(1, 6, 1, 0, 10).encode_packet(&[1u8; 10]);
+        truncated.truncate(24);
+        assert!(matches!(
+            PacketHeader::decode_packet(&truncated),
+            Err(CodecError::LengthMismatch { declared: 30, actual: 24 })
+        ));
+
+        // 4. Trailing bytes beyond declared length are NOT included in returned body
+        let mut with_trailing = PacketHeader::new(1, 6, 1, 0, 3).encode_packet(b"abc");
+        with_trailing.extend_from_slice(b"EXTRA");
+        let (hdr, body) = PacketHeader::decode_packet(&with_trailing).unwrap();
+        assert_eq!(hdr.length, 23);
+        assert_eq!(body, b"abc");
+
+        // 5. Invalid magic (neither src nor dst has route bit 31 set)
+        let mut bad_magic = PacketHeader::new(42, 6, 1, 0, 0).encode_packet(&[]);
+        bad_magic[6..10].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(matches!(
+            PacketHeader::decode_packet(&bad_magic),
+            Err(CodecError::InvalidMagic(0x1234_5678))
+        ));
+
+        // 6. Oversized body (> MAX_BODY_LEN) rejected instead of truncating length to u16
+        let oversized = vec![0u8; MAX_BODY_LEN + 1];
+        let hdr = PacketHeader::new(42, 73, 1, 0, 0);
+        assert!(matches!(
+            hdr.try_encode_packet(&oversized),
+            Err(CodecError::PacketTooLarge { .. })
+        ));
+
+        // 7. Strict UTF-8 reader rejects invalid UTF-8 bytes
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&3u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0x00]);
+        let mut r = Reader::new(&bad_utf8);
+        assert!(matches!(r.read_string_strict(), Err(CodecError::InvalidUtf8)));
     }
 }

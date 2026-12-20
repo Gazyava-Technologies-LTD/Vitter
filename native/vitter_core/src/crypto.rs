@@ -39,8 +39,12 @@ pub const QR_SALSA_NONCE_TX: &[u8; 8] = b"Ah9L2x74";
 pub enum CryptoError {
     #[error("ciphertext too short: {0} bytes")]
     TooShort(usize),
+    #[error("packet too large for wire framing: {0} bytes")]
+    PacketTooLarge(usize),
     #[error("HMAC verification failed")]
     InvalidMac,
+    #[error("replayed or out-of-order transport frame counter {got} (last {last})")]
+    ReplayedFrame { got: u32, last: u32 },
     #[error("AES-GCM decryption failed")]
     GcmFailed,
     #[error("invalid hex key length: expected {expected}, got {got}")]
@@ -123,6 +127,7 @@ pub struct SecureChannel {
     pub rx_hmac_key: [u8; 32],
     pub tx_counter: u32,
     pub rx_counter: u32,
+    pub rx_seen: bool,
     pub session_ready: bool,
 }
 
@@ -153,6 +158,7 @@ impl SecureChannel {
             rx_hmac_key: [0u8; 32],
             tx_counter: 0,
             rx_counter: 0,
+            rx_seen: false,
             session_ready: false,
         }
     }
@@ -188,6 +194,7 @@ impl SecureChannel {
         self.rx_hmac_key = hmac_sha256_u32(&self.master_secret, 45);
         self.tx_counter = 0;
         self.rx_counter = 0;
+        self.rx_seen = false;
         self.session_ready = true;
     }
 
@@ -217,9 +224,10 @@ impl SecureChannel {
             return Err(CryptoError::TooShort(full_packet.len()));
         }
         let pt = &full_packet[2..];
+        let wire_len = u16::try_from(pt.len().saturating_add(38))
+            .map_err(|_| CryptoError::PacketTooLarge(pt.len().saturating_add(38)))?;
         self.tx_counter = self.tx_counter.wrapping_add(1);
         let counter = self.tx_counter;
-        let wire_len = (pt.len() + 38) as u16;
 
         let mut hdr = [0u8; 6];
         hdr[0..2].copy_from_slice(&wire_len.to_le_bytes());
@@ -242,14 +250,25 @@ impl SecureChannel {
     }
 
     /// Decrypts a `CSecureDecoder2` wire frame (`hdr[6] || enc(mac[32] || pt)`).
-    /// Verifies HMAC-SHA256 and returns a complete 20-byte-header Viber packet (`u16_le(pt.len) || pt`).
+    /// Enforces monotonic `rx_counter` replay protection, verifies HMAC-SHA256 in constant time,
+    /// and returns a complete 20-byte-header Viber packet (`u16_le(2 + pt.len) || pt`).
     pub fn decrypt_packet(&mut self, wire_frame: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if wire_frame.len() < 38 {
             return Err(CryptoError::TooShort(wire_frame.len()));
         }
         let hdr = &wire_frame[0..6];
+        let declared_wire_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+        if declared_wire_len < 38 || declared_wire_len > wire_frame.len() {
+            return Err(CryptoError::TooShort(wire_frame.len()));
+        }
         let counter = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
-        let mut body = wire_frame[6..].to_vec();
+        if self.rx_seen && counter <= self.rx_counter {
+            return Err(CryptoError::ReplayedFrame {
+                got: counter,
+                last: self.rx_counter,
+            });
+        }
+        let mut body = wire_frame[6..declared_wire_len].to_vec();
         Self::apply_aes_ctr(&self.rx_aes_key, counter, &mut body);
 
         let rx_mac = &body[0..32];
@@ -260,7 +279,7 @@ impl SecureChannel {
         mac_input.extend_from_slice(pt);
         let expected_mac = hmac_sha256(&self.rx_hmac_key, &mac_input);
 
-        // Constant-time comparison
+        // Constant-time comparison (must pass BEFORE advancing rx_counter!)
         let mut diff = 0u8;
         for (a, b) in rx_mac.iter().zip(expected_mac.iter()) {
             diff |= a ^ b;
@@ -269,9 +288,12 @@ impl SecureChannel {
             return Err(CryptoError::InvalidMac);
         }
         self.rx_counter = counter;
+        self.rx_seen = true;
 
+        let total_len = u16::try_from(2 + pt.len())
+            .map_err(|_| CryptoError::PacketTooLarge(2 + pt.len()))?;
         let mut full_pkt = Vec::with_capacity(2 + pt.len());
-        full_pkt.extend_from_slice(&(pt.len() as u16).to_le_bytes());
+        full_pkt.extend_from_slice(&total_len.to_le_bytes());
         full_pkt.extend_from_slice(pt);
         Ok(full_pkt)
     }
@@ -418,9 +440,33 @@ mod tests {
 
         let dec = server.decrypt_packet(&wire).unwrap();
         let (hdr, body) = PacketHeader::decode_packet(&dec).unwrap();
+        assert_eq!(hdr.length as usize, dec.len());
         assert_eq!(hdr.cid, 1234);
         assert_eq!(hdr.opcode, 6);
         assert_eq!(body, &[1, 2, 3, 4]);
+
+        // Replaying the exact same frame must be rejected
+        assert!(matches!(
+            server.decrypt_packet(&wire),
+            Err(CryptoError::ReplayedFrame { got: 1, last: 1 })
+        ));
+
+        // Forged high-counter frame with invalid MAC must NOT advance rx_counter
+        let mut forged = wire.clone();
+        forged[2..6].copy_from_slice(&999_999u32.to_le_bytes());
+        assert!(matches!(
+            server.decrypt_packet(&forged),
+            Err(CryptoError::InvalidMac)
+        ));
+        assert_eq!(server.rx_counter, 1);
+
+        // Next legitimate frame (counter = 2) still decrypts normally
+        let pkt2 = PacketHeader::new(1234, 7, 2, 0, 2).encode_packet(&[9, 8]);
+        let wire2 = client.encrypt_packet(&pkt2).unwrap();
+        let dec2 = server.decrypt_packet(&wire2).unwrap();
+        let (hdr2, body2) = PacketHeader::decode_packet(&dec2).unwrap();
+        assert_eq!(hdr2.opcode, 7);
+        assert_eq!(body2, &[9, 8]);
     }
 
     #[test]

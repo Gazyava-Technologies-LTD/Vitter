@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -225,7 +225,7 @@ pub struct EngineStatus {
 
 struct SharedState {
     status: EngineStatus,
-    events: VecDeque<CoreEvent>,
+    events: Arc<Mutex<VecDeque<CoreEvent>>>,
     storage: Storage,
     db_path: PathBuf,
     media_dir: PathBuf,
@@ -306,18 +306,16 @@ impl SharedState {
         true
     }
     fn push_event(&mut self, ev: CoreEvent) {
+        let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(ev, CoreEvent::ChatsUpdated)
-            && self
-                .events
-                .iter()
-                .any(|e| matches!(e, CoreEvent::ChatsUpdated))
+            && q.iter().any(|e| matches!(e, CoreEvent::ChatsUpdated))
         {
             return;
         }
-        if self.events.len() >= 1024 {
-            self.events.pop_front();
+        if q.len() >= 1024 {
+            q.pop_front();
         }
-        self.events.push_back(ev);
+        q.push_back(ev);
     }
 
     fn set_state(&mut self, state: &str, connected: bool, err: &str) {
@@ -335,10 +333,13 @@ impl SharedState {
     }
 }
 
+static TRACE_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
 pub struct VitterEngine {
-    runtime: Runtime,
+    runtime: Mutex<Option<Runtime>>,
     cmd_tx: mpsc::UnboundedSender<Command>,
     shared: Arc<Mutex<SharedState>>,
+    events: Arc<Mutex<VecDeque<CoreEvent>>>,
 }
 
 impl VitterEngine {
@@ -347,8 +348,16 @@ impl VitterEngine {
         let media_dir = data_dir.join("media");
         let e2ee_path = data_dir.join("e2ee_state.json");
         std::fs::create_dir_all(&media_dir).ok();
+        {
+            let slot = TRACE_LOG_PATH.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(data_dir.join("rx_opcodes.log"));
+        }
         let storage = Storage::open(&db_path)?;
-        let e2ee = E2eeState::load(&e2ee_path);
+        let (e2ee, e2ee_load_err) = match E2eeState::load_checked(&e2ee_path) {
+            Ok(state) => (state, None),
+            Err(e) => (E2eeState::default(), Some(e.to_string())),
+        };
         let mut saved_acc = storage.load_account()?.unwrap_or_default();
         if let Some((cname, av_dl, av_local)) =
             storage.lookup_self_profile(&saved_acc.phone_number, &saved_acc.member_id)
@@ -388,14 +397,24 @@ impl VitterEngine {
             avatar_download_id: saved_acc.avatar_download_id.clone(),
             avatar_local_path: saved_acc.avatar_local_path.clone(),
             qr_uri: String::new(),
-            last_error: String::new(),
+            last_error: e2ee_load_err.clone().unwrap_or_default(),
             needs_metadata_resync: storage.needs_metadata_resync(),
         };
+
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(ref err_msg) = e2ee_load_err {
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(CoreEvent::Error {
+                    message: format!("E2EE keyring error (backup saved): {err_msg}"),
+                });
+        }
 
         let last_pg_token = storage.get_meta_u64("last_pg_token");
         let shared = Arc::new(Mutex::new(SharedState {
             status,
-            events: VecDeque::new(),
+            events: Arc::clone(&events),
             storage,
             db_path,
             media_dir,
@@ -428,33 +447,23 @@ impl VitterEngine {
         });
 
         Ok(Self {
-            runtime,
+            runtime: Mutex::new(Some(runtime)),
             cmd_tx,
             shared,
+            events,
         })
     }
 
     pub fn poll_event(&self) -> Option<CoreEvent> {
-        self.shared.lock().ok()?.events.pop_front()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
 
     pub fn get_status(&self) -> EngineStatus {
         self.shared
             .lock()
-            .map(|s| s.status.clone())
-            .unwrap_or_else(|_| EngineStatus {
-                state: "error".into(),
-                connected: false,
-                activated: false,
-                phone_number: String::new(),
-                member_id: String::new(),
-                display_name: String::new(),
-                avatar_download_id: String::new(),
-                avatar_local_path: String::new(),
-                qr_uri: String::new(),
-                last_error: "lock poisoned".into(),
-                needs_metadata_resync: false,
-            })
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
     }
 
     pub fn start_qr_login(&self) {
@@ -502,53 +511,60 @@ impl VitterEngine {
     pub fn list_chats(&self) -> Vec<ChatRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.list_chats().ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .list_chats()
             .unwrap_or_default()
     }
 
     pub fn list_messages(&self, chat_id: &str, limit: i64, before_ts: Option<i64>) -> Vec<MessageRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.list_messages(chat_id, limit, before_ts).ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .list_messages(chat_id, limit, before_ts)
             .unwrap_or_default()
     }
 
     pub fn list_participants(&self, chat_id: &str) -> Vec<ParticipantRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.list_participants(chat_id).ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .list_participants(chat_id)
             .unwrap_or_default()
     }
 
     pub fn list_contacts(&self) -> Vec<ContactRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.list_contacts().ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .list_contacts()
             .unwrap_or_default()
     }
 
     pub fn list_chat_media(&self, chat_id: &str, kind: &str, limit: i64) -> Vec<MessageRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.list_chat_media(chat_id, kind, limit).ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .list_chat_media(chat_id, kind, limit)
             .unwrap_or_default()
     }
 
     pub fn search_messages(&self, chat_id: &str, query: &str, limit: i64) -> Vec<MessageRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.search_messages(chat_id, query, limit).ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .search_messages(chat_id, query, limit)
             .unwrap_or_default()
     }
 
     pub fn set_chat_muted(&self, chat_id: &str, muted: bool) {
-        if let Ok(mut s) = self.shared.lock() {
+        {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let _ = s.storage.set_chat_muted(chat_id, muted);
             s.push_event(CoreEvent::ChatsUpdated);
         }
@@ -556,10 +572,9 @@ impl VitterEngine {
     }
 
     pub fn set_chat_pinned(&self, chat_id: &str, pinned: bool) {
-        if let Ok(mut s) = self.shared.lock() {
-            let _ = s.storage.set_chat_pinned(chat_id, pinned);
-            s.push_event(CoreEvent::ChatsUpdated);
-        }
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.storage.set_chat_pinned(chat_id, pinned);
+        s.push_event(CoreEvent::ChatsUpdated);
     }
 
     pub fn send_rich_message(&self, chat_id: String, payload_json: String) {
@@ -741,14 +756,22 @@ impl VitterEngine {
     pub fn search_all_messages(&self, query: &str, limit: i64) -> Vec<MessageRecord> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.storage.search_all_messages(query, limit).ok())
+            .unwrap_or_else(|e| e.into_inner())
+            .storage
+            .search_all_messages(query, limit)
             .unwrap_or_default()
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(Command::Shutdown);
-        self.runtime.shutdown_timeout(Duration::from_secs(2));
+        if let Some(rt) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -885,18 +908,18 @@ pub async fn perform_sn_handshake_full(
     Ok((conn, reply))
 }
 
-fn trace_log(shared: &Arc<Mutex<SharedState>>, line: &str) {
-    if let Ok(s) = shared.lock() {
-        if let Some(log_dir) = s.media_dir.parent() {
-            let log_path = log_dir.join("rx_opcodes.log");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "{} {}", now_unix_secs(), line);
-            }
+fn trace_log(_shared: &Arc<Mutex<SharedState>>, line: &str) {
+    let log_path = TRACE_LOG_PATH
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    if let Some(log_path) = log_path {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{} {}", now_unix_secs(), line);
         }
     }
 }
@@ -6262,7 +6285,7 @@ mod preview_tests {
                 last_error: String::new(),
                 needs_metadata_resync: false,
             },
-            events: VecDeque::new(),
+            events: Arc::new(Mutex::new(VecDeque::new())),
             storage,
             db_path: dir.join("test.db"),
             media_dir: dir.join("media"),

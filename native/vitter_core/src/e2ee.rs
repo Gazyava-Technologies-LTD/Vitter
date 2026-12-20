@@ -22,11 +22,14 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::crypto::{hmac_sha256, sha256, CryptoError, QrKeyPair, QR_SALSA_NONCE_TX};
+use crate::keystore;
 
 /// Nonce for `CSyncDataToMyDevicesMsg (483)` / `CSyncDataFromMyOtherDeviceMsg (485)` (`0x1410c853f`).
 pub const SYNC_DATA_NONCE: u64 = 0x6461_7461; // "data"
 /// Nonce for encrypted media & history archive files (`0x141321889`).
 pub const FILE_CRYPTO_NONCE: u64 = 0x0000_6275_6666_6572; // "buffer"
+/// Maximum forward jump allowed for `msg_num` within a single ratchet epoch.
+pub const MAX_MSG_SKIP: u32 = 2_000;
 
 #[derive(Debug, Error)]
 pub enum E2eeError {
@@ -40,12 +43,16 @@ pub enum E2eeError {
     IdentityMismatch,
     #[error("invalid ratchet counter (got {got}, expected {expected})")]
     InvalidRatchetNum { got: u32, expected: u32 },
+    #[error("message number skip too large (got {got}, max allowed {max_allowed})")]
+    MsgNumSkipTooLarge { got: u32, max_allowed: u32 },
     #[error("no ratchet session for peer cid {0}")]
     NoSession(u32),
     #[error("invalid DownloadEP encoding")]
     InvalidDownloadEp,
     #[error("payload MAC mismatch")]
     InvalidTag,
+    #[error("E2EE state file corrupted or unreadable: {0}")]
+    StateCorrupted(String),
 }
 
 pub fn clamp_x25519(mut raw: [u8; 32]) -> [u8; 32] {
@@ -188,22 +195,13 @@ pub fn parse_download_ep(ep: &str) -> Result<(u32, [u8; 16], [u8; 16]), E2eeErro
     Ok((flags, key, tag))
 }
 
-/// Decrypts an encrypted Viber media or history backup archive (`0x1413215c0`).
-/// If `tag` is all-zero, skips tag verification.
+/// Decrypts and authenticates an encrypted Viber media or history backup archive (`0x1413215c0`).
+/// Always verifies the 16-byte HMAC tag in constant time (never skips all-zero tags).
 pub fn decrypt_viber_file(
     key: &[u8; 16],
     ciphertext: &[u8],
     tag: &[u8; 16],
 ) -> Result<Vec<u8>, E2eeError> {
-    if tag.iter().all(|&b| b == 0) {
-        let h = sha256(key);
-        let enc_key = hmac_sha256(&h, b"key");
-        let mut pt = ciphertext.to_vec();
-        let nonce = FILE_CRYPTO_NONCE.to_le_bytes();
-        let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
-        cipher.apply_keystream(&mut pt);
-        return Ok(pt);
-    }
     decrypt_viber_payload(key, ciphertext, tag, FILE_CRYPTO_NONCE)
 }
 
@@ -236,6 +234,8 @@ pub struct RatchetSession {
     pub token: u64,
     #[serde(default)]
     pub old_chain_keys: HashMap<u32, [u8; 32]>,
+    #[serde(default)]
+    pub max_recv_msg_num: HashMap<u32, u32>,
 }
 
 impl RatchetSession {
@@ -275,6 +275,7 @@ impl RatchetSession {
             msg_num: 0,
             token,
             old_chain_keys: HashMap::new(),
+            max_recv_msg_num: HashMap::new(),
         };
         let _ = sess.step_recv(peer_eph2);
         sess
@@ -293,6 +294,7 @@ impl RatchetSession {
             if self.old_chain_keys.len() > 64 {
                 if let Some(&min_k) = self.old_chain_keys.keys().min() {
                     self.old_chain_keys.remove(&min_k);
+                    self.max_recv_msg_num.remove(&min_k);
                 }
             }
         }
@@ -319,6 +321,7 @@ impl RatchetSession {
             if self.old_chain_keys.len() > 64 {
                 if let Some(&min_k) = self.old_chain_keys.keys().min() {
                     self.old_chain_keys.remove(&min_k);
+                    self.max_recv_msg_num.remove(&min_k);
                 }
             }
         }
@@ -363,6 +366,16 @@ impl RatchetSession {
         let mut peer_pub = [0u8; 32];
         peer_pub.copy_from_slice(&ratchet[8..40]);
 
+        // Bound forward `msg_num` jumps per ratchet epoch (`MAX_MSG_SKIP`).
+        let prev_max = self.max_recv_msg_num.get(&r_num).copied().unwrap_or(0);
+        let max_allowed = prev_max.saturating_add(MAX_MSG_SKIP);
+        if m_num > max_allowed {
+            return Err(E2eeError::MsgNumSkipTooLarge {
+                got: m_num,
+                max_allowed,
+            });
+        }
+
         let ck = if r_num == self.ratchet_num {
             self.chain_key
         } else if r_num.wrapping_add(1) == self.ratchet_num {
@@ -378,6 +391,10 @@ impl RatchetSession {
                 expected: self.ratchet_num,
             });
         };
+
+        if m_num > prev_max {
+            self.max_recv_msg_num.insert(r_num, m_num);
+        }
 
         // Receiver uses opposite suffix of sender (0x1413188e4: cmp [rdi+0x8c], 0; setne bl; add bl, 'A')
         let label = if self.is_initiator { b"encB" } else { b"encA" };
@@ -439,19 +456,80 @@ pub struct E2eeState {
 }
 
 impl E2eeState {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// Loads `e2ee_state.json`, decrypting `VIT1` authenticated envelopes and transparently
+    /// migrating legacy plaintext JSON files on disk. If an existing file is corrupted or fails
+    /// authentication, backs it up to `<path>.corrupt.<ts>` and returns `Err` instead of silently
+    /// discarding keys.
+    pub fn load_checked(path: &Path) -> Result<Self, E2eeError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let raw = std::fs::read(path).map_err(|e| E2eeError::StateCorrupted(e.to_string()))?;
+        if raw.is_empty() {
+            return Ok(Self::default());
+        }
+        if keystore::is_sealed_envelope(&raw) {
+            let plain = match keystore::unseal_bytes(data_dir, &raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    Self::backup_corrupt_file(path);
+                    return Err(E2eeError::StateCorrupted(format!(
+                        "envelope authentication failed: {e}"
+                    )));
+                }
+            };
+            match serde_json::from_slice::<Self>(&plain) {
+                Ok(state) => Ok(state),
+                Err(e) => {
+                    Self::backup_corrupt_file(path);
+                    Err(E2eeError::StateCorrupted(format!(
+                        "decrypted JSON parse error: {e}"
+                    )))
+                }
+            }
+        } else {
+            // Legacy plaintext JSON -> parse and immediately re-seal on disk.
+            match serde_json::from_slice::<Self>(&raw) {
+                Ok(state) => {
+                    state.save(path);
+                    Ok(state)
+                }
+                Err(e) => {
+                    Self::backup_corrupt_file(path);
+                    Err(E2eeError::StateCorrupted(format!(
+                        "legacy JSON parse error: {e}"
+                    )))
+                }
+            }
+        }
     }
 
+    fn backup_corrupt_file(path: &Path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("e2ee_state.json");
+        let backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+        let _ = std::fs::copy(path, backup);
+    }
+
+    pub fn load(path: &Path) -> Self {
+        Self::load_checked(path).unwrap_or_default()
+    }
+
+    /// Saves E2EE state encrypted with AES-256-GCM (DPAPI/keyfile master key) and atomic rename.
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, json);
+        let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(json) = serde_json::to_vec(self) else {
+            return;
+        };
+        if let Ok(sealed) = keystore::seal_bytes(data_dir, &json) {
+            let _ = keystore::write_file_atomic(path, &sealed);
         }
     }
 
@@ -754,8 +832,8 @@ impl E2eeState {
         Some((ct, tag, target_counter))
     }
 
-    /// Decrypts a `CGroupChangedMsg (114)` `SecurityAttributes` payload to extract the 16-byte
-    /// symmetric group chain key (`0x1410d2080..0x1410d2227` + `0x1410f2d20`) and stores it in `group_keys`.
+    /// Decrypts a `CGroupChangedMsg (114)` `SecurityAttributes` payload atomically:
+    /// ratchet session state is only committed if payload MAC authentication succeeds.
     pub fn decrypt_group_key_114(
         &mut self,
         group_id: u64,
@@ -765,19 +843,27 @@ impl E2eeState {
         encrypted_secret: &[u8],
         message_tag: &[u8; 16],
     ) -> Result<(), E2eeError> {
-        let msg_key = if let Some(sess) = self.own_device_sessions.get_mut(&from_cid) {
-            sess.decrypt_msg_key(ratchet)?
-        } else if let Some(sess) = self.peer_sessions.get_mut(&from_cid) {
-            sess.decrypt_msg_key(ratchet)?
+        let (is_own, mut probe) = if let Some(sess) = self.own_device_sessions.get(&from_cid) {
+            (true, sess.clone())
+        } else if let Some(sess) = self.peer_sessions.get(&from_cid) {
+            (false, sess.clone())
         } else {
             return Err(E2eeError::NoSession(from_cid));
         };
+        let msg_key = probe.decrypt_msg_key(ratchet)?;
         let pt = decrypt_viber_payload(&msg_key, encrypted_secret, message_tag, SYNC_DATA_NONCE)?;
         if pt.len() < 16 {
             return Err(E2eeError::InvalidTag);
         }
         let mut chain_key = [0u8; 16];
         chain_key.copy_from_slice(&pt[0..16]);
+
+        // Commit mutated ratchet and new group key only after full verification succeeded.
+        if is_own {
+            self.own_device_sessions.insert(from_cid, probe);
+        } else {
+            self.peer_sessions.insert(from_cid, probe);
+        }
         self.group_keys.insert(
             group_id,
             GroupKeyState {
@@ -788,7 +874,8 @@ impl E2eeState {
         Ok(())
     }
 
-    /// Decrypts a `CSyncDataFromMyOtherDeviceMsg (485)` payload using the sender's ratchet session.
+    /// Decrypts a `CSyncDataFromMyOtherDeviceMsg (485)` payload atomically:
+    /// ratchet session state is only committed if payload MAC authentication succeeds.
     pub fn decrypt_sync_data(
         &mut self,
         from_cid: u32,
@@ -800,8 +887,11 @@ impl E2eeState {
             .own_device_sessions
             .get_mut(&from_cid)
             .ok_or(E2eeError::NoSession(from_cid))?;
-        let msg_key = sess.decrypt_msg_key(ratchet)?;
-        decrypt_viber_payload(&msg_key, ciphertext, tag, SYNC_DATA_NONCE)
+        let mut probe = sess.clone();
+        let msg_key = probe.decrypt_msg_key(ratchet)?;
+        let pt = decrypt_viber_payload(&msg_key, ciphertext, tag, SYNC_DATA_NONCE)?;
+        *sess = probe;
+        Ok(pt)
     }
 }
 
@@ -902,6 +992,7 @@ mod tests {
             msg_num: 0,
             token: 12345,
             old_chain_keys: HashMap::new(),
+            max_recv_msg_num: HashMap::new(),
         };
 
         // 1. Phone -> Desktop (ratchet 1, msg 0)
@@ -998,6 +1089,7 @@ mod tests {
             msg_num: 0,
             token: 1,
             old_chain_keys: HashMap::new(),
+            max_recv_msg_num: HashMap::new(),
         };
 
         let mut st = E2eeState::default();
@@ -1035,5 +1127,148 @@ mod tests {
             .decrypt_group_312_payload(9999, 222, 77, used_ctr, &gct, &gtag)
             .expect("decrypt group");
         assert_eq!(gpt, b"hello group e2ee");
+    }
+
+    #[test]
+    fn decrypt_viber_file_rejects_zero_tag_and_decrypts_are_atomic() {
+        // 1. All-zero forged tag must be rejected by decrypt_viber_file
+        let key = [0x42u8; 16];
+        let (fct, _ftag) = encrypt_viber_payload(&key, b"secret-media", FILE_CRYPTO_NONCE);
+        assert!(matches!(
+            decrypt_viber_file(&key, &fct, &[0u8; 16]),
+            Err(E2eeError::InvalidTag)
+        ));
+
+        // 2. Atomic decrypt_sync_data & decrypt_group_key_114: bad MAC must not advance ratchet
+        let id_priv = clamp_x25519([0x11; 32]);
+        let id_pub = x25519_pub(&id_priv);
+        let pk1_priv = clamp_x25519([0x22; 32]);
+        let pk2_priv = clamp_x25519([0x33; 32]);
+        let pk1_pub = x25519_pub(&pk1_priv);
+        let pk2_pub = x25519_pub(&pk2_priv);
+        let eph1_priv = clamp_x25519([0x44; 32]);
+        let eph2_priv = clamp_x25519([0x55; 32]);
+        let eph1_pub = x25519_pub(&eph1_priv);
+        let eph2_pub = x25519_pub(&eph2_priv);
+
+        let desktop = RatchetSession::init_from_305(
+            555, 1, &id_priv, &id_pub, &pk1_priv, &pk2_priv, &eph1_pub, &eph2_pub,
+        );
+        let dh1 = x25519_dh(&id_priv, &pk1_pub);
+        let dh2 = x25519_dh(&eph1_priv, &id_pub);
+        let dh3 = x25519_dh(&eph1_priv, &pk1_pub);
+        let mut h = Sha256::new();
+        h.update(dh1);
+        h.update(dh2);
+        h.update(dh3);
+        let mut rk = [0u8; 32];
+        rk.copy_from_slice(&h.finalize());
+        let dh_r = x25519_dh(&eph2_priv, &pk2_pub);
+        let tmp = hmac_sha256(&rk, &dh_r);
+        let mut phone = RatchetSession {
+            peer_cid: 555,
+            is_initiator: true,
+            root_key: hmac_sha256(&tmp, b"root"),
+            chain_key: hmac_sha256(&tmp, b"mesg"),
+            prev_chain_key: [0u8; 32],
+            my_ratchet_priv: eph2_priv,
+            peer_ratchet_pub: pk2_pub,
+            ratchet_num: 1,
+            msg_num: 0,
+            token: 1,
+            old_chain_keys: HashMap::new(),
+            max_recv_msg_num: HashMap::new(),
+        };
+
+        let mut st = E2eeState::default();
+        st.own_device_sessions.insert(555, desktop);
+
+        // Advance phone to ratchet 3 by doing one desktop -> phone turn first
+        let d_key = [0xAAu8; 16];
+        let d_ratchet = st.own_device_sessions.get_mut(&555).unwrap().encrypt_msg_key(&d_key);
+        assert_eq!(phone.decrypt_msg_key(&d_ratchet).unwrap(), d_key);
+
+        // Now desktop is at ratchet 2; phone encrypts ratchet 3
+        let p_key = [0xBBu8; 16];
+        let p_ratchet = phone.encrypt_msg_key(&p_key);
+        let (ct, tag) = encrypt_viber_payload(&p_key, b"valid-sync-payload", SYNC_DATA_NONCE);
+
+        // Corrupted MAC on decrypt_sync_data must fail AND keep desktop at ratchet 2!
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0xFF;
+        assert!(matches!(
+            st.decrypt_sync_data(555, &p_ratchet, &ct, &bad_tag),
+            Err(E2eeError::InvalidTag)
+        ));
+        assert_eq!(st.own_device_sessions[&555].ratchet_num, 2);
+
+        // Corrupted MAC on decrypt_group_key_114 must also keep desktop at ratchet 2!
+        assert!(matches!(
+            st.decrypt_group_key_114(777, 555, 1, &p_ratchet, &ct, &bad_tag),
+            Err(E2eeError::InvalidTag)
+        ));
+        assert_eq!(st.own_device_sessions[&555].ratchet_num, 2);
+        assert!(!st.group_keys.contains_key(&777));
+
+        // Now the genuine packet with valid MAC still decrypts cleanly and advances to ratchet 3!
+        let recovered = st.decrypt_sync_data(555, &p_ratchet, &ct, &tag).unwrap();
+        assert_eq!(recovered, b"valid-sync-payload");
+        assert_eq!(st.own_device_sessions[&555].ratchet_num, 3);
+
+        // Excessive msg_num skip (> MAX_MSG_SKIP) must be rejected
+        let mut huge_skip = p_ratchet;
+        huge_skip[4..8].copy_from_slice(&(MAX_MSG_SKIP + 100).to_le_bytes());
+        assert!(matches!(
+            st.own_device_sessions.get_mut(&555).unwrap().decrypt_msg_key(&huge_skip),
+            Err(E2eeError::MsgNumSkipTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn e2ee_state_encrypts_at_rest_migrates_legacy_and_reports_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_test_e2ee_state_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("e2ee_state.json");
+
+        // 1. Save encrypts as VIT1 envelope without leaking private hex
+        let mut orig = E2eeState::default();
+        orig.account_id_priv_hex = Some("ab".repeat(32));
+        orig.save(&path);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(keystore::is_sealed_envelope(&raw));
+        let raw_lossy = String::from_utf8_lossy(&raw);
+        assert!(!raw_lossy.contains(&"ab".repeat(16)));
+
+        let loaded = E2eeState::load_checked(&path).unwrap();
+        assert_eq!(loaded.account_id_priv_hex, orig.account_id_priv_hex);
+
+        // 2. Legacy plaintext JSON is transparently migrated to encrypted VIT1 on load
+        let legacy_json = serde_json::to_vec(&orig).unwrap();
+        std::fs::write(&path, &legacy_json).unwrap();
+        assert!(!keystore::is_sealed_envelope(&std::fs::read(&path).unwrap()));
+        let migrated = E2eeState::load_checked(&path).unwrap();
+        assert_eq!(migrated.account_id_priv_hex, orig.account_id_priv_hex);
+        assert!(keystore::is_sealed_envelope(&std::fs::read(&path).unwrap()));
+
+        // 3. Corrupted envelope returns Err(StateCorrupted) and creates a backup instead of silent default
+        let mut corrupt = std::fs::read(&path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x55;
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(matches!(
+            E2eeState::load_checked(&path),
+            Err(E2eeError::StateCorrupted(_))
+        ));
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "corrupted e2ee_state.json must be backed up");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

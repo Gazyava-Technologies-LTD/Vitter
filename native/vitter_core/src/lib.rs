@@ -4,6 +4,7 @@ pub mod e2ee;
 pub mod engine;
 pub mod ffi;
 pub mod history_import;
+pub mod keystore;
 pub mod messages;
 pub mod storage;
 pub mod transport;

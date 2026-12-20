@@ -234,7 +234,7 @@ impl SnConnection {
         body: &[u8],
     ) -> Result<(), TransportError> {
         let hdr = PacketHeader::new(self.cid, opcode, seq, flags, body.len());
-        let raw_pkt = hdr.encode_packet(body);
+        let raw_pkt = hdr.try_encode_packet(body)?;
 
         let payload = if self.encrypted {
             self.channel.encrypt_packet(&raw_pkt)?

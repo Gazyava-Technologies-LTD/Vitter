@@ -1,11 +1,13 @@
 //! Cross-platform local SQLite storage (`vitter.db`) for account credentials,
 //! contacts, chats, group participants, and message history.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::keystore::{self, KeystoreError};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -13,6 +15,8 @@ pub enum StorageError {
     Sql(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("keystore error: {0}")]
+    Keystore(#[from] KeystoreError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -123,14 +127,18 @@ pub struct MessageRecord {
 
 pub struct Storage {
     conn: Connection,
+    data_dir: PathBuf,
 }
 
 impl Storage {
     pub fn open(db_path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let data_dir = db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&data_dir)?;
         let conn = Connection::open(db_path)?;
+        keystore::restrict_file_permissions(db_path);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -283,7 +291,7 @@ impl Storage {
             "ALTER TABLE account ADD COLUMN avatar_local_path TEXT NOT NULL DEFAULT ''",
             [],
         );
-        let storage = Self { conn };
+        let storage = Self { conn, data_dir };
         let _ = storage.backfill_chat_types();
         let _ = storage.run_one_time_data_fixes();
         let _ = storage.repair_contacts_and_chat_names();
@@ -482,10 +490,32 @@ impl Storage {
                 },
             )
             .optional()?;
-        Ok(row)
+        let Some(mut acc) = row else {
+            return Ok(None);
+        };
+        if !acc.device_key_hex.is_empty() {
+            if acc.device_key_hex.starts_with(keystore::STRING_PREFIX) {
+                acc.device_key_hex =
+                    keystore::unseal_string(&self.data_dir, &acc.device_key_hex)?;
+            } else {
+                // Transparent one-time migration of legacy plaintext device_key_hex to encrypted at rest.
+                if let Ok(sealed) = keystore::seal_string(&self.data_dir, &acc.device_key_hex) {
+                    let _ = self.conn.execute(
+                        "UPDATE account SET device_key_hex = ?1 WHERE id = 1",
+                        params![sealed],
+                    );
+                }
+            }
+        }
+        Ok(Some(acc))
     }
 
     pub fn save_account(&self, acc: &AccountState) -> Result<(), StorageError> {
+        let stored_key = if acc.device_key_hex.is_empty() {
+            String::new()
+        } else {
+            keystore::seal_string(&self.data_dir, &acc.device_key_hex)?
+        };
         self.conn.execute(
             r#"
             INSERT INTO account (id, udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated, avatar_download_id, avatar_local_path)
@@ -503,7 +533,7 @@ impl Storage {
             "#,
             params![
                 acc.udid_hex,
-                acc.device_key_hex,
+                stored_key,
                 acc.phone_number,
                 acc.member_id,
                 acc.encrypted_member_id,
@@ -2856,7 +2886,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let db = Storage::open(&dir).unwrap();
+        let db = Storage::open(&dir.join("test.db")).unwrap();
 
         db.upsert_chat(&ChatRecord {
             id: "peer:+375291112233".into(),
@@ -2922,6 +2952,38 @@ mod tests {
         assert!(db.get_meta_bool("morphe_keep_deleted", true));
         db.set_meta_bool("morphe_keep_deleted", false).unwrap();
         assert!(!db.get_meta_bool("morphe_keep_deleted", true));
+
+        // Account device_key_hex is encrypted at rest and transparently migrated from legacy plaintext
+        let secret_key = "0123456789abcdef".repeat(4);
+        db.save_account(&AccountState {
+            udid_hex: "aa".repeat(20),
+            device_key_hex: secret_key.clone(),
+            phone_number: "+375291112233".into(),
+            activated: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let raw_db_key: String = db
+            .conn
+            .query_row("SELECT device_key_hex FROM account WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(raw_db_key.starts_with(keystore::STRING_PREFIX));
+        assert!(!raw_db_key.contains(&secret_key));
+        assert_eq!(db.load_account().unwrap().unwrap().device_key_hex, secret_key);
+
+        // Simulate legacy plaintext row -> load_account returns it and migrates row in-place
+        db.conn
+            .execute(
+                "UPDATE account SET device_key_hex = ?1 WHERE id = 1",
+                params![secret_key],
+            )
+            .unwrap();
+        assert_eq!(db.load_account().unwrap().unwrap().device_key_hex, secret_key);
+        let migrated_raw: String = db
+            .conn
+            .query_row("SELECT device_key_hex FROM account WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(migrated_raw.starts_with(keystore::STRING_PREFIX));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
