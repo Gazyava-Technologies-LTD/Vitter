@@ -57,7 +57,7 @@ class UpdateCheckException implements Exception {
 }
 
 /// Cross-platform GitHub Releases updater ported 1:1 from Material Share:
-/// - Checks `https://api.github.com/repos/Gitveu/Vitter/releases/latest`
+/// - Checks `https://api.github.com/repos/Gazyava-Technologies-LTD/Vitter/releases/latest`
 /// - Picks platform asset automatically (Windows Inno Setup vs Portable ZIP,
 ///   macOS DMG arm64/x64, Linux Debian `.deb`, Arch `.pkg.tar.zst`, `.tar.gz`)
 /// - Verifies Ed25519 `SHA256SUMS.sig` and file SHA-256 before applying
@@ -66,7 +66,7 @@ class UpdateCheckException implements Exception {
 class UpdateService {
   UpdateService._();
 
-  static const owner = 'Gitveu';
+  static const owner = 'Gazyava-Technologies-LTD';
   static const repo = 'Vitter';
 
   static final _releaseTagPattern = RegExp(

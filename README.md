@@ -1,48 +1,45 @@
 # Vitter
 
-Cross-platform standalone desktop client for Rakuten Viber built with **Flutter** (`kequi` Material 3 Expressive UI) and an autonomous **Rust** protocol core (`native/vitter_core`, no `Viber.exe` required).
+Кроссплатформенный десктопный клиент для Rakuten Viber на Flutter (UI-библиотека `kequi`, Material 3 Expressive) с автономным ядром протокола на Rust (`native/vitter_core`). Приложение работает напрямую с серверами Viber и не требует установленного или запущенного `Viber.exe`.
 
-## Features
+## Возможности
 
-- **Autonomous Rust Core (`vitter_core`)**: Direct Viber SN protocol transport, QR secondary device login, SQLite storage with automatic migration/repair, history ZIP import, E2EE (`OP 305`/`306`/`312`, group keys `OP 114`, encrypted `OP 483` cross-device sync), media encryption/decryption, and full non-call opcode support.
-- **Viber Desktop UI**: Chats, Groups, Communities, Business accounts, My Notes (with checkboxes), Contacts, Replies, Forwarding, Editing, Pinning, Reactions, Polls, Media lightbox, Voice recording, Drag-and-drop attachments, Global search, Native system tray & notifications.
-- **Morphe Privacy & Viber Plus Patches Built-In**:
-  - Delete without a trace (`OP 360 isSilent = 1`)
-  - Keep deleted messages with a sender-deleted badge
-  - Keep message edit history with version viewer
-  - Hide typing status (`OP 42` / `OP 103`)
-  - Disable read receipts / Ghost Read (`OP 163` / `OP 129`)
-  - Save disappearing / secret media
-  - Viber Plus app icon & accent presets (dynamic window + tray icon on Windows) and profile `PLUS` badge
-- **Auto-Updates**: GitHub Releases updater with SHA-256 verification and in-app installer flow.
+- **Автономное ядро на Rust (`vitter_core`)**: транспорт Viber SN (Fake-TLS + `SecureChannel`), вторичная авторизация по QR-коду, локальная база SQLite с автомиграциями, импорт истории из ZIP-архива, сквозное шифрование (E2EE: `OP 305`/`306`/`312`, групповые ключи `OP 114`, шифрованная синхронизация `OP 483`), загрузка и расшифровка медиафайлов, поддержка не-звонковых опкодов.
+- **Функции мессенджера**: личные чаты, группы, сообщества, бизнес-аккаунты, «Мои заметки» с чекбоксами, контакты, ответы, пересылка, редактирование, закрепление, реакции, опросы, просмотр фото, запись голосовых сообщений, перетаскивание файлов (drag-and-drop), глобальный поиск по сообщениям, системный трей и уведомления.
+- **Встроенные функции приватности (Morphe и Viber Plus)**:
+  - удаление сообщений без следа (`OP 360`, флаг `isSilent = 1`);
+  - сохранение удалённых собеседником сообщений с бейджем «Удалено собеседником»;
+  - сохранение истории изменений сообщений с просмотром предыдущих версий;
+  - скрытие статуса набора текста (`OP 42` / `OP 103`);
+  - скрытие отметок о прочтении (`OP 163` / `OP 129`);
+  - сохранение исчезающих и секретных медиафайлов;
+  - 7 пресетов иконки и акцентной темы Viber Plus (на Windows иконка окна и трея перерисовывается динамически) и значок `PLUS` в профиле.
+- **Автообновления**: проверка GitHub Releases (`Gazyava-Technologies-LTD/Vitter`), сверка SHA-256 и запуск установки.
 
-## Project Structure
+## Структура репозитория
 
-- `lib/` — Flutter UI, controller (`VitterController`), FFI bindings (`VitterCoreFfi`), localization (RU/EN), and theme.
-- `native/vitter_core/` — Standalone Rust crate compiled as a shared library (`vitter_core.dll` / `libvitter_core.so` / `libvitter_core.dylib`).
-- `packaging/` — Release packaging scripts for Debian/Ubuntu (`build_linux_deb.sh`), Arch Linux (`PKGBUILD`), and macOS (`build_macos_dmg.sh`).
-- `test/` — Flutter unit tests.
+| Путь | Назначение |
+| :--- | :--- |
+| `lib/` | Интерфейс Flutter, контроллер (`VitterController`), FFI-обвязка (`VitterCoreFfi`), локализация (RU/EN), темы |
+| `native/vitter_core/` | Автономное ядро на Rust, собираемое в динамическую библиотеку (`vitter_core.dll` / `libvitter_core.so` / `libvitter_core.dylib`) |
+| `kequi/` | Встроенная библиотека UI-компонентов и шейдеров Material 3 Expressive |
+| `windows/`, `linux/`, `macos/` | Нативные раннеры Flutter (включая системный трей, уведомления и динамическую иконку на Windows) |
+| `packaging/` | Скрипты сборки релизных пакетов для Debian/Ubuntu (`.deb`), Arch Linux (`PKGBUILD`) и macOS (`.dmg`) |
+| `test/` | Модульные тесты Flutter |
+| `docs/` | Техническая документация проекта |
 
-## Building from Source
+## Документация
 
-### Prerequisites
-- Flutter SDK (3.24+)
-- Rust toolchain (`stable-x86_64-pc-windows-msvc` on Windows, `stable` on Linux/macOS)
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура Flutter + FFI + Rust, слои ядра, схема БД и синхронизация.
+- [docs/BUILDING.md](docs/BUILDING.md) — сборка из исходников, тестирование, упаковка пакетов и релизы.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — спецификация бинарного протокола Viber Desktop (Fake-TLS, KDF, QR-авторизация, `SimpleRTTI`, опкоды).
 
-### Windows
+## Быстрый старт (Windows)
+
 ```powershell
-cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native\Cargo.toml -p vitter_core
+cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native/Cargo.toml -p vitter_core
 flutter build windows --release --no-tree-shake-icons
-Copy-Item -Force native\target\release\vitter_core.dll build\windows\x64\runner\Release\vitter_core.dll
+Copy-Item -Force native/target/release/vitter_core.dll build/windows/x64/runner/Release/vitter_core.dll
 ```
 
-### Linux / macOS
-See [packaging/build_linux_deb.sh](packaging/build_linux_deb.sh), [packaging/PKGBUILD](packaging/PKGBUILD), and [packaging/build_macos_dmg.sh](packaging/build_macos_dmg.sh).
-
-## Running Tests
-
-```powershell
-cargo +stable-x86_64-pc-windows-msvc test --manifest-path native\Cargo.toml
-flutter analyze
-flutter test
-```
+Инструкции для Linux, macOS и запуска тестов приведены в [docs/BUILDING.md](docs/BUILDING.md).
