@@ -752,12 +752,26 @@ class VitterController extends ChangeNotifier {
         avatarPath: c['avatar_local_path'] as String? ?? '',
         isBlocked: c['is_blocked'] == true,
       );
-      if (contact.id.isNotEmpty) _contactsByKey[contact.id] = contact;
+      void indexContact(String key, ViberContact candidate) {
+        if (key.isEmpty) return;
+        final prev = _contactsByKey[key];
+        if (prev == null ||
+            (_isLowQualityName(prev.name) && !_isLowQualityName(candidate.name))) {
+          _contactsByKey[key] = candidate;
+        }
+      }
+
+      indexContact(contact.id, contact);
       if (contact.phoneNumber.isNotEmpty) {
-        _contactsByKey[contact.phoneNumber] = contact;
+        indexContact(contact.phoneNumber, contact);
+        final bare = contact.phoneNumber.startsWith('+')
+            ? contact.phoneNumber.substring(1)
+            : contact.phoneNumber;
+        indexContact(bare, contact);
+        indexContact('+$bare', contact);
       }
       if (contact.memberId.isNotEmpty) {
-        _contactsByKey[contact.memberId] = contact;
+        indexContact(contact.memberId, contact);
       }
       final hasReadableName =
           contact.name.isNotEmpty && !contact.name.endsWith('=');
@@ -783,27 +797,51 @@ class VitterController extends ChangeNotifier {
     _contacts = list;
   }
 
+  static bool _isLowQualityName(String value) {
+    final t = value.trim();
+    if (t.isEmpty) return true;
+    final lower = t.toLowerCase();
+    if (lower == 'unknown' || lower == 'you' || lower == 'viber user') {
+      return true;
+    }
+    if (t.startsWith('Group #') ||
+        t.startsWith('Community #') ||
+        t.startsWith('peer:') ||
+        t.startsWith('group:')) {
+      return true;
+    }
+    if (t.length >= 8 && t.endsWith('=') && !t.contains(' ')) return true;
+    return _looksLikePhone(t);
+  }
+
   String _resolveName(String id, String fallbackName, {String? chatFallback}) {
+    final cleanId = id.trim();
     final cleanFallback = fallbackName.trim();
+    final byId = lookupContact(cleanId);
+    if (byId != null && !_isLowQualityName(byId.name)) {
+      return byId.name;
+    }
+    for (final m in _members) {
+      if ((m.contactId == cleanId || m.phone == cleanId) &&
+          !_isLowQualityName(m.name) &&
+          m.name != cleanId) {
+        return m.name;
+      }
+    }
+    if (!_isLowQualityName(cleanFallback)) {
+      return cleanFallback;
+    }
+    if (chatFallback != null && !_isLowQualityName(chatFallback)) {
+      return chatFallback.trim();
+    }
+    if (byId != null && byId.name.isNotEmpty) {
+      return byId.name;
+    }
     if (cleanFallback.isNotEmpty &&
         cleanFallback.toLowerCase() != 'unknown') {
       return cleanFallback;
     }
-    final byId = _contactsByKey[id];
-    if (byId != null && byId.name.isNotEmpty) {
-      return byId.name;
-    }
-    for (final m in _members) {
-      if ((m.contactId == id || m.phone == id) &&
-          m.name.isNotEmpty &&
-          m.name != id) {
-        return m.name;
-      }
-    }
-    if (chatFallback != null && chatFallback.trim().isNotEmpty) {
-      return chatFallback.trim();
-    }
-    return id.isNotEmpty ? id : 'Viber user';
+    return cleanId.isNotEmpty ? cleanId : 'Viber user';
   }
 
   void _reloadChats() {
@@ -1132,7 +1170,14 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
-  ViberContact? lookupContact(String idOrPhone) => _contactsByKey[idOrPhone];
+  ViberContact? lookupContact(String idOrPhone) {
+    final trimmed = idOrPhone.trim();
+    if (trimmed.isEmpty) return null;
+    final direct = _contactsByKey[trimmed];
+    if (direct != null) return direct;
+    final bare = trimmed.startsWith('+') ? trimmed.substring(1) : trimmed;
+    return _contactsByKey[bare] ?? _contactsByKey['+$bare'];
+  }
 
   static bool _looksLikePhone(String id) {
     final bare = id.startsWith('+') ? id.substring(1) : id;

@@ -213,6 +213,9 @@ struct SharedState {
     e2ee_path: PathBuf,
     e2ee: E2eeState,
     download_url: String,
+    last_pg_token: u64,
+    initial_backlog_done: bool,
+    connected_at_ms: i64,
     last_sync_request_ts: u64,
     last_e2ee_sync_ts: u64,
     sync_history_in_flight: bool,
@@ -223,6 +226,30 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn advance_pg_token(&mut self, token: u64) {
+        if token > self.last_pg_token {
+            self.last_pg_token = token;
+            let _ = self.storage.set_meta_u64("last_pg_token", token);
+        }
+    }
+
+    /// Suppresses desktop notifications for offline catch-up/backlog messages delivered on startup
+    /// or reconnect, and for already-seen redelivered tokens.
+    fn should_notify_incoming(&self, was_inserted: bool, is_outgoing: bool, msg_ts: i64) -> bool {
+        if !was_inserted || is_outgoing {
+            return false;
+        }
+        let now_ms = now_unix_millis() as i64;
+        let backlog_cleared = self.initial_backlog_done
+            || (self.connected_at_ms > 0 && now_ms >= self.connected_at_ms + 6_000);
+        if !backlog_cleared {
+            return false;
+        }
+        if self.connected_at_ms > 0 && msg_ts > 0 && msg_ts < self.connected_at_ms - 60_000 {
+            return false;
+        }
+        true
+    }
     fn push_event(&mut self, ev: CoreEvent) {
         if matches!(ev, CoreEvent::ChatsUpdated)
             && self
@@ -285,6 +312,7 @@ impl VitterEngine {
             needs_metadata_resync: storage.needs_metadata_resync(),
         };
 
+        let last_pg_token = storage.get_meta_u64("last_pg_token");
         let shared = Arc::new(Mutex::new(SharedState {
             status,
             events: VecDeque::new(),
@@ -294,6 +322,9 @@ impl VitterEngine {
             e2ee_path,
             e2ee,
             download_url: String::new(),
+            last_pg_token,
+            initial_backlog_done: false,
+            connected_at_ms: 0,
             last_sync_request_ts: 0,
             last_e2ee_sync_ts: 0,
             sync_history_in_flight: false,
@@ -643,6 +674,18 @@ pub async fn perform_sn_handshake_with_e2ee(
     e2ee_id_pub: &[u8; 32],
     e2ee_spk_pair: &[u8; 64],
 ) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
+    perform_sn_handshake_full(host, port, udid, user_key, e2ee_id_pub, e2ee_spk_pair, 0).await
+}
+
+pub async fn perform_sn_handshake_full(
+    host: &str,
+    port: u16,
+    udid: &[u8; 20],
+    user_key: &[u8; 32],
+    e2ee_id_pub: &[u8; 32],
+    e2ee_spk_pair: &[u8; 64],
+    last_pg_token: u64,
+) -> Result<(SnConnection, LoginReplyMsg), EngineError> {
     let channel = SecureChannel::new(udid, user_key);
     let mut conn = match tokio::time::timeout(
         Duration::from_secs(10),
@@ -662,8 +705,8 @@ pub async fn perform_sn_handshake_with_e2ee(
     };
 
     let sys_type = current_system_type();
-    // 1. Send CSecureLoginMsg (opcode 89)
-    let login_body = encode_secure_login(0, udid, sys_type);
+    // 1. Send CSecureLoginMsg (opcode 89) with persisted last_pg_token
+    let login_body = encode_secure_login_with_pg_token(0, udid, sys_type, last_pg_token);
     let seq1 = conn.alloc_seq();
     conn.send_packet(OP_SECURE_LOGIN, seq1, 0, &login_body).await?;
 
@@ -897,8 +940,17 @@ async fn run_engine_loop(
                             }
                         }
                     }
+                    let pg_tok = shared.lock().map(|s| s.last_pg_token).unwrap_or(0);
                     let seq = sn.alloc_seq();
-                    if let Err(e) = sn.send_packet(OP_KEEP_ALIVE, seq, 0, &encode_keep_alive()).await {
+                    if let Err(e) = sn
+                        .send_packet(
+                            OP_KEEP_ALIVE,
+                            seq,
+                            0,
+                            &encode_keep_alive_with_pg_token(pg_tok),
+                        )
+                        .await
+                    {
                         trace_log(&shared, &format!("KA_TX_ERR: {e}"));
                         conn = None;
                         reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(2));
@@ -1071,26 +1123,30 @@ async fn connect_authenticated(
     udid: &[u8; 20],
     user_key: &[u8; 32],
 ) -> Result<(SnConnection, u64), EngineError> {
-    let (id_pub, spk_pair) = if let Ok(mut s) = shared.lock() {
+    let (id_pub, spk_pair, last_pg_token) = if let Ok(mut s) = shared.lock() {
+        s.initial_backlog_done = false;
+        s.connected_at_ms = now_unix_millis() as i64;
         s.set_state("connecting", false, "");
+        let pg_tok = s.last_pg_token;
         if let Some(id_pub) = s.e2ee.account_id_pub() {
             let spk = s.e2ee.generate_prekeys(1)[0];
             let path = s.e2ee_path.clone();
             s.e2ee.save(&path);
-            (id_pub, spk)
+            (id_pub, spk, pg_tok)
         } else {
-            ([0u8; 32], [0u8; 64])
+            ([0u8; 32], [0u8; 64], pg_tok)
         }
     } else {
-        ([0u8; 32], [0u8; 64])
+        ([0u8; 32], [0u8; 64], 0)
     };
-    let (mut sn, reply) = perform_sn_handshake_with_e2ee(
+    let (mut sn, reply) = perform_sn_handshake_full(
         DEFAULT_SN_HOST,
         DEFAULT_SN_PORT,
         udid,
         user_key,
         &id_pub,
         &spk_pair,
+        last_pg_token,
     )
     .await?;
     trace_log(
@@ -1133,9 +1189,17 @@ async fn connect_authenticated(
         s.set_state("ready", true, "");
     }
 
-    // Send immediate KeepAlive probe; if server flags bit 6 (0x40) is set, send 292 ACK to unlock IM2 routing
+    // Send immediate KeepAlive probe carrying persisted last_pg_token; if server flags bit 6 (0x40) is set, send 292 ACK to unlock IM2 routing
+    let pg_tok = shared.lock().map(|s| s.last_pg_token).unwrap_or(0);
     let seq_ka = sn.alloc_seq();
-    let r_ka = sn.send_packet(OP_KEEP_ALIVE, seq_ka, 0, &encode_keep_alive()).await;
+    let r_ka = sn
+        .send_packet(
+            OP_KEEP_ALIVE,
+            seq_ka,
+            0,
+            &encode_keep_alive_with_pg_token(pg_tok),
+        )
+        .await;
     let mut r_292 = false;
     if (reply.flags & 0x40) != 0 {
         let mut ack = Vec::with_capacity(9);
@@ -2658,27 +2722,30 @@ async fn handle_incoming_packet(
                     } else {
                         crate::storage::media_preview_label(msg.media_type).to_string()
                     };
-                    let _ = s.storage.upsert_message(&MessageRecord {
-                        token: msg.message_token,
-                        seq: msg.message_seq,
-                        chat_id: chat_id.clone(),
-                        sender_id: msg.origin_phone_number,
-                        sender_name: display_name.clone(),
-                        body: msg.text,
-                        media_type: msg.media_type,
-                        download_id: msg.download_id,
-                        bucket: msg.bucket_name,
-                        timestamp: ts,
-                        is_outgoing,
-                        status: 2,
-                        thumb_path,
-                        msg_info: msg.msg_info,
-                        lat: msg.lat,
-                        lon: msg.lon,
-                        duration: msg.duration,
-                        ..Default::default()
-                    });
-                    if !is_outgoing {
+                    let was_inserted = s
+                        .storage
+                        .upsert_message(&MessageRecord {
+                            token: msg.message_token,
+                            seq: msg.message_seq,
+                            chat_id: chat_id.clone(),
+                            sender_id: msg.origin_phone_number,
+                            sender_name: display_name.clone(),
+                            body: msg.text,
+                            media_type: msg.media_type,
+                            download_id: msg.download_id,
+                            bucket: msg.bucket_name,
+                            timestamp: ts,
+                            is_outgoing,
+                            status: 2,
+                            thumb_path,
+                            msg_info: msg.msg_info,
+                            lat: msg.lat,
+                            lon: msg.lon,
+                            duration: msg.duration,
+                            ..Default::default()
+                        })
+                        .unwrap_or(false);
+                    if s.should_notify_incoming(was_inserted, is_outgoing, ts) {
                         s.push_event(CoreEvent::IncomingMessageNotification {
                             chat_id: chat_id.clone(),
                             sender_name: display_name,
@@ -2781,27 +2848,30 @@ async fn handle_incoming_packet(
                     } else {
                         sender_name.clone()
                     };
-                    let _ = s.storage.upsert_message(&MessageRecord {
-                        token: msg.message_token,
-                        seq: msg.message_seq,
-                        chat_id: chat_id.clone(),
-                        sender_id: msg.origin_phone_number,
-                        sender_name,
-                        body: msg.text,
-                        media_type: msg.media_type,
-                        download_id: msg.download_id,
-                        bucket: msg.bucket_name,
-                        timestamp: ts,
-                        is_outgoing,
-                        status: 2,
-                        thumb_path,
-                        msg_info: msg.msg_info,
-                        lat: msg.lat,
-                        lon: msg.lon,
-                        duration: msg.duration,
-                        ..Default::default()
-                    });
-                    if !is_outgoing {
+                    let was_inserted = s
+                        .storage
+                        .upsert_message(&MessageRecord {
+                            token: msg.message_token,
+                            seq: msg.message_seq,
+                            chat_id: chat_id.clone(),
+                            sender_id: msg.origin_phone_number,
+                            sender_name,
+                            body: msg.text,
+                            media_type: msg.media_type,
+                            download_id: msg.download_id,
+                            bucket: msg.bucket_name,
+                            timestamp: ts,
+                            is_outgoing,
+                            status: 2,
+                            thumb_path,
+                            msg_info: msg.msg_info,
+                            lat: msg.lat,
+                            lon: msg.lon,
+                            duration: msg.duration,
+                            ..Default::default()
+                        })
+                        .unwrap_or(false);
+                    if s.should_notify_incoming(was_inserted, is_outgoing, ts) {
                         s.push_event(CoreEvent::IncomingMessageNotification {
                             chat_id: chat_id.clone(),
                             sender_name: notif_sender,
@@ -2839,17 +2909,27 @@ async fn handle_incoming_packet(
             None
         }
 
-        // ConversationSynched (164) -> peer/other device read up to `last_message_token`
+        // ConversationSynched (166) -> ACK with OP 165 (CConversationSynchedAckMsg) & mark read
         OP_CONVERSATION_SYNCHED => {
             if let Ok(cs) = ConversationSynchedMsg::decode(body) {
                 let ack_seq = sn.alloc_seq();
-                let mut ack = crate::codec::Writer::new();
-                ack.write_raw(active_udid);
-                ack.write_string(&cs.peer_number);
-                ack.write_u64(cs.last_message_token);
-                let _ = sn
-                    .send_packet(OP_CONVERSATION_SYNCHED_ACK, ack_seq, 0, &ack.into_bytes())
-                    .await;
+                let ack = encode_conversation_synched_ack(
+                    active_udid,
+                    &cs.peer_number,
+                    cs.last_message_token,
+                    cs.flags,
+                );
+                let ack_ok = sn
+                    .send_packet(OP_CONVERSATION_SYNCHED_ACK, ack_seq, 0, &ack)
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 166: tok={} flags={} -> TX 165 ok={ack_ok}",
+                        cs.last_message_token, cs.flags
+                    ),
+                );
                 if !cs.peer_number.is_empty() {
                     if let Ok(mut s) = shared.lock() {
                         let chat_id = s.storage.resolve_peer_chat_id(&cs.peer_number, "");
@@ -3748,34 +3828,52 @@ async fn handle_incoming_packet(
             None
         }
 
-        // GroupMessageLike (337 / 0x151) -> ACK 338 & update local message reactions
+        // GroupMessageLike (337 / 0x151) -> ACK 338 with LikeToken & update local message reactions
         OP_GROUP_MESSAGE_LIKE => {
             if let Ok(like) = GroupMessageLikeMsg::decode(body) {
                 let ack_seq = sn.alloc_seq();
-                let _ = sn
+                let ack_ok = sn
                     .send_packet(
                         OP_GROUP_MESSAGE_LIKE_ACK,
                         ack_seq,
                         0,
                         &encode_group_message_like_ack(like.like_token),
                     )
-                    .await;
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 337: gid={} like_tok={} msg_tok={} action={} -> TX 338 ok={ack_ok}",
+                        like.group_id, like.like_token, like.message_token, like.action
+                    ),
+                );
                 if like.message_token > 0 {
-                    let emoji = if like.emoji.is_empty() {
-                        "❤️".to_string()
+                    let emoji = if !like.emoji.is_empty() {
+                        like.emoji.clone()
                     } else {
-                        like.emoji
+                        match like.reaction {
+                            2 => "😂".to_string(),
+                            3 => "😮".to_string(),
+                            4 => "😢".to_string(),
+                            5 => "😡".to_string(),
+                            _ => "❤️".to_string(),
+                        }
                     };
                     if let Ok(mut s) = shared.lock() {
                         let actor = s.storage.resolve_display_name(&like.sender_mid, "");
-                        if let Ok(Some(cid)) = s
-                            .storage
-                            .toggle_message_reaction(like.message_token, &emoji, &actor)
-                        {
+                        if let Ok(Some(cid)) = s.storage.set_message_reaction(
+                            like.message_token,
+                            &emoji,
+                            &actor,
+                            like.action != 0,
+                        ) {
                             s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                         }
                     }
                 }
+            } else {
+                trace_log(shared, "DECODE 337: err");
             }
             None
         }
@@ -4226,6 +4324,9 @@ async fn handle_incoming_packet(
         OP_GET_RECENT_MESSAGES_REPLY => {
             let status = body.get(20).copied().unwrap_or(0);
             trace_log(shared, &format!("DECODE 134: status={status} sn_cid={}", sn.cid));
+            if let Ok(mut s) = shared.lock() {
+                s.initial_backlog_done = true;
+            }
             let seq_g2 = sn.alloc_seq();
             let r_g2 = sn
                 .send_packet(
@@ -4293,6 +4394,9 @@ async fn handle_incoming_packet(
                 );
                 let mut gids = Vec::new();
                 if let Ok(mut s) = shared.lock() {
+                    if upd.most_recent_token > 0 {
+                        s.advance_pg_token(upd.most_recent_token);
+                    }
                     for g in &upd.groups {
                         let chat_id = format!("group:{}", g.group_id);
                         gids.push(g.group_id);
@@ -4342,30 +4446,49 @@ async fn handle_incoming_packet(
             None
         }
 
-        // GroupSynched (138) — notifies desktop of active group chat + last token
+        // GroupSynched (138) — notifies desktop of active group chat + last token -> ACK 131
         OP_GROUP_SYNCHED => {
             if let Ok(gs) = GroupSynchedMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_GROUP_SYNCHED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_group_synched_ack(
+                            active_udid,
+                            gs.group_id,
+                            gs.last_message_token,
+                            gs.flags,
+                        ),
+                    )
+                    .await
+                    .is_ok();
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 138: gid={} flags={} udid_match={}",
-                        gs.group_id,
-                        gs.flags,
-                        gs.udid == *active_udid
+                        "DECODE 138: gid={} tok={} flags={} -> TX 131 ok={ack_ok}",
+                        gs.group_id, gs.last_message_token, gs.flags
                     ),
                 );
                 if gs.group_id > 0 {
                     let chat_id = format!("group:{}", gs.group_id);
                     if let Ok(mut s) = shared.lock() {
                         let _ = s.storage.upsert_chat(&ChatRecord {
-                            id: chat_id,
+                            id: chat_id.clone(),
                             is_group: true,
                             group_id: gs.group_id,
                             name: format!("Group #{}", gs.group_id),
                             last_message_time: gs.time_sent as i64,
-                            chat_type: 2,
+                            chat_type: 1,
                             ..Default::default()
                         });
+                        if gs.last_message_token > 0 {
+                            let _ = s
+                                .storage
+                                .mark_chat_messages_seen(&chat_id, gs.last_message_token);
+                            let _ = s.storage.mark_chat_read(&chat_id);
+                        }
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                     let seq = sn.alloc_seq();
@@ -4447,7 +4570,7 @@ async fn handle_incoming_packet(
                 if let Ok(mut s) = shared.lock() {
                     let _ = s.storage.begin_transaction();
                     for c in &ab.contacts {
-                        let _ = s.storage.upsert_contact(&ContactRecord {
+                        let _ = s.storage.upsert_phonebook_contact(&ContactRecord {
                             id: if !c.phone_number.is_empty() {
                                 c.phone_number.clone()
                             } else {
@@ -4467,7 +4590,7 @@ async fn handle_incoming_packet(
             None
         }
 
-        // GetUsersDetailsV2Reply (413)
+        // GetUsersDetailsV2Reply (413) — non-authoritative profile/avatar enrichment (NEVER overwrites saved phonebook names or fabricates phantom chats)
         OP_GET_USERS_DETAILS_V2_REPLY => {
             if let Ok(rep) = GetUsersDetailsV2ReplyMsg::decode(body) {
                 if let Ok(mut s) = shared.lock() {
@@ -4487,17 +4610,11 @@ async fn handle_incoming_packet(
                         });
                         for key in [&u.mid, &u.phone_number] {
                             if !key.is_empty() && (!u.name.is_empty() || !u.download_id.is_empty()) {
-                                let _ = s.storage.upsert_chat(&ChatRecord {
-                                    id: format!("peer:{key}"),
-                                    is_group: false,
-                                    group_id: 0,
-                                    peer_number: key.clone(),
-                                    name: u.name.clone(),
-                                    avatar_download_id: u.download_id.clone(),
-                                    member_count: 2,
-                                    chat_type: 0,
-                                    ..Default::default()
-                                });
+                                let _ = s.storage.update_existing_peer_chat_metadata(
+                                    key,
+                                    &u.name,
+                                    &u.download_id,
+                                );
                             }
                         }
                     }
@@ -4664,7 +4781,622 @@ async fn handle_incoming_packet(
             None
         }
 
-        _ => None,
+        // WebNotification (259) -> ACK 260 (UDID[20] + Token)
+        OP_WEB_NOTIFICATION => {
+            if let Ok(wn) = WebNotificationMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_WEB_NOTIFICATION_ACK,
+                        ack_seq,
+                        0,
+                        &encode_web_notification_ack(active_udid, wn.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 259: tok={} type={} -> TX 260 ok={ack_ok}",
+                        wn.token, wn.notification_type
+                    ),
+                );
+            } else {
+                trace_log(shared, "DECODE 259: err");
+            }
+            None
+        }
+
+        // UpdateUnsavedContactDetails (265) -> safe non-authoritative contact/avatar update + ACK 266
+        OP_UPDATE_UNSAVED_CONTACT_DETAILS => {
+            if let Ok(uc) = UpdateUnsavedContactDetailsMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_UPDATE_UNSAVED_CONTACT_DETAILS_ACK,
+                        ack_seq,
+                        0,
+                        &encode_update_unsaved_contact_details_ack(active_udid, uc.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 265: tok={} flags={} has_av={} -> TX 266 ok={ack_ok}",
+                        uc.token,
+                        uc.flags,
+                        !uc.download_id.is_empty()
+                    ),
+                );
+                if !uc.phone_number.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: uc.phone_number.clone(),
+                            phone_number: uc.phone_number.clone(),
+                            name: uc.client_name.clone(),
+                            avatar_download_id: uc.download_id.clone(),
+                            ..Default::default()
+                        });
+                        let _ = s.storage.update_existing_peer_chat_metadata(
+                            &uc.phone_number,
+                            &uc.client_name,
+                            &uc.download_id,
+                        );
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            } else {
+                trace_log(shared, "DECODE 265: err");
+            }
+            None
+        }
+
+        // SyncPeerTrustTimestampRecv (382) -> ACK 347 (Token: u64)
+        OP_SYNC_PEER_TRUST_TIMESTAMP_RECV => {
+            if let Ok(pt) = SyncPeerTrustTimestampRecvMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_SYNC_PEER_TRUST_TIMESTAMP_ACK,
+                        ack_seq,
+                        0,
+                        &encode_sync_peer_trust_timestamp_ack(pt.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 382: entries={} tok={} -> TX 347 ok={ack_ok}",
+                        pt.entries.len(),
+                        pt.token
+                    ),
+                );
+            } else {
+                trace_log(shared, "DECODE 382: err");
+            }
+            None
+        }
+
+        // MessagesSynched (137) -> apply read/deleted markers & ACK 128
+        OP_MESSAGES_SYNCHED => {
+            if let Ok(ms) = MessagesSynchedMsg::decode(body) {
+                let mut ack_read: Vec<u64> = Vec::new();
+                let mut ack_del: Vec<u64> = Vec::new();
+                if let Ok(mut s) = shared.lock() {
+                    let mut changed_chats = HashSet::new();
+                    for (peer, tok) in &ms.read_tokens {
+                        ack_read.push(*tok);
+                        let cid = s.storage.resolve_peer_chat_id(peer, "");
+                        let _ = s.storage.mark_chat_messages_seen(&cid, *tok);
+                        let _ = s.storage.mark_chat_read(&cid);
+                        changed_chats.insert(cid);
+                    }
+                    for (gid, tok) in &ms.read_group_tokens {
+                        ack_read.push(*tok);
+                        let cid = format!("group:{gid}");
+                        let _ = s.storage.mark_chat_messages_seen(&cid, *tok);
+                        let _ = s.storage.mark_chat_read(&cid);
+                        changed_chats.insert(cid);
+                    }
+                    for (_, tok) in &ms.deleted_tokens {
+                        ack_del.push(*tok);
+                        if let Ok(Some(cid)) = s.storage.delete_message(*tok) {
+                            changed_chats.insert(cid);
+                        }
+                    }
+                    for (_, tok) in &ms.deleted_group_tokens {
+                        ack_del.push(*tok);
+                        if let Ok(Some(cid)) = s.storage.delete_message(*tok) {
+                            changed_chats.insert(cid);
+                        }
+                    }
+                    for cid in changed_chats {
+                        s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
+                    }
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_MESSAGES_SYNCHED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_messages_synched_ack(active_udid, &ack_read, &ack_del),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 137: read={} del={} -> TX 128 ok={ack_ok}",
+                        ack_read.len(),
+                        ack_del.len()
+                    ),
+                );
+            }
+            None
+        }
+
+        // UpdateSelfUserDetails (161) -> update local account display_name & ACK 162
+        OP_UPDATE_SELF_USER_DETAILS => {
+            if let Ok(upd) = UpdateSelfUserDetailsMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_UPDATE_SELF_USER_DETAILS_ACK,
+                        ack_seq,
+                        0,
+                        &encode_update_self_user_details_ack(active_udid, upd.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!("DECODE 161: tok={} -> TX 162 ok={ack_ok}", upd.token),
+                );
+                if !upd.display_name.trim().is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        s.status.display_name = upd.display_name.trim().to_string();
+                        if let Ok(Some(mut acc)) = s.storage.load_account() {
+                            acc.display_name = s.status.display_name.clone();
+                            let _ = s.storage.save_account(&acc);
+                        }
+                        let st = s.status.state.clone();
+                        let conn_ok = s.status.connected;
+                        let err = s.status.last_error.clone();
+                        s.set_state(&st, conn_ok, &err);
+                    }
+                }
+            }
+            None
+        }
+
+        // SyncActionOnPG (213) -> ACK 214
+        OP_SYNC_ACTION_ON_PG => {
+            if let Ok(act) = SyncActionOnPgMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_SYNC_ACTION_ON_PG_ACK,
+                        ack_seq,
+                        0,
+                        &encode_sync_action_on_pg_ack(active_udid, act.action_token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 213: gid={} tok={} -> TX 214 ok={ack_ok}",
+                        act.group_id, act.action_token
+                    ),
+                );
+            }
+            None
+        }
+
+        // PGMessageReceived (222) — community/channel message -> advance last_pg_token, ACK 76, save message
+        OP_PG_MESSAGE_RECEIVED => {
+            if let Ok(pg) = PgMessageReceivedMsg::decode(body) {
+                let msg = pg.base;
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_MESSAGE_RECEIVED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_message_received_ack(msg.message_token),
+                    )
+                    .await;
+                let chat_id = format!("group:{}", msg.group_id);
+                let ts = if msg.server_time > 0 {
+                    msg.server_time as i64
+                } else if msg.time_sent > 0 {
+                    msg.time_sent as i64
+                } else {
+                    now_unix_millis() as i64
+                };
+                if let Ok(mut s) = shared.lock() {
+                    if msg.message_token > 0 {
+                        s.advance_pg_token(msg.message_token);
+                    }
+                    let my_phone = s.status.phone_number.clone();
+                    let my_mid = s.status.member_id.clone();
+                    let is_outgoing = same_phone_str(&msg.origin_phone_number, &my_phone)
+                        || (!my_mid.is_empty() && msg.origin_phone_number == my_mid);
+                    let fallback_sender = if !pg.sender_name.is_empty() {
+                        pg.sender_name
+                    } else {
+                        msg.client_name.clone()
+                    };
+                    let sender_name = if is_outgoing {
+                        "You".to_string()
+                    } else {
+                        s.storage
+                            .resolve_display_name(&msg.origin_phone_number, &fallback_sender)
+                    };
+                    let mut thumb_path = String::new();
+                    if !msg.thumbnail.is_empty() {
+                        let _ = std::fs::create_dir_all(&s.media_dir);
+                        let tp = s.media_dir.join(format!("thumb_{}.jpg", msg.message_token));
+                        if std::fs::write(&tp, &msg.thumbnail).is_ok() {
+                            thumb_path = tp.to_string_lossy().into_owned();
+                        }
+                    }
+                    let group_title = msg.group_name.clone();
+                    let _ = s.storage.upsert_chat(&ChatRecord {
+                        id: chat_id.clone(),
+                        is_group: true,
+                        group_id: msg.group_id,
+                        name: if !group_title.is_empty() {
+                            group_title.clone()
+                        } else {
+                            format!("Community #{}", msg.group_id)
+                        },
+                        last_message_time: ts,
+                        chat_type: 2,
+                        ..Default::default()
+                    });
+                    let preview = if !msg.text.is_empty() {
+                        msg.text.clone()
+                    } else {
+                        crate::storage::media_preview_label(msg.media_type).to_string()
+                    };
+                    let was_inserted = s
+                        .storage
+                        .upsert_message(&MessageRecord {
+                            token: msg.message_token,
+                            seq: msg.message_seq,
+                            chat_id: chat_id.clone(),
+                            sender_id: msg.origin_phone_number,
+                            sender_name: sender_name.clone(),
+                            body: msg.text,
+                            media_type: msg.media_type,
+                            download_id: msg.download_id,
+                            bucket: msg.bucket_name,
+                            timestamp: ts,
+                            is_outgoing,
+                            status: 2,
+                            thumb_path,
+                            msg_info: msg.msg_info,
+                            lat: msg.lat,
+                            lon: msg.lon,
+                            duration: msg.duration,
+                            ..Default::default()
+                        })
+                        .unwrap_or(false);
+                    if s.should_notify_incoming(was_inserted, is_outgoing, ts) {
+                        let notif_sender = if !group_title.is_empty() {
+                            format!("{group_title} · {sender_name}")
+                        } else {
+                            sender_name
+                        };
+                        s.push_event(CoreEvent::IncomingMessageNotification {
+                            chat_id: chat_id.clone(),
+                            sender_name: notif_sender,
+                            preview,
+                        });
+                    }
+                    s.push_event(CoreEvent::MessagesUpdated { chat_id });
+                    s.push_event(CoreEvent::ChatsUpdated);
+                }
+            }
+            None
+        }
+
+        // PGChangeReceived (223) — community/channel metadata change -> advance last_pg_token & ACK 115
+        OP_PG_CHANGE_RECEIVED => {
+            if let Ok(ch) = PgChangeReceivedMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let _ = sn
+                    .send_packet(
+                        OP_GROUP_CHANGED_ACK,
+                        ack_seq,
+                        0,
+                        &encode_group_changed_ack(ch.group_id, ch.token, 0),
+                    )
+                    .await;
+                if let Ok(mut s) = shared.lock() {
+                    if ch.token > 0 {
+                        s.advance_pg_token(ch.token);
+                    }
+                    if ch.group_id > 0 && (!ch.group_name.is_empty() || !ch.icon_download_id.is_empty()) {
+                        let _ = s.storage.upsert_chat(&ChatRecord {
+                            id: format!("group:{}", ch.group_id),
+                            is_group: true,
+                            group_id: ch.group_id,
+                            name: ch.group_name,
+                            avatar_download_id: ch.icon_download_id,
+                            chat_type: 2,
+                            ..Default::default()
+                        });
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
+        // SecondaryContactShared (342) -> safe contact merge
+        OP_SECONDARY_CONTACT_SHARED => {
+            if let Ok(sc) = SecondaryContactSharedMsg::decode(body) {
+                if !sc.phone_number.is_empty() || !sc.mid.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.upsert_contact(&ContactRecord {
+                            id: if !sc.phone_number.is_empty() {
+                                sc.phone_number.clone()
+                            } else {
+                                sc.mid.clone()
+                            },
+                            phone_number: sc.phone_number,
+                            member_id: sc.mid,
+                            name: sc.name,
+                            avatar_download_id: sc.download_id,
+                            ..Default::default()
+                        });
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
+        // SendBannerToClient (369) -> ACK 370 (MessageToken + Status=0)
+        OP_SEND_BANNER_TO_CLIENT => {
+            if let Ok(b) = SendBannerToClientMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_SEND_BANNER_TO_CLIENT_ACK,
+                        ack_seq,
+                        0,
+                        &encode_send_banner_to_client_ack(b.message_token, 0),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!("DECODE 369: tok={} -> TX 370 ok={ack_ok}", b.message_token),
+                );
+            }
+            None
+        }
+
+        // AddressBookDeltaUpdateV2 (423) -> authoritative phonebook delta + ACK 281
+        OP_ADDRESS_BOOK_DELTA_UPDATE_V2 => {
+            if let Ok(ab) = AddressBookDeltaUpdateV2Msg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_ADDRESS_BOOK_DELTA_UPDATE_ACK,
+                        ack_seq,
+                        0,
+                        &encode_address_book_delta_update_ack(
+                            active_udid,
+                            ab.message_token,
+                            1,
+                            ab.revision,
+                        ),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 423: rev={} contacts={} tok={} -> TX 281 ok={ack_ok}",
+                        ab.revision,
+                        ab.contacts.len(),
+                        ab.message_token
+                    ),
+                );
+                if !ab.contacts.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.begin_transaction();
+                        for c in &ab.contacts {
+                            if c.deleted {
+                                let key = if !c.phone_number.is_empty() {
+                                    &c.phone_number
+                                } else {
+                                    &c.mid
+                                };
+                                let _ = s.storage.delete_contact_by_phone_or_mid(key);
+                            } else {
+                                let _ = s.storage.upsert_phonebook_contact(&ContactRecord {
+                                    id: if !c.phone_number.is_empty() {
+                                        c.phone_number.clone()
+                                    } else {
+                                        c.mid.clone()
+                                    },
+                                    phone_number: c.phone_number.clone(),
+                                    member_id: c.mid.clone(),
+                                    name: c.client_name.clone(),
+                                    avatar_download_id: c.download_id.clone(),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        let _ = s.storage.commit_transaction();
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
+        // SecretChatReceivedEvent (480) -> ACK 481
+        OP_SECRET_CHAT_RECEIVED_EVENT => {
+            if let Ok(ev) = SecretChatReceivedEventMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_SECRET_CHAT_RECEIVED_EVENT_ACK,
+                        ack_seq,
+                        0,
+                        &encode_secret_chat_received_event_ack(ev.token, ev.flags),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 480: gid={} tok={} ev={} -> TX 481 ok={ack_ok}",
+                        ev.group_id, ev.token, ev.event_type
+                    ),
+                );
+            }
+            None
+        }
+
+        // RecvInternalMsg (711) -> ACK 712
+        OP_RECV_INTERNAL_MSG => {
+            if let Ok(im) = RecvInternalMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_RECV_INTERNAL_MSG_ACK,
+                        ack_seq,
+                        0,
+                        &encode_recv_internal_msg_ack(im.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 711: tok={} src_cid={} -> TX 712 ok={ack_ok}",
+                        im.token, im.src_cid
+                    ),
+                );
+            }
+            None
+        }
+
+        // SecureSecondaryRegistrationFailure (722)
+        OP_SECURE_SECONDARY_REGISTRATION_FAILURE => {
+            trace_log(shared, &format!("DECODE 722: len={}", body.len()));
+            if let Ok(mut s) = shared.lock() {
+                if !s.status.activated {
+                    s.set_state(
+                        "error",
+                        false,
+                        "Secondary device registration rejected by primary phone",
+                    );
+                }
+            }
+            None
+        }
+
+        // GetBlockListReply (827) -> sync blocked contacts
+        OP_GET_BLOCK_LIST_REPLY => {
+            if let Ok(bl) = GetBlockListReplyMsg::decode(body) {
+                if bl.status == 0 && !bl.blocked_numbers.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        for num in &bl.blocked_numbers {
+                            let _ = s.storage.set_contact_blocked(num, true);
+                        }
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
+        // ConvertEMIDsReply (833) -> link EMIDs/MIDs onto existing contacts
+        OP_CONVERT_EMIDS_REPLY => {
+            if let Ok(rep) = ConvertEmidsReplyMsg::decode(body) {
+                if rep.status == 0 && !rep.mappings.is_empty() {
+                    if let Ok(mut s) = shared.lock() {
+                        let _ = s.storage.begin_transaction();
+                        for (a, b) in &rep.mappings {
+                            let _ = s.storage.upsert_contact(&ContactRecord {
+                                id: a.clone(),
+                                member_id: b.clone(),
+                                ..Default::default()
+                            });
+                        }
+                        let _ = s.storage.commit_transaction();
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            }
+            None
+        }
+
+        // SendAgainMessages (847) -> ACK 848
+        OP_SEND_AGAIN_MESSAGES => {
+            if let Ok(sa) = SendAgainMessagesMsg::decode(body) {
+                let ack_seq = sn.alloc_seq();
+                let ack_ok = sn
+                    .send_packet(
+                        OP_SEND_AGAIN_MESSAGES_ACK,
+                        ack_seq,
+                        0,
+                        &encode_send_again_messages_ack(sa.token),
+                    )
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!("DECODE 847: tok={} -> TX 848 ok={ack_ok}", sa.token),
+                );
+            }
+            None
+        }
+
+        // UnregisteredNumber (59)
+        OP_UNREGISTERED_NUMBER => {
+            if let Ok(unreg) = UnregisteredNumberMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!("DECODE 59: has_phone={}", !unreg.phone_number.is_empty()),
+                );
+            }
+            None
+        }
+
+        // DisconnectNotification (5) & SecondaryUnregisteredNotify (191)
+        OP_DISCONNECT_NOTIFICATION | OP_SECONDARY_UNREGISTERED_NOTIFY => {
+            trace_log(
+                shared,
+                &format!(
+                    "DECODE {}: {} len={}",
+                    hdr.opcode,
+                    non_call_opcode_name(hdr.opcode).unwrap_or("Disconnect"),
+                    body.len()
+                ),
+            );
+            None
+        }
+
+        op => {
+            if let Some(name) = non_call_opcode_name(op) {
+                // Known non-call reply/control opcode registered in Viber.exe 29.9.2
+                trace_log(shared, &format!("HANDLED {op} ({name}) len={}", body.len()));
+            }
+            None
+        }
     }
 }
 
@@ -4750,32 +5482,35 @@ async fn save_decrypted_peer_306(
         } else {
             crate::storage::media_preview_label(msg.media_type).to_string()
         };
-        let _ = s.storage.upsert_message(&MessageRecord {
-            token: msg.message_token,
-            seq: msg.message_seq,
-            chat_id: chat_id.clone(),
-            sender_id: if is_outgoing {
-                my_phone
-            } else {
-                msg.origin_phone_number.clone()
-            },
-            sender_name: sender_name.clone(),
-            body: inner.text,
-            media_type: msg.media_type,
-            download_id: msg.download_id.clone(),
-            bucket: msg.bucket_name.clone(),
-            timestamp: ts,
-            is_outgoing,
-            status: 2,
-            thumb_path,
-            enc_params_hex: enc_params_hex.clone(),
-            msg_info: inner.msg_info,
-            lat: inner.lat,
-            lon: inner.lon,
-            duration: inner.duration,
-            ..Default::default()
-        });
-        if !is_outgoing {
+        let was_inserted = s
+            .storage
+            .upsert_message(&MessageRecord {
+                token: msg.message_token,
+                seq: msg.message_seq,
+                chat_id: chat_id.clone(),
+                sender_id: if is_outgoing {
+                    my_phone
+                } else {
+                    msg.origin_phone_number.clone()
+                },
+                sender_name: sender_name.clone(),
+                body: inner.text,
+                media_type: msg.media_type,
+                download_id: msg.download_id.clone(),
+                bucket: msg.bucket_name.clone(),
+                timestamp: ts,
+                is_outgoing,
+                status: 2,
+                thumb_path,
+                enc_params_hex: enc_params_hex.clone(),
+                msg_info: inner.msg_info,
+                lat: inner.lat,
+                lon: inner.lon,
+                duration: inner.duration,
+                ..Default::default()
+            })
+            .unwrap_or(false);
+        if s.should_notify_incoming(was_inserted, is_outgoing, ts) {
             s.push_event(CoreEvent::IncomingMessageNotification {
                 chat_id: chat_id.clone(),
                 sender_name,
@@ -4857,28 +5592,31 @@ async fn save_decrypted_group_312(
         } else {
             crate::storage::media_preview_label(msg.media_type).to_string()
         };
-        let _ = s.storage.upsert_message(&MessageRecord {
-            token: msg.message_token,
-            seq: msg.message_seq,
-            chat_id: chat_id.clone(),
-            sender_id: msg.sender_mid.clone(),
-            sender_name: sender_name.clone(),
-            body: inner.text,
-            media_type: msg.media_type,
-            download_id: msg.download_id.clone(),
-            bucket: msg.bucket_name.clone(),
-            timestamp: ts,
-            is_outgoing,
-            status: 2,
-            thumb_path,
-            enc_params_hex: enc_params_hex.clone(),
-            msg_info: inner.msg_info,
-            lat: inner.lat,
-            lon: inner.lon,
-            duration: inner.duration,
-            ..Default::default()
-        });
-        if !is_outgoing {
+        let was_inserted = s
+            .storage
+            .upsert_message(&MessageRecord {
+                token: msg.message_token,
+                seq: msg.message_seq,
+                chat_id: chat_id.clone(),
+                sender_id: msg.sender_mid.clone(),
+                sender_name: sender_name.clone(),
+                body: inner.text,
+                media_type: msg.media_type,
+                download_id: msg.download_id.clone(),
+                bucket: msg.bucket_name.clone(),
+                timestamp: ts,
+                is_outgoing,
+                status: 2,
+                thumb_path,
+                enc_params_hex: enc_params_hex.clone(),
+                msg_info: inner.msg_info,
+                lat: inner.lat,
+                lon: inner.lon,
+                duration: inner.duration,
+                ..Default::default()
+            })
+            .unwrap_or(false);
+        if s.should_notify_incoming(was_inserted, is_outgoing, ts) {
             s.push_event(CoreEvent::IncomingMessageNotification {
                 chat_id: chat_id.clone(),
                 sender_name,
@@ -5100,5 +5838,61 @@ mod preview_tests {
         assert!(same_phone_str("+375291112233", "375291112233"));
         assert!(!same_phone_str("+375291112233", "+375291112234"));
         assert!(!same_phone_str("", ""));
+    }
+
+    #[test]
+    fn startup_backlog_notifications_are_suppressed() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_engine_notif_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = Storage::open(&dir.join("test.db")).unwrap();
+        let now_ms = now_unix_millis() as i64;
+        let mut s = SharedState {
+            status: EngineStatus {
+                state: "ready".into(),
+                connected: true,
+                activated: true,
+                phone_number: String::new(),
+                member_id: String::new(),
+                display_name: String::new(),
+                qr_uri: String::new(),
+                last_error: String::new(),
+                needs_metadata_resync: false,
+            },
+            events: VecDeque::new(),
+            storage,
+            db_path: dir.join("test.db"),
+            media_dir: dir.join("media"),
+            e2ee_path: dir.join("e2ee.json"),
+            e2ee: E2eeState::default(),
+            download_url: String::new(),
+            last_pg_token: 0,
+            initial_backlog_done: false,
+            connected_at_ms: now_ms,
+            last_sync_request_ts: 0,
+            last_e2ee_sync_ts: 0,
+            sync_history_in_flight: false,
+            in_flight_downloads: HashSet::new(),
+            pending_306: Vec::new(),
+            failed_306_counts: HashMap::new(),
+            pending_312: Vec::new(),
+        };
+
+        // During initial backlog (before OP 134): suppressed even for a brand-new message
+        assert!(!s.should_notify_incoming(true, false, now_ms));
+        // After OP 134:
+        s.initial_backlog_done = true;
+        // Brand-new recent incoming message -> notify!
+        assert!(s.should_notify_incoming(true, false, now_ms));
+        // Old offline message (>60s older than connect time) -> suppressed!
+        assert!(!s.should_notify_incoming(true, false, now_ms - 120_000));
+        // Redelivered duplicate token (was_inserted=false) -> suppressed!
+        assert!(!s.should_notify_incoming(false, false, now_ms));
+        // Outgoing echo -> suppressed!
+        assert!(!s.should_notify_incoming(true, true, now_ms));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

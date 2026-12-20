@@ -7,12 +7,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::codec::{CodecError, Reader, Writer};
 use crate::web_api::{current_os_name, current_os_version, PROTOCOL_VERSION, VIBER_DESKTOP_VERSION};
 
-// ---- Opcodes ----
+// ---- Opcodes (all non-call Viber SN protocol opcodes from Viber.exe 29.9.2) ----
 pub const OP_LOGIN_REPLY: u16 = 2;
+pub const OP_DISCONNECT_NOTIFICATION: u16 = 5;
 pub const OP_KEEP_ALIVE: u16 = 6;
 pub const OP_KEEP_ALIVE_REPLY: u16 = 7;
+pub const OP_ON_CLICK: u16 = 8;
+pub const OP_SERVER_EVENT: u16 = 10;
+pub const OP_ON_CLICK_REPLY: u16 = 19;
+pub const OP_IS_REGISTERED_REPLY: u16 = 28;
 pub const OP_USER_IS_TYPING: u16 = 42;
 pub const OP_SEND_USER_IS_TYPING: u16 = 43;
+pub const OP_SEND_STATISTICS: u16 = 51;
+pub const OP_CHANGE_SETTINGS: u16 = 52;
+pub const OP_REGISTERED_NUMBERS: u16 = 57;
+pub const OP_REGISTERED_NUMBERS_ACK: u16 = 58;
+pub const OP_UNREGISTERED_NUMBER: u16 = 59;
+pub const OP_PUSH_ACK: u16 = 64;
+pub const OP_IS_REGISTERED_NUMBER: u16 = 67;
+pub const OP_IS_REGISTERED_NUMBER_REPLY: u16 = 68;
 pub const OP_SEND_MESSAGE: u16 = 73;
 pub const OP_SEND_MESSAGE_REPLY: u16 = 74;
 pub const OP_MESSAGE_RECEIVED: u16 = 75;
@@ -31,65 +44,213 @@ pub const OP_SEND_GROUP_USER_IS_TYPING: u16 = 102;
 pub const OP_GROUP_USER_IS_TYPING: u16 = 103;
 pub const OP_GET_GROUP_INFO: u16 = 104;
 pub const OP_GET_GROUP_INFO_REPLY: u16 = 105;
+pub const OP_GROUP_ADD_MEMBER: u16 = 106;
+pub const OP_GROUP_ADD_MEMBER_REPLY: u16 = 107;
 pub const OP_GROUP_LEAVE: u16 = 108;
+pub const OP_GROUP_LEAVE_REPLY: u16 = 109;
+pub const OP_SERVER_CONFIG_UPDATE: u16 = 113;
 pub const OP_GROUP_CHANGED: u16 = 114;
 pub const OP_GROUP_CHANGED_ACK: u16 = 115;
+pub const OP_UPDATE_USER_PHOTO: u16 = 117;
+pub const OP_UPDATE_USER_PHOTO_REPLY: u16 = 118;
+pub const OP_SESSION_SYNC_NOTIFY: u16 = 120;
+pub const OP_MESSAGES_SYNCHED_ACK: u16 = 128;
 pub const OP_SYNC_GROUP: u16 = 129;
-pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
-pub const OP_GROUP_SYNCHED: u16 = 138;
+pub const OP_SYNC_GROUP_REPLY: u16 = 130;
 pub const OP_GROUP_SYNCHED_ACK: u16 = 131;
+pub const OP_GET_RECENT_MESSAGES_REPLY: u16 = 134;
+pub const OP_CHANGE_GROUP_SETTINGS: u16 = 135;
+pub const OP_CHANGE_GROUP_SETTINGS_REPLY: u16 = 136;
+pub const OP_MESSAGES_SYNCHED: u16 = 137;
+pub const OP_GROUP_SYNCHED: u16 = 138;
+pub const OP_SYNC_MESSAGES_REPLY: u16 = 144;
+pub const OP_CHANGE_CONVERSATION_SETTINGS: u16 = 153;
+pub const OP_CHANGE_CONVERSATION_SETTINGS_REPLY: u16 = 154;
 pub const OP_GET_LAST_ONLINE: u16 = 158;
 pub const OP_GET_LAST_ONLINE_REPLY: u16 = 159;
+pub const OP_UPDATE_SELF_USER_DETAILS: u16 = 161;
+pub const OP_UPDATE_SELF_USER_DETAILS_ACK: u16 = 162;
 pub const OP_SYNC_CONVERSATION: u16 = 163;
+pub const OP_SYNC_CONVERSATION_REPLY: u16 = 164;
+pub const OP_CONVERSATION_SYNCHED_ACK: u16 = 165;
 pub const OP_CONVERSATION_SYNCHED: u16 = 166;
-pub const OP_CONVERSATION_SYNCHED_ACK: u16 = 167;
+pub const OP_SECONDARY_REGISTERED_NOTIFY: u16 = 170;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_ACK: u16 = 171;
+pub const OP_BILLING_TOKEN: u16 = 175;
+pub const OP_BILLING_TOKEN_REPLY: u16 = 176;
+pub const OP_CHANGE_LAST_ONLINE_SETTINGS: u16 = 179;
+pub const OP_CHANGE_LAST_ONLINE_SETTINGS_REPLY: u16 = 180;
 pub const OP_RECOVER_GROUPS: u16 = 184;
 pub const OP_RECOVER_GROUPS_REPLY: u16 = 185;
+pub const OP_CHANGE_READ_NOTIFICATIONS_SETTINGS_REPLY: u16 = 190;
+pub const OP_SECONDARY_UNREGISTERED_NOTIFY: u16 = 191;
+pub const OP_BLOCK_GROUP_INVITE_REPLY: u16 = 195;
 pub const OP_GROUP_ADD_MEMBERS: u16 = 204;
+pub const OP_GROUP_ADD_MEMBERS_REPLY: u16 = 205;
+pub const OP_VALIDATE_GROUP_URI: u16 = 206;
+pub const OP_VALIDATE_GROUP_URI_REPLY: u16 = 207;
+pub const OP_GROUP_ADD_WATCHERS: u16 = 208;
+pub const OP_GROUP_ADD_WATCHERS_REPLY: u16 = 209;
+pub const OP_SEND_ACTION_ON_PG: u16 = 211;
+pub const OP_SEND_ACTION_ON_PG_REPLY: u16 = 212;
+pub const OP_SYNC_ACTION_ON_PG: u16 = 213;
+pub const OP_SYNC_ACTION_ON_PG_ACK: u16 = 214;
+pub const OP_AUTHENTICATE_APP: u16 = 215;
+pub const OP_AUTHENTICATE_APP_REPLY: u16 = 216;
 pub const OP_UPDATE_PUBLIC_GROUPS: u16 = 217;
 pub const OP_UPDATE_BLOCK_LIST: u16 = 218;
+pub const OP_UPDATE_BLOCK_LIST_REPLY: u16 = 219;
 pub const OP_CHANGE_GROUP_ATTRIBUTES: u16 = 220;
+pub const OP_CHANGE_GROUP_ATTRIBUTES_REPLY: u16 = 221;
+pub const OP_PG_MESSAGE_RECEIVED: u16 = 222;
+pub const OP_PG_CHANGE_RECEIVED: u16 = 223;
 pub const OP_GET_PUBLIC_GROUP_INFO: u16 = 226;
 pub const OP_GET_PUBLIC_GROUP_INFO_REPLY: u16 = 227;
+pub const OP_SEND_PUBLIC_GROUP_INVITE_REPLY: u16 = 242;
+pub const OP_GET_USER_ACTIVITY_REPLY: u16 = 253;
+pub const OP_SEND_MESSAGE_REPLY_ACK: u16 = 254;
+pub const OP_CHANGE_USER_ACTIVITY_SETTINGS_REPLY: u16 = 256;
+pub const OP_GET_USER_APPS_REPLY: u16 = 258;
+pub const OP_WEB_NOTIFICATION: u16 = 259;
+pub const OP_WEB_NOTIFICATION_ACK: u16 = 260;
+pub const OP_UPDATE_UNSAVED_CONTACT_DETAILS: u16 = 265;
+pub const OP_UPDATE_UNSAVED_CONTACT_DETAILS_ACK: u16 = 266;
+pub const OP_DELETE_GLOBAL_MESSAGE_REPLY: u16 = 269;
+pub const OP_GROUP_REMOVE_MEMBERS_REPLY: u16 = 271;
+pub const OP_SHARE_DELTA_ADDRESS_BOOK_REPLY: u16 = 279;
+pub const OP_ADDRESS_BOOK_DELTA_NOTIFY: u16 = 280;
+pub const OP_ADDRESS_BOOK_DELTA_UPDATE_ACK: u16 = 281;
+pub const OP_SECURE_SECONDARY_REQUEST: u16 = 283;
+pub const OP_SECURE_SECONDARY_STATUS: u16 = 286;
+pub const OP_SECURE_SECONDARY_REPLY: u16 = 287;
+pub const OP_SECURE_PRIMARY_NOTIFY: u16 = 290;
 pub const OP_SECURE_SECRET_SYNC_IND: u16 = 291;
 pub const OP_SECURE_SECRET_SYNC_ACK: u16 = 292;
 pub const OP_GROUP_REMOVE_MEMBERS: u16 = 295;
 pub const OP_SECURE_ACTIVATION_CODE_RECEIVE: u16 = 296;
 pub const OP_SECURE_ACTIVATION_CODE_ACK: u16 = 297;
+pub const OP_SECURE_SECONDARY_UPGRADE_REPLY: u16 = 299;
 pub const OP_SHARE_PREKEYS: u16 = 301;
 pub const OP_END2END_RECV_START_SESSION: u16 = 305;
 pub const OP_END2END_RECV_SECURE_MSG: u16 = 306;
 pub const OP_END2END_RECV_SECURE_GROUP_MSG: u16 = 312;
 pub const OP_SHARE_PREKEYS_REQUEST: u16 = 319;
+pub const OP_END2END_KEY_SYNC_1: u16 = 321;
+pub const OP_END2END_KEY_SYNC_2: u16 = 323;
 pub const OP_END2END_RECV_START_SESSION_ACK: u16 = 324;
+pub const OP_END2END_UNSECURE_GROUP_REPLY: u16 = 327;
+pub const OP_END2END_SECURE_PLAIN_GROUP_REPLY: u16 = 329;
+pub const OP_LIKE_GROUP_MESSAGE: u16 = 335;
 pub const OP_GROUP_MESSAGE_LIKE: u16 = 337;
 pub const OP_GROUP_MESSAGE_LIKE_ACK: u16 = 338;
+pub const OP_SECONDARY_DEVICE_NOTIFY: u16 = 341;
+pub const OP_SECONDARY_CONTACT_SHARED: u16 = 342;
+pub const OP_END2END_SESSION_NOTIFY: u16 = 345;
+pub const OP_SYNC_PEER_TRUST_TIMESTAMP_ACK: u16 = 347;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC: u16 = 350;
 pub const OP_END2END_INITIATE_SECONDARY_SYNC_REPLY: u16 = 351;
+pub const OP_END2END_SECONDARY_SYNC_STATUS: u16 = 353;
+pub const OP_END2END_TRUST_NOTIFY: u16 = 357;
 pub const OP_DELETE_MESSAGE: u16 = 360;
 pub const OP_DELETE_MESSAGE_REPLY: u16 = 361;
 pub const OP_DELETED_MESSAGE: u16 = 362;
 pub const OP_DELETED_MESSAGE_ACK: u16 = 363;
+pub const OP_SEND_BANNER_TO_CLIENT: u16 = 369;
+pub const OP_SEND_BANNER_TO_CLIENT_ACK: u16 = 370;
+pub const OP_GET_PERSONAL_PROFILE_REPLY: u16 = 372;
+pub const OP_QUERY_DEST_OPERATION_SUPPORT_REPLY: u16 = 374;
+pub const OP_SYNC_PEER_TRUST_TIMESTAMP_RECV: u16 = 382;
+pub const OP_GET_SECONDARY_DEVICE_DETAILS_REPLY: u16 = 384;
+pub const OP_GET_APP_DETAILS_REPLY: u16 = 399;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
 pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
 pub const OP_GET_USERS_DETAILS_V2_REPLY: u16 = 413;
+pub const OP_ADDRESS_BOOK_DELTA_UPDATE_V2: u16 = 423;
+pub const OP_GET_PUBLIC_ACCOUNT_INFO_ALT_REPLY: u16 = 425;
+pub const OP_GET_PUBLIC_ACCOUNT_INFO: u16 = 428;
+pub const OP_GET_PUBLIC_ACCOUNT_INFO_REPLY: u16 = 429;
+pub const OP_PUBLIC_ACCOUNT_SUBSCRIBER_UPDATE_REPLY: u16 = 431;
+pub const OP_REFRESH_PUBLIC_ACCOUNT_TOKEN_REPLY: u16 = 433;
+pub const OP_SEND_CONVERSATION_STATUS_REPLY: u16 = 435;
+pub const OP_RECOVER_CHATS_EXT_REPLY: u16 = 448;
 pub const OP_RECOVER_GROUP_CHATS: u16 = 449;
 pub const OP_RECOVER_GROUP_CHATS_REPLY: u16 = 450;
 pub const OP_RECOVER_PUBLIC_ACCOUNTS: u16 = 451;
 pub const OP_RECOVER_PUBLIC_ACCOUNTS_REPLY: u16 = 452;
+pub const OP_VALIDATE_PUBLIC_ACCOUNT_FIELDS_REPLY: u16 = 459;
+pub const OP_PUBLIC_ACCOUNT_NOTIFY: u16 = 461;
+pub const OP_LATE_ERROR_ON_RECEIVED_MESSAGE_REPLY: u16 = 472;
+pub const OP_SECRET_CHAT_SEND_EVENT_REPLY: u16 = 479;
+pub const OP_SECRET_CHAT_RECEIVED_EVENT: u16 = 480;
+pub const OP_SECRET_CHAT_RECEIVED_EVENT_ACK: u16 = 481;
 pub const OP_SYNC_DATA_TO_MY_DEVICES: u16 = 483;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_1: u16 = 484;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_2: u16 = 485;
 pub const OP_SYNC_DATA_TO_MY_DEVICES_REPLY_3: u16 = 486;
+pub const OP_CREATE_GROUP_INVITE_REPLY: u16 = 488;
+pub const OP_ACCEPT_GROUP_INVITE_REPLY: u16 = 490;
+pub const OP_REVOKE_GROUP_INVITE_REPLY: u16 = 494;
+pub const OP_GROUP_INVITE_NOTIFY_1: u16 = 496;
+pub const OP_GROUP_INVITE_NOTIFY_2: u16 = 498;
+pub const OP_REGISTER_VIBER_ID_REPLY: u16 = 502;
+pub const OP_GET_VIBER_ID_REPLY: u16 = 504;
+pub const OP_CHECK_EMAIL_STATUS_REPLY: u16 = 506;
+pub const OP_CHANGE_VIBER_ID_EMAIL_REPLY: u16 = 512;
+pub const OP_VIBER_ID_CHANGED: u16 = 513;
 pub const OP_SEND_ACTION_TO_BOT: u16 = 515;
+pub const OP_SEND_ACTION_TO_BOT_REPLY: u16 = 516;
+pub const OP_CREATE_GROUP2_INVITE_REPLY: u16 = 520;
+pub const OP_REVOKE_GROUP2_INVITE_REPLY: u16 = 522;
+pub const OP_CHECK_GROUP2_INVITE_REPLY: u16 = 524;
+pub const OP_GET_GROUP2_ACCESS_TOKEN_REPLY: u16 = 526;
 pub const OP_GET_DOWNLOAD_DETAILS: u16 = 528;
 pub const OP_GET_DOWNLOAD_DETAILS_REPLY: u16 = 529;
+pub const OP_UPDATE_COMMUNITY_SETTINGS_REPLY: u16 = 531;
+pub const OP_GDPR_COMMAND_REPLY: u16 = 533;
+pub const OP_UPDATE_COMMUNITY_PRIVILEGES_REPLY: u16 = 535;
+pub const OP_GET_ENCRYPTED_MIDS_REPLY: u16 = 537;
+pub const OP_GET_USER_DOB_REPLY: u16 = 541;
+pub const OP_GET_AD_INFO_REPLY: u16 = 543;
+pub const OP_BILLING_TOKEN_BY_MID_REPLY: u16 = 545;
+pub const OP_GROUP_BAN_USER_REPLY: u16 = 547;
+pub const OP_SEND_INTERNAL_MSG_REPLY: u16 = 710;
+pub const OP_RECV_INTERNAL_MSG: u16 = 711;
+pub const OP_RECV_INTERNAL_MSG_ACK: u16 = 712;
+pub const OP_UPDATE_MY_COMMUNITY_SETTINGS_REPLY: u16 = 715;
+pub const OP_CHECK_ALLOWS_M2M_CHAT_REPLY: u16 = 717;
+pub const OP_GET_COMMON_COMMUNITIES_REPLY: u16 = 719;
+pub const OP_GET_MY_COMMUNITY_SETTINGS_REPLY: u16 = 721;
+pub const OP_SECURE_SECONDARY_REGISTRATION_FAILURE: u16 = 722;
+pub const OP_MESSAGE_RECEIVED_REPLYABLE_ACK_REPLY: u16 = 725;
+pub const OP_GET_INVITE_LINKS_REPLY: u16 = 727;
 pub const OP_GET_PERSONAL_DETAILS: u16 = 728;
 pub const OP_GET_PERSONAL_DETAILS_REPLY: u16 = 729;
 pub const OP_UPDATE_MUTE_GROUPS: u16 = 734;
+pub const OP_UPDATE_MUTE_GROUPS_REPLY: u16 = 735;
+pub const OP_GET_SETTINGS_REPLY: u16 = 737;
+pub const OP_GET_MORE_USERS_INFO_REPLY: u16 = 739;
+pub const OP_SEND_STATS_ACTION_REPLY: u16 = 743;
+pub const OP_GET_SCHEDULED_MESSAGES_REPLY: u16 = 816;
+pub const OP_SCHEDULED_MESSAGES_UPDATED: u16 = 817;
+pub const OP_RESET_PIN_CODE_REPLY: u16 = 819;
+pub const OP_CHANGE_G2_TYPE_REPLY: u16 = 825;
+pub const OP_GET_BLOCK_LIST: u16 = 826;
+pub const OP_GET_BLOCK_LIST_REPLY: u16 = 827;
+pub const OP_CHANGE_G2_SETTINGS_REPLY: u16 = 831;
+pub const OP_CONVERT_EMIDS: u16 = 832;
+pub const OP_CONVERT_EMIDS_REPLY: u16 = 833;
 pub const OP_CLIENT_TOKEN_REQUEST: u16 = 834;
 pub const OP_CLIENT_TOKEN_REPLY: u16 = 835;
+pub const OP_GET_G2_SERVICE_AUTH_TOKEN_REPLY: u16 = 837;
+pub const OP_CHANGE_G2_MESSAGE_SETTINGS_REPLY: u16 = 839;
+pub const OP_CHANGE_USER_PG_SETTINGS_REPLY: u16 = 842;
+pub const OP_GET_USER_PG_SETTINGS_REPLY: u16 = 844;
+pub const OP_REQUEST_SEND_AGAIN_REPLY: u16 = 846;
+pub const OP_SEND_AGAIN_MESSAGES: u16 = 847;
+pub const OP_SEND_AGAIN_MESSAGES_ACK: u16 = 848;
+pub const OP_REPORT_RAKUTEN_CONNECT_REPLY: u16 = 852;
+pub const OP_NTC_UPDATE_REPLY: u16 = 853;
+pub const OP_UPDATE_VIBER_PLUS_SETTINGS_REPLY: u16 = 857;
 
 /// Desktop platform constants verified in `sub_14022E190` & `sub_141146DC0`.
 pub const SYSTEM_TYPE_WINDOWS_DESKTOP: u16 = 4;
@@ -145,12 +306,18 @@ pub fn normalize_viber_ts_ms(raw: u64) -> u64 {
 
 /// `CKeepAliveMsg` (opcode 6, 45 bytes, `sub_14115E7B0` -> `sub_1411655B0` + `sub_141168850`).
 pub fn encode_keep_alive() -> Vec<u8> {
+    encode_keep_alive_with_pg_token(0)
+}
+
+/// `CKeepAliveMsg` (opcode 6, 45 bytes) carrying the persisted Public Group high-water mark
+/// (`sub_14132E9D0`) at offset 10 so the server stops re-pushing `OP 217` (`CUpdatePublicGroupsMsg`).
+pub fn encode_keep_alive_with_pg_token(last_pg_token: u64) -> Vec<u8> {
     let mut w = Writer::new();
     // `sub_1411655B0` (18 bytes)
     w.write_u8(1); // network/active state
     w.write_u8(0);
     w.write_u64(now_unix_secs()); // timestamp in seconds
-    w.write_u64(0);
+    w.write_u64(last_pg_token); // offset 10: last PG/channel token (`sub_14132E9D0`)
     // `sub_14115E7B0` middle (3 bytes)
     w.write_u8(0);
     w.write_u16(0);
@@ -167,6 +334,15 @@ pub fn encode_keep_alive() -> Vec<u8> {
 
 /// `CSecureLoginMsg` (opcode 89, 84 bytes, verified against `Viber.exe` `sub_141149B80` + live trace).
 pub fn encode_secure_login(cid: u32, udid: &[u8; 20], system_type: u16) -> Vec<u8> {
+    encode_secure_login_with_pg_token(cid, udid, system_type, 0)
+}
+
+pub fn encode_secure_login_with_pg_token(
+    cid: u32,
+    udid: &[u8; 20],
+    system_type: u16,
+    last_pg_token: u64,
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32(cid);
     w.write_raw(udid);
@@ -174,7 +350,7 @@ pub fn encode_secure_login(cid: u32, udid: &[u8; 20], system_type: u16) -> Vec<u
     w.write_u32(0); // reconnect_counter
     w.write_raw(&[0u8; 32]); // reconnect_mac
     w.write_u16(PROTOCOL_VERSION); // offset 61: protocol_ver = 51
-    w.write_u64(0); // offset 63: last_received_message_token (`sub_14132E9D0`)
+    w.write_u64(last_pg_token); // offset 63: last_pg_token (`sub_14132E9D0`)
     w.write_u16(system_type); // offset 71: system_type (4=Win, 5=Mac, 6=Linux)
     w.write_u8(1); // offset 73: network_type = WiFi/Ethernet
     w.write_u16(0); // offset 74: mcc
@@ -964,40 +1140,59 @@ impl SecureGroupInnerPlaintext {
     }
 }
 
-/// `CGroupMessageLike` (opcode 337 / `0x151`).
+/// `CGroupMessageLike` (opcode 337 / `0x151`, verified in `Viber.exe` `sub_14135C940` / `sub_1411B7099`).
+/// Wire layout has NO UDID prefix: `GroupID(u64), LikeToken(u64), MessageToken(u64),
+/// LikeSenderPhoneNumber(String), Flags(u32), Action(u8), TimeSent(u64), [ActionType(u32),
+/// Reaction(u32), PrevReaction(u32), EmojiReaction(String), PrevEmojiReaction(String)]`.
 #[derive(Debug, Clone)]
 pub struct GroupMessageLikeMsg {
-    pub message_token: u64,
-    pub like_token: u64,
     pub group_id: u64,
+    pub like_token: u64,
+    pub message_token: u64,
     pub sender_mid: String,
-    pub action: u32,
+    pub flags: u32,
+    pub action: u8, // 0 = unlike, 1 = like
+    pub time_sent_ms: u64,
+    pub action_type: u32,
+    pub reaction: u32,
+    pub prev_reaction: u32,
     pub emoji: String,
+    pub prev_emoji: String,
 }
 
 impl GroupMessageLikeMsg {
     pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(body);
-        let _udid = r.read_fixed::<20>()?;
-        let message_token = r.read_u64_or_default();
-        let like_token = r.read_u64_or_default();
-        let group_id = r.read_u64_or_default();
+        let group_id = r.read_u64()?;
+        let like_token = r.read_u64()?;
+        let message_token = r.read_u64()?;
         let sender_mid = r.read_string_or_default();
-        let action = r.read_u32_or_default();
-        let _time = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
+        let action = r.read_u8_or_default();
+        let time_sent_ms = normalize_viber_ts_ms(r.read_u64_or_default());
+        let action_type = r.read_u32_or_default();
+        let reaction = r.read_u32_or_default();
+        let prev_reaction = r.read_u32_or_default();
         let emoji = r.read_string_or_default();
+        let prev_emoji = r.read_string_or_default();
         Ok(Self {
-            message_token,
-            like_token,
             group_id,
+            like_token,
+            message_token,
             sender_mid,
+            flags,
             action,
+            time_sent_ms,
+            action_type,
+            reaction,
+            prev_reaction,
             emoji,
+            prev_emoji,
         })
     }
 }
 
-/// `CGroupMessageLikeAck` (opcode 338 / `0x152`).
+/// `CGroupMessageLikeAck` (opcode 338 / `0x152`, `sub_1411B7280`): `LikeToken(u64)`.
 pub fn encode_group_message_like_ack(like_token: u64) -> Vec<u8> {
     like_token.to_le_bytes().to_vec()
 }
@@ -2479,27 +2674,39 @@ impl DeleteMessageReplyMsg {
     }
 }
 
-/// `CDeletedMessageMsg` (opcode 362 / `0x16a`).
+/// `CDeletedMessageMsg` (opcode 362 / `0x16a`, verified in `Viber.exe` `sub_1411E1030`):
+/// `UDID[20] + PeerNumber(String) + GroupID(u64) + MessageToken(u64) + [TimeSent(u64), isSilent(u8)]`.
 #[derive(Debug, Clone)]
 pub struct DeletedMessageMsg {
-    pub message_token: u64,
+    pub udid: [u8; 20],
+    pub peer_number: String,
     pub group_id: u64,
+    pub message_token: u64,
+    pub time_sent: u64,
+    pub is_silent: bool,
 }
 
 impl DeletedMessageMsg {
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(buf);
-        let _udid = r.read_fixed::<20>()?;
-        let message_token = r.read_u64()?;
+        let udid = r.read_fixed::<20>()?;
+        let peer_number = r.read_string_or_default();
         let group_id = r.read_u64_or_default();
+        let message_token = r.read_u64()?;
+        let time_sent = normalize_viber_ts_ms(r.read_u64_or_default());
+        let is_silent = r.read_u8_or_default() != 0;
         Ok(Self {
-            message_token,
+            udid,
+            peer_number,
             group_id,
+            message_token,
+            time_sent,
+            is_silent,
         })
     }
 }
 
-/// `CDeletedMessageAckMsg` (opcode 363 / `0x16b`).
+/// `CDeletedMessageAckMsg` (opcode 363 / `0x16b`, `sub_1411C5EB0`): `UDID[20] + MessageToken(u64)`.
 pub fn encode_deleted_message_ack(udid: &[u8; 20], message_token: u64) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_raw(udid);
@@ -2507,24 +2714,884 @@ pub fn encode_deleted_message_ack(udid: &[u8; 20], message_token: u64) -> Vec<u8
     w.into_bytes()
 }
 
-/// `CConversationSynchedMsg` (opcode 164) — incoming read-receipt sync.
+/// `CConversationSynchedMsg` (opcode 166, `sub_14130B430`) — incoming read-receipt sync.
 #[derive(Debug, Clone)]
 pub struct ConversationSynchedMsg {
+    pub udid: [u8; 20],
     pub peer_number: String,
     pub last_message_token: u64,
+    pub flags: u32,
 }
 
 impl ConversationSynchedMsg {
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(buf);
-        let _udid = r.read_fixed::<20>()?;
+        let udid = r.read_fixed::<20>()?;
         let peer_number = r.read_string_or_default();
         let last_message_token = r.read_u64_or_default();
+        let flags = r.read_u32_or_default();
         Ok(Self {
+            udid,
             peer_number,
             last_message_token,
+            flags,
         })
     }
+}
+
+/// `CConversationSynchedAckMsg` (opcode 165, `sub_1411C99F0` + `sub_14130B430`):
+/// `UDID[20] + PeerNumber(String) + LastMessageToken(u64) + Flags(u32)`.
+pub fn encode_conversation_synched_ack(
+    udid: &[u8; 20],
+    peer_number: &str,
+    last_message_token: u64,
+    flags: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_string(peer_number);
+    w.write_u64(last_message_token);
+    w.write_u32(flags);
+    w.into_bytes()
+}
+
+/// `CGroupSynchedAckMsg` (opcode 131, `sub_1411C8D20`):
+/// `UDID[20] + GroupID(u64) + LastMessageToken(u64) + Flags(u32)`.
+pub fn encode_group_synched_ack(
+    udid: &[u8; 20],
+    group_id: u64,
+    last_message_token: u64,
+    flags: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(group_id);
+    w.write_u64(last_message_token);
+    w.write_u32(flags);
+    w.into_bytes()
+}
+
+// =========================================================================
+// Additional Non-Call Server->Client Protocol Opcodes & Exact ACKs
+// =========================================================================
+
+/// `CWebNotificationMsg` (opcode 259, `sub_1411E0E10`).
+#[derive(Debug, Clone)]
+pub struct WebNotificationMsg {
+    pub udid: [u8; 20],
+    pub token: u64,
+    pub notification: String,
+    pub notification_type: u32,
+    pub push_op: String,
+    pub push_msg_info: String,
+}
+
+impl WebNotificationMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let token = r.read_u64()?;
+        let notification = r.read_string_or_default();
+        let notification_type = r.read_u32_or_default();
+        let push_op = r.read_string_or_default();
+        let push_msg_info = r.read_string_or_default();
+        Ok(Self {
+            udid,
+            token,
+            notification,
+            notification_type,
+            push_op,
+            push_msg_info,
+        })
+    }
+}
+
+/// `CWebNotificationAckMsg` (opcode 260, `sub_1411B59F0`): `UDID[20] + Token(u64)`.
+pub fn encode_web_notification_ack(udid: &[u8; 20], token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(token);
+    w.into_bytes()
+}
+
+/// `CUpdateUnsavedContactDetailsMsg` (opcode 265, `sub_1412AD080` / `sub_1411CC2E0`).
+#[derive(Debug, Clone)]
+pub struct UpdateUnsavedContactDetailsMsg {
+    pub udid: [u8; 20],
+    pub token: u64,
+    pub phone_number: String,
+    pub download_id: String,
+    pub client_name: String,
+    pub flags: u32,
+    pub new_phone_number: String,
+}
+
+impl UpdateUnsavedContactDetailsMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let token = r.read_u64()?;
+        let phone_number = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        let client_name = r.read_string_or_default();
+        let flags = r.read_u32_or_default();
+        let new_phone_number = r.read_string_or_default();
+        Ok(Self {
+            udid,
+            token,
+            phone_number,
+            download_id,
+            client_name,
+            flags,
+            new_phone_number,
+        })
+    }
+}
+
+/// `CUpdateUnsavedContactDetailsAckMsg` (opcode 266, `sub_1411CC530`): `UDID[20] + Token(u64)`.
+pub fn encode_update_unsaved_contact_details_ack(udid: &[u8; 20], token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(token);
+    w.into_bytes()
+}
+
+/// Entry inside `CSyncPeerTrustTimestampRecvMsg` (opcode 382, `sub_14116B1F0`).
+#[derive(Debug, Clone)]
+pub struct PeerTrustEntry {
+    pub peer: String,
+    pub trusted: bool,
+    pub key_hash: [u8; 32],
+    pub timestamp: u64,
+}
+
+/// `CSyncPeerTrustTimestampRecvMsg` (opcode 382, `sub_1413497F0` + `sub_141164C30`).
+#[derive(Debug, Clone)]
+pub struct SyncPeerTrustTimestampRecvMsg {
+    pub entries: Vec<PeerTrustEntry>,
+    pub token: u64,
+}
+
+impl SyncPeerTrustTimestampRecvMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let count = r.read_u32()? as usize;
+        if count > 0x10_000 {
+            return Err(CodecError::UnexpectedEof(count));
+        }
+        let mut entries = Vec::with_capacity(count.min(256));
+        for _ in 0..count {
+            let peer = r.read_string()?;
+            let trusted = r.read_u8()? != 0;
+            let key_hash = r.read_fixed::<32>()?;
+            let timestamp = r.read_u64()?;
+            entries.push(PeerTrustEntry {
+                peer,
+                trusted,
+                key_hash,
+                timestamp,
+            });
+        }
+        let token = r.read_u64()?;
+        Ok(Self { entries, token })
+    }
+}
+
+/// ACK for `CSyncPeerTrustTimestampRecvMsg` (opcode 347, `sub_14112F790`): `Token(u64)`.
+pub fn encode_sync_peer_trust_timestamp_ack(token: u64) -> Vec<u8> {
+    token.to_le_bytes().to_vec()
+}
+
+/// `CUpdateSelfUserDetailsMsg` (opcode 161).
+#[derive(Debug, Clone)]
+pub struct UpdateSelfUserDetailsMsg {
+    pub udid: [u8; 20],
+    pub token: u64,
+    pub display_name: String,
+    pub download_id: String,
+    pub flags: u32,
+}
+
+impl UpdateSelfUserDetailsMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let token = r.read_u64()?;
+        let display_name = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        let flags = r.read_u32_or_default();
+        Ok(Self {
+            udid,
+            token,
+            display_name,
+            download_id,
+            flags,
+        })
+    }
+}
+
+/// `CUpdateSelfUserDetailsAckMsg` (opcode 162, `sub_1411CC840`): `UDID[20] + Token(u64)`.
+pub fn encode_update_self_user_details_ack(udid: &[u8; 20], token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(token);
+    w.into_bytes()
+}
+
+/// `CMessagesSynchedMsg` (opcode 137, `sub_1411C92D0`):
+/// `UDID[20] + ReadMessages(Vec<(String, u64)>) + DeletedMessages(Vec<(String, u64)>) + ReadGroupTokens + DeletedGroupTokens`.
+#[derive(Debug, Clone)]
+pub struct MessagesSynchedMsg {
+    pub udid: [u8; 20],
+    pub read_tokens: Vec<(String, u64)>,
+    pub deleted_tokens: Vec<(String, u64)>,
+    pub read_group_tokens: Vec<(u64, u64)>,
+    pub deleted_group_tokens: Vec<(u64, u64)>,
+}
+
+impl MessagesSynchedMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let read_count = r.read_u16_or_default() as usize;
+        let mut read_tokens = Vec::with_capacity(read_count.min(256));
+        for _ in 0..read_count.min(1024) {
+            if r.is_eof() {
+                break;
+            }
+            let peer = r.read_string_or_default();
+            let tok = r.read_u64_or_default();
+            if tok > 0 {
+                read_tokens.push((peer, tok));
+            }
+        }
+        let del_count = r.read_u16_or_default() as usize;
+        let mut deleted_tokens = Vec::with_capacity(del_count.min(256));
+        for _ in 0..del_count.min(1024) {
+            if r.is_eof() {
+                break;
+            }
+            let peer = r.read_string_or_default();
+            let tok = r.read_u64_or_default();
+            if tok > 0 {
+                deleted_tokens.push((peer, tok));
+            }
+        }
+        let rgrp_count = r.read_u16_or_default() as usize;
+        let mut read_group_tokens = Vec::with_capacity(rgrp_count.min(256));
+        for _ in 0..rgrp_count.min(1024) {
+            if r.is_eof() {
+                break;
+            }
+            let gid = r.read_u64_or_default();
+            let tok = r.read_u64_or_default();
+            if tok > 0 {
+                read_group_tokens.push((gid, tok));
+            }
+        }
+        let dgrp_count = r.read_u16_or_default() as usize;
+        let mut deleted_group_tokens = Vec::with_capacity(dgrp_count.min(256));
+        for _ in 0..dgrp_count.min(1024) {
+            if r.is_eof() {
+                break;
+            }
+            let gid = r.read_u64_or_default();
+            let tok = r.read_u64_or_default();
+            if tok > 0 {
+                deleted_group_tokens.push((gid, tok));
+            }
+        }
+        Ok(Self {
+            udid,
+            read_tokens,
+            deleted_tokens,
+            read_group_tokens,
+            deleted_group_tokens,
+        })
+    }
+}
+
+/// `CMessagesSynchedAckMsg` (opcode 128, `sub_1411C9580`):
+/// `UDID[20] + AckedReadTokens(u16 len + u64[]) + AckedDeletedTokens(u16 len + u64[])`.
+pub fn encode_messages_synched_ack(
+    udid: &[u8; 20],
+    read_tokens: &[u64],
+    deleted_tokens: &[u64],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64_array_u16(read_tokens);
+    w.write_u64_array_u16(deleted_tokens);
+    w.into_bytes()
+}
+
+/// `CSyncActionOnPGMsg` (opcode 213).
+#[derive(Debug, Clone)]
+pub struct SyncActionOnPgMsg {
+    pub udid: [u8; 20],
+    pub group_id: u64,
+    pub action_token: u64,
+    pub action_type: u32,
+}
+
+impl SyncActionOnPgMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let group_id = r.read_u64_or_default();
+        let action_token = r.read_u64_or_default();
+        let action_type = r.read_u32_or_default();
+        Ok(Self {
+            udid,
+            group_id,
+            action_token,
+            action_type,
+        })
+    }
+}
+
+/// `CSyncActionOnPGAckMsg` (opcode 214, `sub_1411C9110`): `UDID[20] + ActionToken(u64)`.
+pub fn encode_sync_action_on_pg_ack(udid: &[u8; 20], action_token: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(action_token);
+    w.into_bytes()
+}
+
+/// `CPGMessageReceivedMsg` (opcode 222, `sub_1411DFAB0` -> inherits `CGroupMessageReceivedMsg` `sub_1413087D0`).
+#[derive(Debug, Clone)]
+pub struct PgMessageReceivedMsg {
+    pub base: GroupMessageReceivedMsg,
+    pub sender_download_id: String,
+    pub sender_name: String,
+}
+
+impl PgMessageReceivedMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let base = GroupMessageReceivedMsg::decode(buf)?;
+        // SenderName/SenderDownloadID are optional trailing fields; base already decodes client_name.
+        Ok(Self {
+            sender_download_id: String::new(),
+            sender_name: base.client_name.clone(),
+            base,
+        })
+    }
+}
+
+/// `CPGChangeReceivedMsg` (opcode 223, `sub_1411B0380`).
+#[derive(Debug, Clone)]
+pub struct PgChangeReceivedMsg {
+    pub group_id: u64,
+    pub token: u64,
+    pub group_name: String,
+    pub icon_download_id: String,
+    pub flags: u32,
+}
+
+impl PgChangeReceivedMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let group_id = r.read_u64()?;
+        let token = r.read_u64_or_default();
+        let _origin = r.read_string_or_default();
+        let _flags_or_type = r.read_u32_or_default();
+        let group_name = r.read_string_or_default();
+        let icon_download_id = r.read_string_or_default();
+        Ok(Self {
+            group_id,
+            token,
+            group_name,
+            icon_download_id,
+            flags: _flags_or_type,
+        })
+    }
+}
+
+/// `CSendBannerToClientMsg` (opcode 369, `sub_1411B5BB0`).
+#[derive(Debug, Clone)]
+pub struct SendBannerToClientMsg {
+    pub message_token: u64,
+    pub banner_info: String,
+    pub end_time: u64,
+    pub tag: String,
+}
+
+impl SendBannerToClientMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let message_token = r.read_u64()?;
+        let banner_info = r.read_string_or_default();
+        let end_time = r.read_u64_or_default();
+        let tag = r.read_string_or_default();
+        Ok(Self {
+            message_token,
+            banner_info,
+            end_time,
+            tag,
+        })
+    }
+}
+
+/// `CSendBannerToClientAckMsg` (opcode 370, `sub_1411B5DF0`): `MessageToken(u64) + Status(u8)`.
+pub fn encode_send_banner_to_client_ack(message_token: u64, status: u8) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(message_token);
+    w.write_u8(status);
+    w.into_bytes()
+}
+
+/// Entry inside `CAddressBookDeltaUpdateV2Msg` (opcode 423).
+#[derive(Debug, Clone)]
+pub struct AddressBookDeltaContact {
+    pub phone_number: String,
+    pub mid: String,
+    pub client_name: String,
+    pub download_id: String,
+    pub deleted: bool,
+}
+
+/// `CAddressBookDeltaUpdateV2Msg` (opcode 423, `sub_141354520` + `sub_141114A80`).
+#[derive(Debug, Clone)]
+pub struct AddressBookDeltaUpdateV2Msg {
+    pub udid: [u8; 20],
+    pub flags: u32,
+    pub revision: u32,
+    pub contacts: Vec<AddressBookDeltaContact>,
+    pub message_token: u64,
+}
+
+impl AddressBookDeltaUpdateV2Msg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let udid = r.read_fixed::<20>()?;
+        let flags = r.read_u32_or_default();
+        let revision = r.read_u32_or_default();
+        let mut contacts = Vec::new();
+        // Best-effort decode of delta contact array(s) + trailing message_token (u64 at tail)
+        let added_count = r.read_u16_or_default() as usize;
+        if added_count <= 4096 {
+            for _ in 0..added_count {
+                if r.is_eof() {
+                    break;
+                }
+                let phone = r.read_string_or_default();
+                let name = r.read_string_or_default();
+                let mid = r.read_string_or_default();
+                let dl_id = r.read_string_or_default();
+                if !phone.is_empty() || !mid.is_empty() {
+                    contacts.push(AddressBookDeltaContact {
+                        phone_number: phone,
+                        mid,
+                        client_name: name,
+                        download_id: dl_id,
+                        deleted: false,
+                    });
+                }
+            }
+        }
+        let message_token = if r.remaining() >= 8 {
+            r.read_u64_or_default()
+        } else if buf.len() >= 28 {
+            // Fallback: last 8 bytes often carry MessageToken when optional vectors vary
+            u64::from_le_bytes(buf[buf.len() - 8..].try_into().unwrap_or([0; 8]))
+        } else {
+            0
+        };
+        Ok(Self {
+            udid,
+            flags,
+            revision,
+            contacts,
+            message_token,
+        })
+    }
+}
+
+/// `CAddressBookDeltaUpdateAckMsg` (opcode 281, `sub_1411BC590`):
+/// `UDID[20] + MessageToken(u64) + Flags(u16) + Revision(u32)`.
+pub fn encode_address_book_delta_update_ack(
+    udid: &[u8; 20],
+    message_token: u64,
+    flags: u16,
+    revision: u32,
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u64(message_token);
+    w.write_u16(flags);
+    w.write_u32(revision);
+    w.into_bytes()
+}
+
+/// `CSecretChatReceivedEventMsg` (opcode 480, `sub_1411A8FF0`).
+#[derive(Debug, Clone)]
+pub struct SecretChatReceivedEventMsg {
+    pub mid: String,
+    pub group_id: u64,
+    pub token: u64,
+    pub event_type: u8,
+    pub timebomb_sec: u32,
+    pub flags: u32,
+}
+
+impl SecretChatReceivedEventMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let mid = r.read_string_or_default();
+        let group_id = r.read_u64_or_default();
+        let token = r.read_u64()?;
+        let event_type = r.read_u8_or_default();
+        let timebomb_sec = r.read_u32_or_default();
+        let flags = r.read_u32_or_default();
+        Ok(Self {
+            mid,
+            group_id,
+            token,
+            event_type,
+            timebomb_sec,
+            flags,
+        })
+    }
+}
+
+/// ACK for `CSecretChatReceivedEventMsg` (opcode 481): `Token(u64) + Flags(u32)`.
+pub fn encode_secret_chat_received_event_ack(token: u64, flags: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_u64(token);
+    w.write_u32(flags);
+    w.into_bytes()
+}
+
+/// `CRecvInternalMsg` (opcode 711, `sub_1411D25C0`).
+#[derive(Debug, Clone)]
+pub struct RecvInternalMsg {
+    pub token: u64,
+    pub src_mid: String,
+    pub src_cid: u32,
+    pub data: String,
+}
+
+impl RecvInternalMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let token = r.read_u64()?;
+        let src_mid = r.read_string_or_default();
+        let src_cid = r.read_u32_or_default();
+        let data = r.read_string_or_default();
+        Ok(Self {
+            token,
+            src_mid,
+            src_cid,
+            data,
+        })
+    }
+}
+
+/// `CRecvInternalMsgAck` (opcode 712, `sub_1411D27E0`): `Token(u64)`.
+pub fn encode_recv_internal_msg_ack(token: u64) -> Vec<u8> {
+    token.to_le_bytes().to_vec()
+}
+
+/// `CSendAgainMessagesMsg` (opcode 847, `sub_1411DBBE0`).
+#[derive(Debug, Clone)]
+pub struct SendAgainMessagesMsg {
+    pub mid: String,
+    pub token: u64,
+}
+
+impl SendAgainMessagesMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let mid = r.read_string_or_default();
+        let token = r.read_u64()?;
+        Ok(Self { mid, token })
+    }
+}
+
+/// `CSendAgainMessagesAckMsg` (opcode 848, `sub_1411DBDD0`): `Token(u64)`.
+pub fn encode_send_again_messages_ack(token: u64) -> Vec<u8> {
+    token.to_le_bytes().to_vec()
+}
+
+/// `CConvertEMIDsReplyMsg` (opcode 833, `sub_1411BBA10`).
+#[derive(Debug, Clone)]
+pub struct ConvertEmidsReplyMsg {
+    pub seq: u32,
+    pub status: u32,
+    pub mappings: Vec<(String, String)>,
+}
+
+impl ConvertEmidsReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let seq = r.read_u32_or_default();
+        let status = r.read_u32_or_default();
+        let count = r.read_u16_or_default() as usize;
+        let mut mappings = Vec::with_capacity(count.min(256));
+        for _ in 0..count.min(1024) {
+            if r.is_eof() {
+                break;
+            }
+            let k = r.read_string_or_default();
+            let v = r.read_string_or_default();
+            if !k.is_empty() && !v.is_empty() {
+                mappings.push((k, v));
+            }
+        }
+        Ok(Self {
+            seq,
+            status,
+            mappings,
+        })
+    }
+}
+
+/// `CSecondaryContactSharedMsg` (opcode 342).
+#[derive(Debug, Clone)]
+pub struct SecondaryContactSharedMsg {
+    pub phone_number: String,
+    pub mid: String,
+    pub name: String,
+    pub download_id: String,
+}
+
+impl SecondaryContactSharedMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let phone_number = r.read_string_or_default();
+        let name = r.read_string_or_default();
+        let mid = r.read_string_or_default();
+        let download_id = r.read_string_or_default();
+        Ok(Self {
+            phone_number,
+            mid,
+            name,
+            download_id,
+        })
+    }
+}
+
+/// `CUnregisteredNumberMsg` (opcode 59).
+#[derive(Debug, Clone)]
+pub struct UnregisteredNumberMsg {
+    pub phone_number: String,
+}
+
+impl UnregisteredNumberMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let phone_number = r.read_string_or_default();
+        Ok(Self { phone_number })
+    }
+}
+
+/// `CGetBlockListReplyMsg` (opcode 827).
+#[derive(Debug, Clone)]
+pub struct GetBlockListReplyMsg {
+    pub seq: u32,
+    pub status: u32,
+    pub blocked_numbers: Vec<String>,
+}
+
+impl GetBlockListReplyMsg {
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(buf);
+        let seq = r.read_u32_or_default();
+        let status = r.read_u32_or_default();
+        let count = r.read_u16_or_default() as usize;
+        let mut blocked_numbers = Vec::with_capacity(count.min(256));
+        for _ in 0..count.min(2048) {
+            if r.is_eof() {
+                break;
+            }
+            let num = r.read_string_or_default();
+            if !num.is_empty() {
+                blocked_numbers.push(num);
+            }
+        }
+        Ok(Self {
+            seq,
+            status,
+            blocked_numbers,
+        })
+    }
+}
+
+/// Returns the official Viber protocol class name for any non-call server->client opcode
+/// registered in `Viber.exe` 29.9.2 (`SimpleRTTI` + `IncomingMessageRouter`), or `None` for
+/// unknown/call-only opcodes.
+pub fn non_call_opcode_name(op: u16) -> Option<&'static str> {
+    Some(match op {
+        2 => "CLoginReplyMsg",
+        5 => "CDisconnectNotification",
+        7 => "CKeepAliveReplyMsg",
+        10 => "CServerEvent",
+        19 => "COnClickReplyMsg",
+        28 => "CIsRegisteredReplyMsg",
+        43 => "CSendUserIsTypingMsg",
+        57 => "CRegisteredNumbersMsg",
+        59 => "CUnregisteredNumberMsg",
+        68 => "CIsRegisteredNumberReplyMsg",
+        74 => "CSendMessageReplyMsg",
+        75 => "CMessageReceivedMsg",
+        85 => "CMessageDeliveredMsg",
+        90 => "CLoginChallengeMsg",
+        92 => "CLoginDoneMsg",
+        98 => "CCreateGroupReplyMsg",
+        101 => "CGroupMessageReceivedMsg",
+        102 => "CSendGroupUserIsTypingMsg",
+        105 => "CGetGroupInfoReplyMsg",
+        107 => "CGroupAddMemberReplyMsg",
+        109 => "CGroupLeaveReplyMsg",
+        113 => "CServerConfigUpdate",
+        114 => "CGroupChangedMsg",
+        118 => "CUpdateUserPhotoReplyMsg",
+        120 => "CSessionSyncNotify",
+        130 => "CSyncGroupReplyMsg",
+        134 => "CGetRecentMessagesReplyMsg",
+        136 => "CChangeGroupSettingsReplyMsg",
+        137 => "CMessagesSynchedMsg",
+        138 => "CGroupSynchedMsg",
+        144 => "CSyncMessagesReplyMsg",
+        154 => "CChangeConversationSettingsReplyMsg",
+        159 => "CGetLastOnlineReplyMsg",
+        161 => "CUpdateSelfUserDetailsMsg",
+        164 => "CSyncConversationReplyMsg",
+        166 => "CConversationSynchedMsg",
+        170 => "CSecondaryRegisteredNotify",
+        176 => "CBillingTokenReplyMsg",
+        180 => "CChangeLastOnlineSettingsReplyMsg",
+        185 => "CRecoverGroupsReplyMsg",
+        190 => "CChangeReadNotificationsSettingsReplyMsg",
+        191 => "CSecondaryUnregisteredNotify",
+        195 => "CBlockGroupInviteReplyMsg",
+        205 => "CGroupAddMembersReplyMsg",
+        207 => "CValidateGroupUriReplyMsg",
+        209 => "CGroupAddWatchersReplyMsg",
+        212 => "CSendActionOnPGReplyMsg",
+        213 => "CSyncActionOnPGMsg",
+        216 => "CAuthenticateAppReplyMsg",
+        217 => "CUpdatePublicGroupsMsg",
+        219 => "CUpdateBlockListReplyMsg",
+        221 => "CChangeGroupAttributesReplyMsg",
+        222 => "CPGMessageReceivedMsg",
+        223 => "CPGChangeReceivedMsg",
+        227 => "CGetPublicGroupInfoReplyMsg",
+        242 => "CSendPublicGroupInviteReplyMsg",
+        253 => "CGetUserActivityReplyMsg",
+        256 => "CChangeUserActivitySettingsReplyMsg",
+        258 => "CGetUserAppsReplyMsg",
+        259 => "CWebNotificationMsg",
+        265 => "CUpdateUnsavedContactDetailsMsg",
+        269 => "CDeleteGlobalMessageReplyMsg",
+        271 => "CGroupRemoveMembersReplyMsg",
+        279 => "CShareDeltaAddressBookReplyMsg",
+        280 => "CAddressBookDeltaNotify",
+        283 => "CSecureSecondaryRequestMsg",
+        286 => "CSecureSecondaryStatusMsg",
+        287 => "CSecureSecondaryReplyMsg",
+        290 => "CSecurePrimaryNotifyMsg",
+        291 => "CSecureSecretSyncIndMsg",
+        296 => "CSecureActivationCodeReceiveMsg",
+        299 => "CSecureSecondaryUpgradeReplyMsg",
+        305 => "CEnd2EndRecvStartSessionMsg",
+        306 => "CEnd2EndRecvSecureMsg",
+        312 => "CEnd2EndRecvSecureGroupMsg",
+        319 => "CShareSecureMessagePrekeysRequestMsg",
+        321 => "CEnd2EndKeySync1Msg",
+        323 => "CEnd2EndKeySync2Msg",
+        327 => "CEnd2EndUnsecureGroupReplyMsg",
+        329 => "CEnd2EndSecurePlainGroupReplyMsg",
+        337 => "CGroupMessageLike",
+        341 => "CSecondaryDeviceNotifyMsg",
+        342 => "CSecondaryContactSharedMsg",
+        345 => "CEnd2EndSessionNotifyMsg",
+        351 => "CEnd2EndInitiateSecondarySyncReplyMsg",
+        353 => "CEnd2EndSecondarySyncStatusMsg",
+        357 => "CEnd2EndTrustNotifyMsg",
+        361 => "CDeleteMessageReplyMsg",
+        362 => "CDeletedMessageMsg",
+        369 => "CSendBannerToClientMsg",
+        372 => "CGetPersonalProfileReplyMsg",
+        374 => "CQueryDestOperationSupportReplyMsg",
+        382 => "CSyncPeerTrustTimestampRecvMsg",
+        384 => "CGetSecondaryDeviceDetailsReplyMsg",
+        399 => "CGetAppDetailsReplyMsg",
+        410 => "CAddressBookForSecondaryV2Msg",
+        413 => "CGetUsersDetailsV2ReplyMsg",
+        423 => "CAddressBookDeltaUpdateV2Msg",
+        425 => "CGetPublicAccountInfoAltReplyMsg",
+        429 => "CGetPublicAccountInfoReplyMsg",
+        431 => "CPublicAccountSubscriberUpdateReplyMsg",
+        433 => "CRefreshPublicAccountTokenReplyMsg",
+        435 => "CSendConversationStatusReplyMsg",
+        448 => "CRecoverChatsExtReplyMsg",
+        450 => "CRecoverGroupChatsReplyMsg",
+        452 => "CRecoverPublicAccountsReplyMsg",
+        459 => "CValidatePublicAccountFieldsReplyMsg",
+        461 => "CPublicAccountNotifyMsg",
+        472 => "CLateErrorOnReceivedMessageReplyMsg",
+        479 => "CSecretChatSendEventReplyMsg",
+        480 => "CSecretChatReceivedEventMsg",
+        484 => "CSyncDataToMyDevicesReplyMsg",
+        485 => "CSyncDataFromMyOtherDeviceMsg",
+        488 => "CCreateGroupInviteReplyMsg",
+        490 => "CAcceptGroupInviteReplyMsg",
+        494 => "CRevokeGroupInviteReplyMsg",
+        496 => "CGroupInviteNotify1Msg",
+        498 => "CGroupInviteNotify2Msg",
+        502 => "CRegisterViberIdReplyMsg",
+        504 => "CGetViberIdReplyMsg",
+        506 => "CCheckEmailStatusReplyMsg",
+        512 => "CChangeViberIdEmailReplyMsg",
+        513 => "CViberIdChangedMsg",
+        516 => "CSendActionToBotReplyMsg",
+        520 => "CCreateGroup2InviteReplyMsg",
+        522 => "CRevokeGroup2InviteReplyMsg",
+        524 => "CCheckGroup2InviteReplyMsg",
+        526 => "CGetGroup2AccessTokenReplyMsg",
+        529 => "CGetDownloadDetailsReplyMsg",
+        531 => "CUpdateCommunitySettingsReplyMsg",
+        533 => "CGdprCommandReplyMsg",
+        535 => "CUpdateCommunityPrivilegesReplyMsg",
+        537 => "CGetEncryptedMIDsReplyMsg",
+        541 => "CGetUserDateOfBirthReplyMsg",
+        543 => "CGetAdInfoReplyMsg",
+        545 => "CBillingTokenByMidReplyMsg",
+        547 => "CGroupBanUserReplyMsg",
+        710 => "CSendInternalMsgReply",
+        711 => "CRecvInternalMsg",
+        715 => "CUpdateMyCommunitySettingsReplyMsg",
+        717 => "CCheckAllowsM2MChatReplyMsg",
+        719 => "CGetCommonCommunitiesReplyMsg",
+        721 => "CGetMyCommunitySettingsReplyMsg",
+        722 => "CSecureSecondaryRegistrationFailureMsg",
+        725 => "CMessageReceivedReplyableAckReplyMsg",
+        727 => "CGetInviteLinksReplyMsg",
+        729 => "CGetPersonalDetailsReplyMsg",
+        735 => "CUpdateMuteGroupsReplyMsg",
+        737 => "CGetSettingsReplyMsg",
+        739 => "CGetMoreUsersInfoReplyMsg",
+        743 => "CSendStatsActionReplyMsg",
+        816 => "CGetScheduledMessagesReplyMsg",
+        817 => "CScheduledMessagesUpdatedMsg",
+        819 => "CResetPINCodeReplyMsg",
+        825 => "CChangeG2TypeReplyMsg",
+        827 => "CGetBlockListReplyMsg",
+        831 => "CChangeG2SettingsReplyMsg",
+        833 => "CConvertEMIDsReplyMsg",
+        835 => "CClientTokenReplyMsg",
+        837 => "CGetG2ServiceAuthTokenReplyMsg",
+        839 => "CChangeG2MessageSettingsReplyMsg",
+        842 => "CChangeUserPGSettingsReplyMsg",
+        844 => "CGetUserPGSettingsReplyMsg",
+        846 => "CRequestSendAgainReplyMsg",
+        847 => "CSendAgainMessagesMsg",
+        852 => "CReportRakutenConnectReplyMsg",
+        853 => "CNTCUpdateReplyMsg",
+        857 => "CUpdateViberPlusSettingsReplyMsg",
+        _ => return None,
+    })
 }
 
 /// `CGetLastOnlineMsg` (opcode 158 / `0x9e`).
@@ -3003,5 +4070,124 @@ mod tests {
         assert_eq!(inner.enc_tag, [0xBBu8; 16]);
         assert_eq!(inner.enc_flags, 1);
         assert_eq!(inner.enc_params_hex().len(), 68);
+    }
+
+    #[test]
+    fn repeating_opcodes_exact_wire_codecs_and_acks() {
+        let udid = [0x42u8; 20];
+
+        // 1. OP 6 KeepAlive & OP 89 SecureLogin carry last_pg_token
+        let pg_tok = 6315450607985499623u64;
+        let ka = encode_keep_alive_with_pg_token(pg_tok);
+        assert_eq!(ka.len(), 45);
+        assert_eq!(u64::from_le_bytes(ka[10..18].try_into().unwrap()), pg_tok);
+        let sl = encode_secure_login_with_pg_token(0, &udid, SYSTEM_TYPE_WINDOWS_DESKTOP, pg_tok);
+        assert_eq!(sl.len(), 84);
+        assert_eq!(u64::from_le_bytes(sl[63..71].try_into().unwrap()), pg_tok);
+
+        // 2. OP 166 CConversationSynchedMsg -> OP 165 ACK
+        assert_eq!(OP_CONVERSATION_SYNCHED_ACK, 165);
+        let mut w = Writer::new();
+        w.write_raw(&udid);
+        w.write_string("+375291112233");
+        w.write_u64(999_888);
+        w.write_u32(2);
+        let cs = ConversationSynchedMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(cs.peer_number, "+375291112233");
+        assert_eq!(cs.last_message_token, 999_888);
+        assert_eq!(cs.flags, 2);
+        let ack165 = encode_conversation_synched_ack(&udid, &cs.peer_number, cs.last_message_token, cs.flags);
+        let mut r165 = Reader::new(&ack165);
+        assert_eq!(r165.read_fixed::<20>().unwrap(), udid);
+        assert_eq!(r165.read_string().unwrap(), "+375291112233");
+        assert_eq!(r165.read_u64().unwrap(), 999_888);
+        assert_eq!(r165.read_u32().unwrap(), 2);
+
+        // 3. OP 259 CWebNotificationMsg -> OP 260 ACK (28 bytes)
+        let mut w = Writer::new();
+        w.write_raw(&udid);
+        w.write_u64(123456789);
+        w.write_string("hello");
+        w.write_u32(7);
+        let wn = WebNotificationMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(wn.token, 123456789);
+        assert_eq!(wn.notification, "hello");
+        let ack260 = encode_web_notification_ack(&udid, wn.token);
+        assert_eq!(ack260.len(), 28);
+        assert_eq!(u64::from_le_bytes(ack260[20..28].try_into().unwrap()), 123456789);
+
+        // 4. OP 265 CUpdateUnsavedContactDetailsMsg -> OP 266 ACK (28 bytes)
+        let mut w = Writer::new();
+        w.write_raw(&udid);
+        w.write_u64(777_000);
+        w.write_string("+375291112233");
+        w.write_string("dl_av");
+        w.write_string("Bob");
+        w.write_u32(1);
+        let uc = UpdateUnsavedContactDetailsMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(uc.token, 777_000);
+        assert_eq!(uc.phone_number, "+375291112233");
+        assert_eq!(uc.download_id, "dl_av");
+        assert_eq!(uc.client_name, "Bob");
+        assert_eq!(encode_update_unsaved_contact_details_ack(&udid, uc.token).len(), 28);
+
+        // 5. OP 337 CGroupMessageLike (NO UDID!) -> OP 338 ACK (8 bytes like_token)
+        let mut w = Writer::new();
+        w.write_u64(6011445439423341087); // group_id
+        w.write_u64(6315450000000000001); // like_token
+        w.write_u64(6315449999999999999); // message_token
+        w.write_string("+375291112233"); // sender
+        w.write_u32(0); // flags
+        w.write_u8(1); // action = like
+        w.write_u64(1797680000); // time_sent
+        w.write_u32(0); // action_type
+        w.write_u32(1); // reaction
+        w.write_u32(0); // prev_reaction
+        w.write_string("🔥"); // emoji
+        let like = GroupMessageLikeMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(like.group_id, 6011445439423341087);
+        assert_eq!(like.like_token, 6315450000000000001);
+        assert_eq!(like.message_token, 6315449999999999999);
+        assert_eq!(like.action, 1);
+        assert_eq!(like.emoji, "🔥");
+        let ack338 = encode_group_message_like_ack(like.like_token);
+        assert_eq!(ack338.len(), 8);
+        assert_eq!(u64::from_le_bytes(ack338.try_into().unwrap()), 6315450000000000001);
+
+        // 6. OP 382 CSyncPeerTrustTimestampRecvMsg -> OP 347 ACK (8 bytes token)
+        let mut w = Writer::new();
+        w.write_u32(1); // count
+        w.write_string("peer_mid==");
+        w.write_u8(1); // trusted
+        w.write_raw(&[0xABu8; 32]); // key_hash
+        w.write_u64(1797680000); // timestamp
+        w.write_u64(6315450111222333444); // token
+        let pt = SyncPeerTrustTimestampRecvMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(pt.entries.len(), 1);
+        assert_eq!(pt.entries[0].peer, "peer_mid==");
+        assert!(pt.entries[0].trusted);
+        assert_eq!(pt.token, 6315450111222333444);
+        assert_eq!(
+            u64::from_le_bytes(encode_sync_peer_trust_timestamp_ack(pt.token).try_into().unwrap()),
+            6315450111222333444
+        );
+
+        // 7. OP 362 CDeletedMessageMsg (with PeerNumber before GroupID & MessageToken) -> OP 363 ACK
+        let mut w = Writer::new();
+        w.write_raw(&udid);
+        w.write_string("+375291112233");
+        w.write_u64(0);
+        w.write_u64(555_666);
+        let dm = DeletedMessageMsg::decode(&w.into_bytes()).unwrap();
+        assert_eq!(dm.peer_number, "+375291112233");
+        assert_eq!(dm.message_token, 555_666);
+        assert_eq!(encode_deleted_message_ack(&udid, dm.message_token).len(), 28);
+
+        // 8. OP 369/370, OP 711/712, OP 847/848
+        assert_eq!(encode_send_banner_to_client_ack(42, 0).len(), 9);
+        assert_eq!(encode_recv_internal_msg_ack(42).len(), 8);
+        assert_eq!(encode_send_again_messages_ack(42).len(), 8);
+        assert_eq!(non_call_opcode_name(382), Some("CSyncPeerTrustTimestampRecvMsg"));
+        assert_eq!(non_call_opcode_name(46), None); // call opcode excluded
     }
 }

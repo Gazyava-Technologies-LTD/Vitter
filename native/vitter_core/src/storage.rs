@@ -262,6 +262,7 @@ impl Storage {
         let storage = Self { conn };
         let _ = storage.backfill_chat_types();
         let _ = storage.run_one_time_data_fixes();
+        let _ = storage.repair_contacts_and_chat_names();
         // Any outgoing message still in status=0 from a previous process never got OP 74 confirmation.
         let _ = storage.conn.execute(
             "UPDATE messages SET status = -1 WHERE status = 0 AND is_outgoing = 1",
@@ -369,6 +370,16 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_meta_u64(&self, key: &str) -> u64 {
+        self.get_meta(key)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn set_meta_u64(&self, key: &str, value: u64) -> Result<(), StorageError> {
+        self.set_meta(key, &value.to_string())
+    }
+
     /// True if the DB has imported non-text messages (URL/Location/File) from before
     /// `msg_info`/`lat`/`lon`/`duration` were persisted, so one Sync will backfill them.
     pub fn needs_metadata_resync(&self) -> bool {
@@ -470,29 +481,197 @@ impl Storage {
         Ok(())
     }
 
+    /// Non-authoritative contact upsert (incoming messages, group member lists, `OP 413`, `OP 265`).
+    /// Never overwrites an existing human-readable saved contact name with a phone number, EMID, or
+    /// public profile alias, and merges into any existing row matching by `member_id` or normalized phone.
     pub fn upsert_contact(&self, c: &ContactRecord) -> Result<(), StorageError> {
-        let key = if !c.id.is_empty() {
-            c.id.clone()
-        } else if !c.member_id.is_empty() {
-            c.member_id.clone()
+        self.upsert_contact_with_priority(c, false)
+    }
+
+    /// Authoritative phonebook contact upsert (`OP 410` AddressBookForSecondaryV2, `OP 423`
+    /// AddressBookDeltaUpdateV2, history import, manual rename). Overwrites names whenever the
+    /// incoming phonebook name is high-quality (not a phone number or MID).
+    pub fn upsert_phonebook_contact(&self, c: &ContactRecord) -> Result<(), StorageError> {
+        self.upsert_contact_with_priority(c, true)
+    }
+
+    pub fn upsert_contact_with_priority(
+        &self,
+        c: &ContactRecord,
+        authoritative_phonebook: bool,
+    ) -> Result<(), StorageError> {
+        let raw_id = c.id.trim();
+        let raw_phone = c.phone_number.trim();
+        let raw_mid = c.member_id.trim();
+
+        let phone = if !raw_phone.is_empty() && !is_viber_mid(raw_phone) {
+            raw_phone
+        } else if !raw_id.is_empty() && !is_viber_mid(raw_id) && is_phone_like(raw_id) {
+            raw_id
         } else {
-            c.phone_number.clone()
+            ""
         };
+        let mid = if !raw_mid.is_empty() {
+            raw_mid
+        } else if is_viber_mid(raw_phone) {
+            raw_phone
+        } else if is_viber_mid(raw_id) {
+            raw_id
+        } else {
+            ""
+        };
+        let incoming_name = c.name.trim();
+        let incoming_avatar = c.avatar_download_id.trim();
+        let phone_digits = normalize_phone_digits(phone);
+        let fallback_key = if !phone.is_empty() {
+            phone
+        } else if !mid.is_empty() {
+            mid
+        } else {
+            raw_id
+        };
+        if fallback_key.is_empty() {
+            return Ok(());
+        }
+
+        // Look up any existing contact row by id, member_id, or normalized phone number so we
+        // merge into the canonical row instead of creating cross-duplicate rows.
+        let existing: Option<(String, String, String, String, String)> = self
+            .conn
+            .query_row(
+                r#"
+                SELECT id, phone_number, member_id, name, avatar_download_id
+                FROM contacts
+                WHERE id = ?1
+                   OR (?2 != '' AND (phone_number = ?2 OR id = ?2 OR LTRIM(phone_number, '+') = ?3 OR LTRIM(id, '+') = ?3))
+                   OR (?4 != '' AND (member_id = ?4 OR id = ?4))
+                ORDER BY
+                    CASE WHEN name != '' THEN 0 ELSE 1 END,
+                    CASE WHEN phone_number != '' AND phone_number NOT LIKE '%=' THEN 0 ELSE 1 END
+                LIMIT 1
+                "#,
+                params![fallback_key, phone, phone_digits, mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        if let Some((ex_id, ex_phone, ex_mid, ex_name, ex_avatar)) = existing {
+            let merged_phone = if !phone.is_empty() {
+                phone.to_string()
+            } else if !is_viber_mid(&ex_phone) {
+                ex_phone
+            } else {
+                String::new()
+            };
+            let merged_mid = if !mid.is_empty() {
+                mid.to_string()
+            } else {
+                ex_mid
+            };
+            let merged_avatar = if !incoming_avatar.is_empty() {
+                incoming_avatar.to_string()
+            } else {
+                ex_avatar
+            };
+            let merged_name = choose_contact_name(&ex_name, incoming_name, authoritative_phonebook);
+            self.conn.execute(
+                r#"
+                UPDATE contacts
+                SET phone_number = ?2,
+                    member_id = ?3,
+                    name = ?4,
+                    avatar_download_id = ?5
+                WHERE id = ?1
+                "#,
+                params![ex_id, merged_phone, merged_mid, merged_name, merged_avatar],
+            )?;
+        } else {
+            let stored_name = if is_viber_mid(incoming_name) {
+                ""
+            } else {
+                incoming_name
+            };
+            self.conn.execute(
+                r#"
+                INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(id) DO UPDATE SET
+                    phone_number = CASE WHEN excluded.phone_number != '' THEN excluded.phone_number ELSE contacts.phone_number END,
+                    member_id = CASE WHEN excluded.member_id != '' THEN excluded.member_id ELSE contacts.member_id END,
+                    name = CASE WHEN excluded.name != '' AND contacts.name = '' THEN excluded.name ELSE contacts.name END,
+                    avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE contacts.avatar_download_id END
+                "#,
+                params![fallback_key, phone, mid, stored_name, incoming_avatar],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_contact_by_phone_or_mid(&self, phone_or_mid: &str) -> Result<(), StorageError> {
+        let key = phone_or_mid.trim();
         if key.is_empty() {
             return Ok(());
         }
+        let clean = normalize_phone_digits(key);
         self.conn.execute(
-            r#"
-            INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(id) DO UPDATE SET
-                phone_number = CASE WHEN excluded.phone_number != '' THEN excluded.phone_number ELSE contacts.phone_number END,
-                member_id = CASE WHEN excluded.member_id != '' THEN excluded.member_id ELSE contacts.member_id END,
-                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
-                avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE contacts.avatar_download_id END
-            "#,
-            params![key, c.phone_number, c.member_id, c.name, c.avatar_download_id],
+            "DELETE FROM contacts WHERE id = ?1 OR phone_number = ?1 OR member_id = ?1 OR (?2 != '' AND (LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2))",
+            params![key, clean],
         )?;
+        Ok(())
+    }
+
+    /// Updates avatar (and repairs a low-quality name) ONLY on already-existing 1:1 chats for `key`.
+    /// Never creates phantom `peer:` chats.
+    pub fn update_existing_peer_chat_metadata(
+        &self,
+        peer_or_mid: &str,
+        fallback_name: &str,
+        avatar_download_id: &str,
+    ) -> Result<(), StorageError> {
+        let k = peer_or_mid.trim();
+        if k.is_empty() {
+            return Ok(());
+        }
+        let clean = normalize_phone_digits(k);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, peer_number, name, avatar_download_id
+            FROM chats
+            WHERE is_group = 0 AND chat_type != 4
+              AND (
+                  id = 'peer:' || ?1
+                  OR peer_number = ?1
+                  OR (?2 != '' AND (LTRIM(peer_number, '+') = ?2 OR id = 'peer:+' || ?2 OR id = 'peer:' || ?2))
+              )
+            "#,
+        )?;
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map(params![k, clean], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        for (cid, peer, cur_name, cur_av) in rows {
+            let next_name = if !is_low_quality_name(&cur_name) {
+                cur_name
+            } else {
+                let resolved = self.resolve_display_name(&peer, fallback_name);
+                if !is_low_quality_name(&resolved) {
+                    resolved
+                } else {
+                    cur_name
+                }
+            };
+            let next_av = if !avatar_download_id.trim().is_empty() {
+                avatar_download_id.trim().to_string()
+            } else {
+                cur_av
+            };
+            let _ = self.conn.execute(
+                "UPDATE chats SET name = ?2, avatar_download_id = ?3 WHERE id = ?1",
+                params![cid, next_name, next_av],
+            );
+        }
         Ok(())
     }
 
@@ -511,38 +690,54 @@ impl Storage {
         Ok(())
     }
 
-    /// Resolves a human-readable display name from contacts or participants (never returns empty if any identifier exists).
+    /// Resolves a human-readable display name, ALWAYS prioritizing saved phonebook names in `contacts`
+    /// (then `participants`) over low-quality wire fallbacks such as phone numbers or MIDs/EMIDs.
     pub fn resolve_display_name(&self, identifier: &str, fallback_name: &str) -> String {
-        if !fallback_name.trim().is_empty() {
-            return fallback_name.trim().to_string();
+        let id = identifier.trim();
+        let fb = fallback_name.trim();
+        let mut weak_contact_name: Option<String> = None;
+
+        if !id.is_empty() {
+            let clean = id.trim_start_matches('+');
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT name FROM contacts WHERE (id = ?1 OR phone_number = ?1 OR member_id = ?1 OR LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2) AND name != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![id, clean], |r| r.get::<_, String>(0)) {
+                    for name in rows.filter_map(Result::ok) {
+                        let t = name.trim();
+                        if !is_low_quality_name(t) {
+                            return t.to_string();
+                        }
+                        if weak_contact_name.is_none() && !t.is_empty() {
+                            weak_contact_name = Some(t.to_string());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT name FROM participants WHERE (member_id = ?1 OR phone_number = ?1 OR LTRIM(phone_number, '+') = ?2) AND name != ''",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![id, clean], |r| r.get::<_, String>(0)) {
+                    for name in rows.filter_map(Result::ok) {
+                        let t = name.trim();
+                        if !is_low_quality_name(t) {
+                            return t.to_string();
+                        }
+                    }
+                }
+            }
         }
-        if identifier.is_empty() {
-            return String::new();
+
+        if !is_low_quality_name(fb) {
+            return fb.to_string();
         }
-        let clean = identifier.trim_start_matches('+');
-        if let Ok(Some(name)) = self
-            .conn
-            .query_row(
-                "SELECT name FROM contacts WHERE (id = ?1 OR phone_number = ?1 OR member_id = ?1 OR LTRIM(phone_number, '+') = ?2 OR LTRIM(id, '+') = ?2) AND name != '' LIMIT 1",
-                params![identifier, clean],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        {
-            return name;
+        if let Some(weak) = weak_contact_name {
+            return weak;
         }
-        if let Ok(Some(name)) = self
-            .conn
-            .query_row(
-                "SELECT name FROM participants WHERE (member_id = ?1 OR phone_number = ?1 OR LTRIM(phone_number, '+') = ?2) AND name != '' LIMIT 1",
-                params![identifier, clean],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        {
-            return name;
+        if !fb.is_empty() && !fb.eq_ignore_ascii_case("unknown") {
+            return fb.to_string();
         }
-        identifier.to_string()
+        id.to_string()
     }
 
     pub fn upsert_chat(&self, chat: &ChatRecord) -> Result<(), StorageError> {
@@ -555,6 +750,38 @@ impl Storage {
         } else {
             0
         };
+        let resolved_name = if effective_chat_type == 4 {
+            "My Notes".to_string()
+        } else if !chat.is_group && !chat.peer_number.trim().is_empty() {
+            self.resolve_display_name(&chat.peer_number, &chat.name)
+        } else {
+            chat.name.trim().to_string()
+        };
+        let existing_name: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM chats WHERE id = ?1",
+                params![chat.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let final_name = if let Some(ref ex) = existing_name {
+            if effective_chat_type == 4 {
+                "My Notes".to_string()
+            } else if !is_low_quality_name(ex) && is_low_quality_name(&resolved_name) {
+                // Never overwrite a real saved name with a phone number, EMID, or generic placeholder
+                ex.clone()
+            } else if !chat.is_group && !is_low_quality_name(ex) && resolved_name.is_empty() {
+                ex.clone()
+            } else if resolved_name.is_empty() || resolved_name == "You" {
+                ex.clone()
+            } else {
+                resolved_name
+            }
+        } else {
+            resolved_name
+        };
+
         self.conn.execute(
             r#"
             INSERT INTO chats (
@@ -562,18 +789,7 @@ impl Storage {
                 last_message_text, last_message_sender, last_message_time, unread_count, is_muted, is_pinned, member_count, chat_type
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
-                name = CASE
-                    WHEN excluded.name != ''
-                     AND excluded.name != 'You'
-                     AND NOT (
-                         chats.name != ''
-                         AND chats.name NOT LIKE 'Group #%'
-                         AND chats.name NOT LIKE 'Community #%'
-                         AND (excluded.name LIKE 'Group #%' OR excluded.name LIKE 'Community #%')
-                     )
-                    THEN excluded.name
-                    ELSE chats.name
-                END,
+                name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
                 avatar_download_id = CASE WHEN excluded.avatar_download_id != '' THEN excluded.avatar_download_id ELSE chats.avatar_download_id END,
                 avatar_local_path = CASE WHEN excluded.avatar_local_path != '' THEN excluded.avatar_local_path ELSE chats.avatar_local_path END,
                 last_message_text = CASE WHEN excluded.last_message_time >= chats.last_message_time AND excluded.last_message_text != '' THEN excluded.last_message_text ELSE chats.last_message_text END,
@@ -594,7 +810,7 @@ impl Storage {
                 if chat.is_group { 1 } else { 0 },
                 chat.group_id as i64,
                 chat.peer_number,
-                chat.name,
+                final_name,
                 chat.avatar_download_id,
                 chat.avatar_local_path,
                 chat.last_message_text,
@@ -641,16 +857,36 @@ impl Storage {
         Ok(())
     }
 
-    pub fn upsert_message(&self, m: &MessageRecord) -> Result<(), StorageError> {
+    pub fn upsert_message(&self, m: &MessageRecord) -> Result<bool, StorageError> {
         self.upsert_message_with_options(m, true)
     }
 
+    /// Upserts a message and returns `Ok(true)` if the message token was newly inserted,
+    /// or `Ok(false)` if a row with the same `token` already existed (deduplicating redeliveries).
     pub fn upsert_message_with_options(
         &self,
         m: &MessageRecord,
         increment_unread: bool,
-    ) -> Result<(), StorageError> {
-        let resolved_sender = self.resolve_display_name(&m.sender_id, &m.sender_name);
+    ) -> Result<bool, StorageError> {
+        let already_exists = if m.token != 0 {
+            self.conn
+                .query_row(
+                    "SELECT 1 FROM messages WHERE token = ?1 LIMIT 1",
+                    params![m.token as i64],
+                    |_| Ok(1i64),
+                )
+                .optional()?
+                .is_some()
+        } else {
+            false
+        };
+        let was_inserted = !already_exists;
+        let resolved_sender = if m.is_outgoing {
+            "You".to_string()
+        } else {
+            self.resolve_display_name(&m.sender_id, &m.sender_name)
+        };
+        let resolved_sender_is_good = !is_low_quality_name(&resolved_sender);
         self.conn.execute(
             r#"
             INSERT INTO messages (
@@ -669,7 +905,11 @@ impl Storage {
                     ) THEN ''
                     ELSE messages.body
                 END,
-                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                sender_name = CASE
+                    WHEN ?20 != 0 THEN excluded.sender_name
+                    WHEN messages.sender_name = '' THEN excluded.sender_name
+                    ELSE messages.sender_name
+                END,
                 media_type = CASE WHEN excluded.media_type != 0 THEN excluded.media_type ELSE messages.media_type END,
                 download_id = CASE WHEN excluded.download_id != '' THEN excluded.download_id ELSE messages.download_id END,
                 bucket = CASE WHEN excluded.bucket != '' THEN excluded.bucket ELSE messages.bucket END,
@@ -704,6 +944,7 @@ impl Storage {
                 m.lat as i64,
                 m.lon as i64,
                 m.duration as i64,
+                if resolved_sender_is_good || m.is_outgoing { 1 } else { 0 },
             ],
         )?;
 
@@ -713,7 +954,7 @@ impl Storage {
         } else {
             media_preview_label(m.media_type).to_string()
         };
-        let unread_delta = if increment_unread && !m.is_outgoing {
+        let unread_delta = if was_inserted && increment_unread && !m.is_outgoing {
             1
         } else {
             0
@@ -735,7 +976,7 @@ impl Storage {
                 unread_delta,
             ],
         )?;
-        Ok(())
+        Ok(was_inserted)
     }
 
     pub fn update_message_status(&self, token: u64, status: i8) -> Result<(), StorageError> {
@@ -1020,7 +1261,23 @@ impl Storage {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let mut chat = row?;
+            if !chat.is_group && chat.chat_type != 4 && is_low_quality_name(&chat.name) {
+                let resolved = self.resolve_display_name(&chat.peer_number, &chat.name);
+                if !is_low_quality_name(&resolved) {
+                    chat.name = resolved;
+                }
+            }
+            if !chat.last_message_sender.is_empty()
+                && chat.last_message_sender != "You"
+                && is_low_quality_name(&chat.last_message_sender)
+            {
+                let resolved = self.resolve_display_name(&chat.last_message_sender, "");
+                if !is_low_quality_name(&resolved) {
+                    chat.last_message_sender = resolved;
+                }
+            }
+            out.push(chat);
         }
         Ok(out)
     }
@@ -1101,6 +1358,14 @@ impl Storage {
         }
         // Return chronological order (oldest -> newest) for chat view
         out.reverse();
+        for msg in &mut out {
+            if !msg.is_outgoing && is_low_quality_name(&msg.sender_name) && !msg.sender_id.is_empty() {
+                let resolved = self.resolve_display_name(&msg.sender_id, &msg.sender_name);
+                if !is_low_quality_name(&resolved) {
+                    msg.sender_name = resolved;
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -1345,6 +1610,39 @@ impl Storage {
             entry.remove(pos);
         } else {
             entry.push(actor.to_string());
+        }
+        map.retain(|_, v| !v.is_empty());
+        let json = if map.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&map).unwrap_or_default()
+        };
+        self.conn.execute(
+            "UPDATE messages SET reactions = ?2 WHERE token = ?1",
+            params![token as i64, json],
+        )?;
+        Ok(Some(msg.chat_id))
+    }
+
+    pub fn set_message_reaction(
+        &self,
+        token: u64,
+        emoji: &str,
+        actor: &str,
+        active: bool,
+    ) -> Result<Option<String>, StorageError> {
+        let Some(msg) = self.get_message_by_token(token) else {
+            return Ok(None);
+        };
+        let mut map: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(&msg.reactions).unwrap_or_default();
+        if active {
+            let entry = map.entry(emoji.to_string()).or_default();
+            if !entry.iter().any(|x| x == actor) {
+                entry.push(actor.to_string());
+            }
+        } else if let Some(entry) = map.get_mut(emoji) {
+            entry.retain(|x| x != actor);
         }
         map.retain(|_, v| !v.is_empty());
         let json = if map.is_empty() {
@@ -1630,6 +1928,504 @@ impl Storage {
         }
         Ok(out)
     }
+
+    /// Idempotent startup auto-repair for `vitter.db`:
+    /// 1. Strips Viber MIDs mistakenly stored in `contacts.phone_number` (moving them to `member_id`).
+    /// 2. Merges cross-duplicate contacts (`c1.id == c2.member_id` or matching normalized phone),
+    ///    always preserving real human names over phone numbers or MIDs.
+    /// 3. Deletes empty phantom 1:1 chats left over from old `OP 413` responses and merges duplicate
+    ///    `peer:<mid>` + `peer:<phone>` chats for the same contact.
+    /// 4. Repairs low-quality (phone/MID/empty) names on 1:1 `chats`, `messages.sender_name`,
+    ///    `chats.last_message_sender`, and `participants.name` from the deduplicated `contacts` table.
+    pub fn repair_contacts_and_chat_names(&self) -> Result<(), StorageError> {
+        self.begin_transaction()?;
+        let res = self.repair_contacts_and_chat_names_inner();
+        match res {
+            Ok(()) => self.commit_transaction(),
+            Err(e) => {
+                let _ = self.rollback_transaction();
+                Err(e)
+            }
+        }
+    }
+
+    fn repair_contacts_and_chat_names_inner(&self) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, phone_number, member_id, name, avatar_download_id, avatar_local_path, is_blocked FROM contacts",
+        )?;
+        let mut all_contacts: Vec<ContactRecord> = stmt
+            .query_map([], |r| {
+                Ok(ContactRecord {
+                    id: r.get(0)?,
+                    phone_number: r.get(1)?,
+                    member_id: r.get(2)?,
+                    name: r.get(3)?,
+                    avatar_download_id: r.get(4)?,
+                    avatar_local_path: r.get(5).unwrap_or_default(),
+                    is_blocked: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        for c in &mut all_contacts {
+            if is_viber_mid(&c.phone_number) {
+                if c.member_id.trim().is_empty() {
+                    c.member_id = c.phone_number.trim().to_string();
+                }
+                c.phone_number.clear();
+            }
+            if is_viber_mid(&c.id) && c.member_id.trim().is_empty() {
+                c.member_id = c.id.trim().to_string();
+            }
+            if c.phone_number.trim().is_empty() && is_phone_like(&c.id) {
+                c.phone_number = c.id.trim().to_string();
+            }
+            if is_viber_mid(&c.name) {
+                c.name.clear();
+            }
+        }
+
+        // Union-Find clustering across id, member_id, and normalized phone digits.
+        let n = all_contacts.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+
+        let mut key_owner: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(n * 3);
+        for (idx, c) in all_contacts.iter().enumerate() {
+            let mut keys: Vec<String> = Vec::new();
+            if !c.id.trim().is_empty() {
+                keys.push(format!("raw:{}", c.id.trim()));
+                let d = normalize_phone_digits(&c.id);
+                if !d.is_empty() {
+                    keys.push(format!("ph:{d}"));
+                }
+            }
+            if !c.member_id.trim().is_empty() {
+                keys.push(format!("mid:{}", c.member_id.trim()));
+                keys.push(format!("raw:{}", c.member_id.trim()));
+            }
+            if !c.phone_number.trim().is_empty() {
+                keys.push(format!("raw:{}", c.phone_number.trim()));
+                let d = normalize_phone_digits(&c.phone_number);
+                if !d.is_empty() {
+                    keys.push(format!("ph:{d}"));
+                }
+            }
+            for k in keys {
+                if let Some(&prev) = key_owner.get(&k) {
+                    union(&mut parent, prev, idx);
+                } else {
+                    key_owner.insert(k, idx);
+                }
+            }
+        }
+
+        let mut clusters: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for idx in 0..n {
+            let r = find(&mut parent, idx);
+            clusters.entry(r).or_default().push(idx);
+        }
+
+        for indices in clusters.values() {
+            let needs_rewrite = indices.len() > 1
+                || indices.iter().any(|&i| {
+                    let c = &all_contacts[i];
+                    c.phone_number.ends_with('=')
+                        || (c.phone_number.is_empty() && is_phone_like(&c.id))
+                        || is_viber_mid(&c.name)
+                });
+            if !needs_rewrite {
+                continue;
+            }
+            let mut best_phone = String::new();
+            let mut best_mid = String::new();
+            let mut best_name = String::new();
+            let mut best_av_dl = String::new();
+            let mut best_av_local = String::new();
+            let mut blocked = false;
+
+            for &i in indices {
+                let c = &all_contacts[i];
+                if !c.phone_number.is_empty() && !is_viber_mid(&c.phone_number) {
+                    if best_phone.is_empty()
+                        || (c.phone_number.starts_with('+') && !best_phone.starts_with('+'))
+                    {
+                        best_phone = c.phone_number.clone();
+                    }
+                }
+                if !c.member_id.is_empty() && best_mid.is_empty() {
+                    best_mid = c.member_id.clone();
+                }
+                let candidate_name = c.name.trim();
+                if !candidate_name.is_empty() {
+                    if is_low_quality_name(&best_name) && !is_low_quality_name(candidate_name) {
+                        best_name = candidate_name.to_string();
+                    } else if best_name.is_empty() {
+                        best_name = candidate_name.to_string();
+                    }
+                }
+                if !c.avatar_download_id.is_empty() && best_av_dl.is_empty() {
+                    best_av_dl = c.avatar_download_id.clone();
+                }
+                if !c.avatar_local_path.is_empty() && best_av_local.is_empty() {
+                    best_av_local = c.avatar_local_path.clone();
+                }
+                if c.is_blocked {
+                    blocked = true;
+                }
+            }
+
+            let canonical_id = if !best_phone.is_empty() {
+                best_phone.clone()
+            } else if !best_mid.is_empty() {
+                best_mid.clone()
+            } else {
+                all_contacts[indices[0]].id.clone()
+            };
+
+            for &i in indices {
+                let old_id = &all_contacts[i].id;
+                if old_id != &canonical_id {
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM contacts WHERE id = ?1", params![old_id]);
+                }
+            }
+            self.conn.execute(
+                r#"
+                INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id, avatar_local_path, is_blocked)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(id) DO UPDATE SET
+                    phone_number = excluded.phone_number,
+                    member_id = excluded.member_id,
+                    name = excluded.name,
+                    avatar_download_id = excluded.avatar_download_id,
+                    avatar_local_path = excluded.avatar_local_path,
+                    is_blocked = excluded.is_blocked
+                "#,
+                params![
+                    canonical_id,
+                    best_phone,
+                    best_mid,
+                    best_name,
+                    best_av_dl,
+                    best_av_local,
+                    if blocked { 1 } else { 0 },
+                ],
+            )?;
+        }
+
+        // Remove empty phantom 1:1 chats left over from old OP 413 bug.
+        let _ = self.conn.execute(
+            r#"
+            DELETE FROM chats
+            WHERE is_group = 0
+              AND chat_type = 0
+              AND last_message_time = 0
+              AND last_message_text = ''
+              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = chats.id LIMIT 1)
+            "#,
+            [],
+        );
+
+        // Merge duplicate 1:1 chats (`peer:<mid>` vs `peer:<phone>`) belonging to the same contact.
+        let mut peer_stmt = self.conn.prepare(
+            "SELECT id, peer_number, name, avatar_download_id, avatar_local_path, last_message_time, unread_count, is_muted, is_pinned, is_archived FROM chats WHERE is_group = 0 AND chat_type != 4",
+        )?;
+        let peer_chats: Vec<(String, String, String, String, String, i64, i64, i64, i64, i64)> =
+            peer_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })?
+                .filter_map(Result::ok)
+                .collect();
+        drop(peer_stmt);
+
+        let mut canonical_groups: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, (_cid, peer, ..)) in peer_chats.iter().enumerate() {
+            let canon = if let Some(phone) = self.resolve_phone_by_mid(peer) {
+                let d = normalize_phone_digits(&phone);
+                if !d.is_empty() {
+                    format!("ph:{d}")
+                } else {
+                    format!("raw:{phone}")
+                }
+            } else {
+                let d = normalize_phone_digits(peer);
+                if !d.is_empty() {
+                    format!("ph:{d}")
+                } else {
+                    format!("raw:{peer}")
+                }
+            };
+            canonical_groups.entry(canon).or_default().push(idx);
+        }
+
+        for idxs in canonical_groups.values() {
+            if idxs.len() <= 1 {
+                continue;
+            }
+            let mut sorted = idxs.clone();
+            sorted.sort_by(|&a, &b| {
+                peer_chats[b]
+                    .5
+                    .cmp(&peer_chats[a].5)
+                    .then_with(|| is_phone_like(&peer_chats[b].1).cmp(&is_phone_like(&peer_chats[a].1)))
+            });
+            let keep_idx = sorted[0];
+            let keep_id = &peer_chats[keep_idx].0;
+            let mut best_name = peer_chats[keep_idx].2.clone();
+            let mut best_av_dl = peer_chats[keep_idx].3.clone();
+            let mut best_av_local = peer_chats[keep_idx].4.clone();
+            let mut total_unread = peer_chats[keep_idx].6;
+            let mut is_muted = peer_chats[keep_idx].7;
+            let mut is_pinned = peer_chats[keep_idx].8;
+            let mut is_archived = peer_chats[keep_idx].9;
+
+            for &dup_idx in &sorted[1..] {
+                let dup_id = &peer_chats[dup_idx].0;
+                if is_low_quality_name(&best_name) && !is_low_quality_name(&peer_chats[dup_idx].2) {
+                    best_name = peer_chats[dup_idx].2.clone();
+                }
+                if best_av_dl.is_empty() && !peer_chats[dup_idx].3.is_empty() {
+                    best_av_dl = peer_chats[dup_idx].3.clone();
+                }
+                if best_av_local.is_empty() && !peer_chats[dup_idx].4.is_empty() {
+                    best_av_local = peer_chats[dup_idx].4.clone();
+                }
+                total_unread += peer_chats[dup_idx].6;
+                is_muted = is_muted.max(peer_chats[dup_idx].7);
+                is_pinned = is_pinned.max(peer_chats[dup_idx].8);
+                is_archived = is_archived.min(peer_chats[dup_idx].9);
+
+                let _ = self.conn.execute(
+                    "UPDATE messages SET chat_id = ?1 WHERE chat_id = ?2",
+                    params![keep_id, dup_id],
+                );
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM chats WHERE id = ?1", params![dup_id]);
+            }
+
+            let _ = self.conn.execute(
+                "UPDATE chats SET name = ?2, avatar_download_id = ?3, avatar_local_path = ?4, unread_count = ?5, is_muted = ?6, is_pinned = ?7, is_archived = ?8 WHERE id = ?1",
+                params![keep_id, best_name, best_av_dl, best_av_local, total_unread, is_muted, is_pinned, is_archived],
+            );
+            let _ = self.refresh_chat_last_message(keep_id);
+        }
+
+        // Repair low-quality names on all 1:1 chats & chat last_message_sender.
+        let mut cstmt = self.conn.prepare(
+            "SELECT id, is_group, chat_type, peer_number, name, last_message_sender FROM chats",
+        )?;
+        let chat_rows: Vec<(String, bool, i64, String, String, String)> = cstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        drop(cstmt);
+
+        for (cid, is_group, chat_type, peer, cur_name, cur_last_sender) in chat_rows {
+            if !is_group && chat_type != 4 && is_low_quality_name(&cur_name) {
+                let resolved = self.resolve_display_name(&peer, "");
+                if !is_low_quality_name(&resolved) {
+                    let _ = self.conn.execute(
+                        "UPDATE chats SET name = ?2 WHERE id = ?1",
+                        params![cid, resolved],
+                    );
+                }
+            }
+            if !cur_last_sender.is_empty()
+                && cur_last_sender != "You"
+                && is_low_quality_name(&cur_last_sender)
+            {
+                let resolved = self.resolve_display_name(&cur_last_sender, "");
+                if !is_low_quality_name(&resolved) {
+                    let _ = self.conn.execute(
+                        "UPDATE chats SET last_message_sender = ?2 WHERE id = ?1",
+                        params![cid, resolved],
+                    );
+                }
+            }
+        }
+
+        // Repair low-quality sender_name in messages where a real contact name exists.
+        let mut sstmt = self.conn.prepare(
+            "SELECT DISTINCT sender_id, sender_name FROM messages WHERE is_outgoing = 0 AND sender_id != ''",
+        )?;
+        let sender_pairs: Vec<(String, String)> = sstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(sstmt);
+
+        for (sid, sname) in sender_pairs {
+            if is_low_quality_name(&sname) {
+                let resolved = self.resolve_display_name(&sid, "");
+                if !is_low_quality_name(&resolved) {
+                    let _ = self.conn.execute(
+                        "UPDATE messages SET sender_name = ?3 WHERE is_outgoing = 0 AND sender_id = ?1 AND sender_name = ?2",
+                        params![sid, sname, resolved],
+                    );
+                }
+            }
+        }
+
+        // Repair low-quality names in participants.
+        let mut pstmt = self
+            .conn
+            .prepare("SELECT chat_id, member_id, phone_number, name FROM participants")?;
+        let part_rows: Vec<(String, String, String, String)> = pstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(pstmt);
+
+        for (cid, mid, phone, pname) in part_rows {
+            if is_low_quality_name(&pname) {
+                let key = if !phone.is_empty() { &phone } else { &mid };
+                let resolved = self.resolve_display_name(key, "");
+                if !is_low_quality_name(&resolved) {
+                    let _ = self.conn.execute(
+                        "UPDATE participants SET name = ?3 WHERE chat_id = ?1 AND member_id = ?2",
+                        params![cid, mid, resolved],
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// True if `s` looks like a base64 Viber MemberID / EMID (e.g. `ABC123xyz+0=`).
+pub fn is_viber_mid(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 8
+        && t.ends_with('=')
+        && !t.contains(char::is_whitespace)
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+/// True if `s` is formatted as a phone number (e.g. `+375291234567`, `375 29 123-45-67`).
+pub fn is_phone_like(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut digits = 0usize;
+    for ch in t.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(ch, '+' | '-' | ' ' | '(' | ')' | '.') {
+            return false;
+        }
+    }
+    digits >= 7
+}
+
+/// Extracts digits if `s` looks like a phone number; empty string otherwise.
+pub fn normalize_phone_digits(s: &str) -> String {
+    if !is_phone_like(s) {
+        return String::new();
+    }
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// True if `s` is empty, generic (`Unknown`, `You`, `Group #...`), a phone number, or a Viber MID/EMID.
+pub fn is_low_quality_name(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.eq_ignore_ascii_case("unknown")
+        || t.eq_ignore_ascii_case("you")
+        || t.eq_ignore_ascii_case("viber user")
+    {
+        return true;
+    }
+    if t.starts_with("Group #")
+        || t.starts_with("Community #")
+        || t.starts_with("peer:")
+        || t.starts_with("group:")
+    {
+        return true;
+    }
+    is_viber_mid(t) || is_phone_like(t)
+}
+
+fn choose_contact_name(
+    existing_name: &str,
+    incoming_name: &str,
+    authoritative_phonebook: bool,
+) -> String {
+    let ex = existing_name.trim();
+    let inc = incoming_name.trim();
+    if authoritative_phonebook {
+        if !is_low_quality_name(inc) {
+            return inc.to_string();
+        }
+        if !ex.is_empty() {
+            return ex.to_string();
+        }
+        if !is_viber_mid(inc) {
+            return inc.to_string();
+        }
+        return String::new();
+    }
+    // Non-authoritative source (incoming message, OP 413, OP 265, group roster):
+    // NEVER overwrite a real saved name!
+    if !is_low_quality_name(ex) {
+        return ex.to_string();
+    }
+    if !is_low_quality_name(inc) {
+        return inc.to_string();
+    }
+    if !ex.is_empty() && !is_viber_mid(ex) {
+        return ex.to_string();
+    }
+    if !is_viber_mid(inc) {
+        return inc.to_string();
+    }
+    String::new()
 }
 
 /// Returns true when a direct chat peer identifier looks like an official/business sender
@@ -1751,6 +2547,149 @@ mod tests {
         assert!(db.list_chats().unwrap()[0].is_archived);
         db.delete_message(1002).unwrap();
         assert!(db.get_message_by_token(1002).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contact_name_preservation_dedup_and_db_repair() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_storage_repair_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Storage::open(&dir.join("test.db")).unwrap();
+
+        // 1. Authoritative phonebook saves "Мама"
+        db.upsert_phonebook_contact(&ContactRecord {
+            id: "+375291234567".into(),
+            phone_number: "+375291234567".into(),
+            member_id: "AbCdEf12345=".into(),
+            name: "Мама".into(),
+            avatar_download_id: "av1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 2. Non-authoritative packet (e.g. OP 306 / OP 413) arrives with phone or alias -> must NOT overwrite "Мама"
+        db.upsert_contact(&ContactRecord {
+            id: "AbCdEf12345=".into(),
+            phone_number: "+375291234567".into(),
+            member_id: "AbCdEf12345=".into(),
+            name: "+375291234567".into(),
+            avatar_download_id: "av2".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_contact(&ContactRecord {
+            id: "AbCdEf12345=".into(),
+            phone_number: "AbCdEf12345=".into(),
+            member_id: "AbCdEf12345=".into(),
+            name: "PublicAlias".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let contacts = db.list_contacts().unwrap();
+        assert_eq!(contacts.len(), 1, "must merge into single contact row");
+        assert_eq!(contacts[0].name, "Мама");
+        assert_eq!(contacts[0].phone_number, "+375291234567");
+        assert_eq!(contacts[0].member_id, "AbCdEf12345=");
+        assert_eq!(contacts[0].avatar_download_id, "av2");
+
+        // 3. resolve_display_name must prefer "Мама" even if wire fallback is a phone number or MID
+        assert_eq!(
+            db.resolve_display_name("+375291234567", "+375291234567"),
+            "Мама"
+        );
+        assert_eq!(db.resolve_display_name("AbCdEf12345=", "AbCdEf12345="), "Мама");
+
+        // 4. upsert_chat must not overwrite "Мама" with a phone number
+        db.upsert_chat(&ChatRecord {
+            id: "peer:+375291234567".into(),
+            peer_number: "+375291234567".into(),
+            name: "+375291234567".into(),
+            last_message_time: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db.list_chats().unwrap()[0].name, "Мама");
+
+        // 5. upsert_message_with_options returns true on insert, false on duplicate token (no double unread!)
+        let first = db
+            .upsert_message_with_options(
+                &MessageRecord {
+                    token: 5555,
+                    chat_id: "peer:+375291234567".into(),
+                    sender_id: "+375291234567".into(),
+                    sender_name: "+375291234567".into(),
+                    body: "Привет".into(),
+                    timestamp: 2000,
+                    is_outgoing: false,
+                    status: 2,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let second = db
+            .upsert_message_with_options(
+                &MessageRecord {
+                    token: 5555,
+                    chat_id: "peer:+375291234567".into(),
+                    sender_id: "+375291234567".into(),
+                    sender_name: "+375291234567".into(),
+                    body: "Привет".into(),
+                    timestamp: 2000,
+                    is_outgoing: false,
+                    status: 2,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(first);
+        assert!(!second);
+        assert_eq!(db.list_chats().unwrap()[0].unread_count, 1);
+        assert_eq!(db.get_message_by_token(5555).unwrap().sender_name, "Мама");
+
+        // 6. Simulate corrupted legacy DB: cross-duplicate contacts, MID in phone_number, duplicate chats, phantom chat
+        db.conn
+            .execute_batch(
+                r#"
+                INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
+                VALUES ('ZxYwVu98765=', 'ZxYwVu98765=', '', '+375299998877', '');
+                INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
+                VALUES ('+375299998877', '+375299998877', 'ZxYwVu98765=', 'Папа', 'av_papa');
+                INSERT INTO chats (id, is_group, group_id, peer_number, name, last_message_text, last_message_sender, last_message_time, chat_type)
+                VALUES ('peer:ZxYwVu98765=', 0, 0, 'ZxYwVu98765=', '+375299998877', 'Old', '+375299998877', 100, 0);
+                INSERT INTO chats (id, is_group, group_id, peer_number, name, last_message_text, last_message_sender, last_message_time, chat_type)
+                VALUES ('peer:+375299998877', 0, 0, '+375299998877', '+375299998877', 'New', '+375299998877', 200, 0);
+                INSERT INTO chats (id, is_group, group_id, peer_number, name, last_message_text, last_message_sender, last_message_time, chat_type)
+                VALUES ('peer:+375290000000', 0, 0, '+375290000000', 'Phantom', '', '', 0, 0);
+                INSERT INTO messages (token, chat_id, sender_id, sender_name, body, timestamp, is_outgoing)
+                VALUES (7771, 'peer:ZxYwVu98765=', '+375299998877', '+375299998877', 'Old', 100, 0);
+                INSERT INTO messages (token, chat_id, sender_id, sender_name, body, timestamp, is_outgoing)
+                VALUES (7772, 'peer:+375299998877', '+375299998877', '+375299998877', 'New', 200, 0);
+                "#,
+            )
+            .unwrap();
+
+        db.repair_contacts_and_chat_names().unwrap();
+
+        let all_c = db.list_contacts().unwrap();
+        assert_eq!(all_c.len(), 2, "cross-duplicate contacts must be merged");
+        let papa = all_c.iter().find(|c| c.name == "Папа").expect("Папа preserved");
+        assert_eq!(papa.phone_number, "+375299998877");
+        assert_eq!(papa.member_id, "ZxYwVu98765=");
+
+        let chats = db.list_chats().unwrap();
+        assert_eq!(chats.len(), 2, "phantom chat deleted and duplicate chats merged");
+        let papa_chat = chats.iter().find(|c| c.name == "Папа").expect("Папа chat repaired");
+        assert_eq!(papa_chat.last_message_sender, "Папа");
+        let msgs = db.list_messages(&papa_chat.id, 10, None).unwrap();
+        assert_eq!(msgs.len(), 2, "messages from duplicate chat moved into surviving chat");
+        assert!(msgs.iter().all(|m| m.sender_name == "Папа"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
