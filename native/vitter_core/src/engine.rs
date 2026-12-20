@@ -115,6 +115,7 @@ enum Command {
         chat_id: String,
         token: u64,
         for_everyone: bool,
+        silent: bool,
     },
     ForwardMessage {
         from_token: u64,
@@ -560,11 +561,12 @@ impl VitterEngine {
         });
     }
 
-    pub fn delete_message(&self, chat_id: String, token: u64, for_everyone: bool) {
+    pub fn delete_message(&self, chat_id: String, token: u64, for_everyone: bool, silent: bool) {
         let _ = self.cmd_tx.send(Command::DeleteMessage {
             chat_id,
             token,
             for_everyone,
+            silent,
         });
     }
 
@@ -1862,6 +1864,7 @@ async fn handle_command(
             chat_id,
             token,
             for_everyone,
+            silent,
         } => {
             if for_everyone {
                 if let Some(sn) = conn.as_mut() {
@@ -1874,11 +1877,11 @@ async fn handle_command(
                     } else {
                         (resolve_outgoing_peer(shared, &chat_id), 0)
                     };
-                    let body = encode_delete_message(active_udid, seq, &peer, gid, token, 0, false);
+                    let body = encode_delete_message(active_udid, seq, &peer, gid, token, 0, silent);
                     let res = sn.send_packet(OP_DELETE_MESSAGE, seq, 0, &body).await;
                     trace_log(
                         shared,
-                        &format!("TX_DELETE_360: gid={gid} tok={token} ok={}", res.is_ok()),
+                        &format!("TX_DELETE_360: gid={gid} tok={token} silent={silent} ok={}", res.is_ok()),
                     );
                 }
             }

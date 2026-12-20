@@ -416,10 +416,12 @@ pub unsafe extern "C" fn vitter_command(
             0
         }
         "delete_message" => {
+            let silent = v.get("silent").and_then(|x| x.as_bool()).unwrap_or(true);
             eng.delete_message(
                 str_field("chat_id"),
                 u64_field("token"),
                 bool_field("for_everyone"),
+                silent,
             );
             0
         }

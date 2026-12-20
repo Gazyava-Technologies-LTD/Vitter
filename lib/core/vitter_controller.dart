@@ -54,6 +54,7 @@ class VitterController extends ChangeNotifier {
   Locale? _localeOverride;
   bool _hideOwnPhone = false;
   bool _hideOthersPhones = false;
+  bool _deleteWithoutTrace = true;
   bool _autoDownloadPhotos = true;
   bool _autoDownloadVideos = false;
   bool _notificationsEnabled = true;
@@ -92,6 +93,7 @@ class VitterController extends ChangeNotifier {
   Locale? get localeOverride => _localeOverride;
   bool get hideOwnPhone => _hideOwnPhone;
   bool get hideOthersPhones => _hideOthersPhones;
+  bool get deleteWithoutTrace => _deleteWithoutTrace;
   bool get autoDownloadPhotos => _autoDownloadPhotos;
   bool get autoDownloadVideos => _autoDownloadVideos;
   bool get notificationsEnabled => _notificationsEnabled;
@@ -214,6 +216,13 @@ class VitterController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setDeleteWithoutTrace(bool value) {
+    if (_deleteWithoutTrace == value) return;
+    _deleteWithoutTrace = value;
+    _saveUiPrefs();
+    notifyListeners();
+  }
+
   void setAutoDownloadPhotos(bool value) {
     if (_autoDownloadPhotos == value) return;
     _autoDownloadPhotos = value;
@@ -332,6 +341,7 @@ class VitterController extends ChangeNotifier {
         if (decoded is Map<String, dynamic>) {
           _hideOwnPhone = decoded['hide_own_phone'] == true;
           _hideOthersPhones = decoded['hide_others_phones'] == true;
+          _deleteWithoutTrace = decoded['delete_without_trace'] != false;
           _autoDownloadPhotos = decoded['auto_download_photos'] != false;
           _autoDownloadVideos = decoded['auto_download_videos'] == true;
           _notificationsEnabled = decoded['notifications_enabled'] != false;
@@ -381,6 +391,7 @@ class VitterController extends ChangeNotifier {
         jsonEncode({
           'hide_own_phone': _hideOwnPhone,
           'hide_others_phones': _hideOthersPhones,
+          'delete_without_trace': _deleteWithoutTrace,
           'auto_download_photos': _autoDownloadPhotos,
           'auto_download_videos': _autoDownloadVideos,
           'notifications_enabled': _notificationsEnabled,
@@ -1428,6 +1439,7 @@ class VitterController extends ChangeNotifier {
       'chat_id': chatId,
       'token': msg.tokenInt,
       'for_everyone': forEveryone,
+      'silent': _deleteWithoutTrace,
     });
   }
 

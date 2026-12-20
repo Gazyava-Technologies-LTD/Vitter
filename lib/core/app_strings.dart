@@ -128,6 +128,11 @@ class AppStrings {
   String get hideOthersPhonesDesc => isRu
       ? 'Скрывает номера собеседников в чатах, контактах и профилях'
       : 'Hides contact phone numbers in chats, contacts, and profiles';
+  String get deleteWithoutTraceTitle =>
+      isRu ? 'Удалять без следа' : 'Delete without a trace';
+  String get deleteWithoutTraceDesc => isRu
+      ? 'При удалении для всех не оставляет уведомление «Сообщение удалено» (как в патче Morphe)'
+      : 'Deletes messages for everyone silently with no deleted-message notice';
   String get phoneHiddenLabel => isRu ? 'Номер скрыт' : 'Phone hidden';
   String get showPhoneTooltip => isRu ? 'Показать номер' : 'Show phone number';
   String get hidePhoneTooltip => isRu ? 'Скрыть номер' : 'Hide phone number';

@@ -181,6 +181,13 @@ class _SettingsPageState extends State<SettingsPage> {
                           value: ctrl.hideOthersPhones,
                           onChanged: ctrl.setHideOthersPhones,
                         ),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.auto_delete_rounded),
+                          title: Text(tr.deleteWithoutTraceTitle),
+                          subtitle: Text(tr.deleteWithoutTraceDesc),
+                          value: ctrl.deleteWithoutTrace,
+                          onChanged: ctrl.setDeleteWithoutTrace,
+                        ),
                       ],
                     ),
                   ),
