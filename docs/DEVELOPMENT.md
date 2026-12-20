@@ -15,9 +15,9 @@
   ```
 
 ### Linux / macOS
-- На Debian и Ubuntu установите `clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev dpkg-deb`.
-- На Arch Linux установите `base-devel clang cmake ninja gtk3`.
-- На macOS установите Xcode Command Line Tools.
+- На Debian и Ubuntu установите `clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev dpkg-deb libsecret-tools` (`secret-tool` используется для хранения мастер-ключа в GNOME Keyring / KWallet).
+- На Arch Linux установите `base-devel clang cmake ninja gtk3 libsecret`.
+- На macOS установите Xcode Command Line Tools (для хранения мастер-ключа используется системный macOS Keychain).
 
 ## Сборка и запуск в режиме разработки
 
@@ -64,7 +64,7 @@
 
 ## Рабочие файлы приложения
 
-Данные аккаунта, база сообщений `vitter.db`, ключи `e2ee.json`, настройки `ui_prefs.json`, черновики `drafts.json` и кэш медиафайлов хранятся в пользовательском каталоге `ApplicationSupport/vitter` (через `path_provider`), отдельно от репозитория.
+Данные аккаунта, база сообщений `vitter.db` (с зашифрованным `account.device_key_hex`), зашифрованный `e2ee_state.json`, настройки `ui_prefs.json`, черновики `drafts.json` и кэш медиафайлов хранятся в пользовательском каталоге `ApplicationSupport/vitter` (через `path_provider`), отдельно от репозитория. Мастер-ключ защищён Win32 DPAPI (`vitter.key.dpapi`) на Windows, macOS Keychain на macOS и Freedesktop Secret Service на Linux.
 
 ## Проверки качества
 

@@ -19,7 +19,10 @@ use crate::crypto::{
     decode_device_key_hex, decode_udid_hex, generate_udid, QrKeyPair, SecureChannel,
     PREREG_USER_KEY,
 };
-use crate::e2ee::{decrypt_secret_sync_291, decrypt_viber_file, parse_download_ep, E2eeState};
+use crate::e2ee::{
+    decrypt_secret_sync_291, decrypt_viber_file, decrypt_viber_file_legacy_zero_tag,
+    parse_download_ep, E2eeState,
+};
 use crate::history_import::import_history_zip_with_progress;
 use crate::messages::*;
 use crate::storage::{
@@ -358,7 +361,16 @@ impl VitterEngine {
             Ok(state) => (state, None),
             Err(e) => (E2eeState::default(), Some(e.to_string())),
         };
-        let mut saved_acc = storage.load_account()?.unwrap_or_default();
+        let (mut saved_acc, account_unlock_err) = match storage.load_account() {
+            Ok(opt) => (opt.unwrap_or_default(), None),
+            Err(crate::storage::StorageError::Keystore(e)) => (
+                AccountState::default(),
+                Some(format!(
+                    "Encrypted device keys could not be unlocked on this machine ({e}). Please re-link via QR code."
+                )),
+            ),
+            Err(e) => return Err(e.into()),
+        };
         if let Some((cname, av_dl, av_local)) =
             storage.lookup_self_profile(&saved_acc.phone_number, &saved_acc.member_id)
         {
@@ -383,6 +395,14 @@ impl VitterEngine {
             }
         }
 
+        let startup_key_err = account_unlock_err.or_else(|| {
+            e2ee_load_err.map(|e| {
+                format!(
+                    "Encrypted E2EE keyring could not be unlocked (backup saved: {e}). Re-link device if messages fail to decrypt."
+                )
+            })
+        });
+
         let status = EngineStatus {
             state: if saved_acc.activated {
                 "connecting".into()
@@ -397,17 +417,17 @@ impl VitterEngine {
             avatar_download_id: saved_acc.avatar_download_id.clone(),
             avatar_local_path: saved_acc.avatar_local_path.clone(),
             qr_uri: String::new(),
-            last_error: e2ee_load_err.clone().unwrap_or_default(),
+            last_error: startup_key_err.clone().unwrap_or_default(),
             needs_metadata_resync: storage.needs_metadata_resync(),
         };
 
         let events = Arc::new(Mutex::new(VecDeque::new()));
-        if let Some(ref err_msg) = e2ee_load_err {
+        if let Some(ref err_msg) = startup_key_err {
             events
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push_back(CoreEvent::Error {
-                    message: format!("E2EE keyring error (backup saved): {err_msg}"),
+                    message: err_msg.clone(),
                 });
         }
 
@@ -2607,7 +2627,49 @@ async fn handle_command(
                         let final_bytes = if is_known_media_magic(&raw_bytes) {
                             raw_bytes
                         } else if let Some((key, tag)) = parse_enc_params_hex(&enc_params_hex) {
-                            decrypt_viber_file(&key, &raw_bytes, &tag).unwrap_or(raw_bytes)
+                            match decrypt_viber_file(&key, &raw_bytes, &tag) {
+                                Ok(pt) => pt,
+                                Err(_) if tag.iter().all(|&b| b == 0) => {
+                                    let legacy_pt =
+                                        decrypt_viber_file_legacy_zero_tag(&key, &raw_bytes);
+                                    if is_known_media_magic(&legacy_pt) {
+                                        trace_log(
+                                            &shared_bg,
+                                            &format!(
+                                                "WARN_LEGACY_ZERO_TAG_MEDIA: dl={download_id}"
+                                            ),
+                                        );
+                                        legacy_pt
+                                    } else {
+                                        trace_log(
+                                            &shared_bg,
+                                            &format!(
+                                                "ERR_MEDIA_MAC_FAILED: dl={download_id} zero_tag_non_media"
+                                            ),
+                                        );
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.in_flight_downloads.remove(&download_id);
+                                            s.push_event(CoreEvent::MediaDownloadFailed {
+                                                download_id: download_id.clone(),
+                                            });
+                                        }
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    trace_log(
+                                        &shared_bg,
+                                        &format!("ERR_MEDIA_MAC_FAILED: dl={download_id} err={e}"),
+                                    );
+                                    if let Ok(mut s) = shared_bg.lock() {
+                                        s.in_flight_downloads.remove(&download_id);
+                                        s.push_event(CoreEvent::MediaDownloadFailed {
+                                            download_id: download_id.clone(),
+                                        });
+                                    }
+                                    return;
+                                }
+                            }
                         } else {
                             raw_bytes
                         };
@@ -5065,7 +5127,42 @@ async fn handle_incoming_packet(
                             let final_bytes = if is_known_media_magic(&raw_bytes) {
                                 raw_bytes
                             } else if let Some((key, tag)) = parse_enc_params_hex(&enc_params_hex) {
-                                decrypt_viber_file(&key, &raw_bytes, &tag).unwrap_or(raw_bytes)
+                                match decrypt_viber_file(&key, &raw_bytes, &tag) {
+                                    Ok(pt) => pt,
+                                    Err(_) if tag.iter().all(|&b| b == 0) => {
+                                        let legacy_pt =
+                                            decrypt_viber_file_legacy_zero_tag(&key, &raw_bytes);
+                                        if is_known_media_magic(&legacy_pt) {
+                                            trace_log(
+                                                &shared,
+                                                &format!(
+                                                    "WARN_LEGACY_ZERO_TAG_MEDIA: dl={}",
+                                                    it.download_id
+                                                ),
+                                            );
+                                            legacy_pt
+                                        } else {
+                                            trace_log(
+                                                &shared,
+                                                &format!(
+                                                    "ERR_MEDIA_MAC_FAILED: dl={} zero_tag_non_media",
+                                                    it.download_id
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        trace_log(
+                                            &shared,
+                                            &format!(
+                                                "ERR_MEDIA_MAC_FAILED: dl={} err={e}",
+                                                it.download_id
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                }
                             } else {
                                 raw_bytes
                             };

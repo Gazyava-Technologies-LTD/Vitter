@@ -1,10 +1,17 @@
 //! Authenticated at-rest encryption for Vitter secrets (`e2ee_state.json`, `account.device_key_hex`).
 //!
-//! - Uses a random 32-byte master key per `data_dir`, sealed with Windows DPAPI (`CryptProtectData`
-//!   + `CRYPTPROTECT_UI_FORBIDDEN`) on Windows, or stored with `0600` permissions on Unix.
-//! - Encrypts payloads with AES-256-GCM and a fresh 96-bit random nonce per write:
-//!   `b"VIT1" || nonce[12] || aes256_gcm_ciphertext_with_16b_tag`.
-//! - Writes files atomically (temp file -> `sync_all()` -> `rename()`).
+//! Where the 256-bit KEK (Key Encryption Key) lives per platform:
+//! - **Windows**: wrapped with Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`,
+//!   `CRYPTPROTECT_UI_FORBIDDEN`, domain entropy `VitterKeystoreV1`) and stored in `vitter.key.dpapi`.
+//! - **macOS**: stored in the user's macOS Keychain (`security` CLI via stdin, service
+//!   `ltd.gazyava.vitter`), with `0600` keyfile fallback only in headless environments without Keychain.
+//! - **Linux**: stored in Freedesktop Secret Service / `libsecret` (`secret-tool` via stdin,
+//!   GNOME Keyring / KWallet, service `ltd.gazyava.vitter`), with `0600` keyfile fallback only if
+//!   no D-Bus Secret Service daemon is available.
+//!
+//! Payloads are encrypted with AES-256-GCM and a fresh 96-bit random nonce per write:
+//! `b"VIT1" || nonce[12] || aes256_gcm_ciphertext_with_16b_tag`.
+//! Files are written atomically (temp file -> `sync_all()` -> `rename()` -> parent dir `fsync` on Unix).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -204,6 +211,15 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error>
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+
+    // Ensure the directory entry update is durable across power loss on POSIX filesystems.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir_handle) = std::fs::File::open(parent) {
+            let _ = dir_handle.sync_all();
+        }
+    }
+
     Ok(())
 }
 
@@ -217,6 +233,138 @@ pub fn restrict_file_permissions(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_keyring {
+    use super::KeystoreError;
+    use crate::crypto::sha256;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const SERVICE: &str = "ltd.gazyava.vitter";
+
+    fn account_id_for_dir(data_dir: &Path) -> String {
+        let canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        hex::encode(sha256(canon.to_string_lossy().as_bytes()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn load_key(data_dir: &Path) -> Option<[u8; 32]> {
+        let acct = account_id_for_dir(data_dir);
+        let out = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SERVICE, "-a", &acct, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let hex_s = String::from_utf8(out.stdout).ok()?;
+        let bytes = hex::decode(hex_s.trim()).ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        Some(key)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn store_key(data_dir: &Path, key: &[u8; 32]) -> Result<(), KeystoreError> {
+        let acct = account_id_for_dir(data_dir);
+        let hex_key = hex::encode(key);
+        // Feed command via stdin (`security -i`) so the secret never appears in process argv.
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| KeystoreError::OsProtect(format!("macOS security spawn failed: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let cmd = format!(
+                "add-generic-password -U -s {SERVICE} -a {acct} -w {hex_key}\n"
+            );
+            stdin.write_all(cmd.as_bytes()).map_err(KeystoreError::Io)?;
+        }
+        let status = child.wait().map_err(KeystoreError::Io)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(KeystoreError::OsProtect(
+                "macOS Keychain add-generic-password failed".into(),
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn load_key(data_dir: &Path) -> Option<[u8; 32]> {
+        let acct = account_id_for_dir(data_dir);
+        let out = Command::new("secret-tool")
+            .args(["lookup", "service", SERVICE, "account", &acct])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let hex_s = String::from_utf8(out.stdout).ok()?;
+        let bytes = hex::decode(hex_s.trim()).ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        Some(key)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn store_key(data_dir: &Path, key: &[u8; 32]) -> Result<(), KeystoreError> {
+        let acct = account_id_for_dir(data_dir);
+        let hex_key = hex::encode(key);
+        // secret-tool reads the secret from stdin, never argv.
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Vitter Master Key",
+                "service",
+                SERVICE,
+                "account",
+                &acct,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| KeystoreError::OsProtect(format!("secret-tool spawn failed: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(hex_key.as_bytes())
+                .map_err(KeystoreError::Io)?;
+        }
+        let status = child.wait().map_err(KeystoreError::Io)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(KeystoreError::OsProtect(
+                "secret-tool store failed (no Secret Service daemon)".into(),
+            ))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn load_key(_data_dir: &Path) -> Option<[u8; 32]> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn store_key(_data_dir: &Path, _key: &[u8; 32]) -> Result<(), KeystoreError> {
+        Err(KeystoreError::OsProtect("no OS keyring on target".into()))
     }
 }
 
@@ -248,27 +396,53 @@ fn load_or_create_master_key(data_dir: &Path) -> Result<[u8; 32], KeystoreError>
     }
 
     let key_path = master_key_path(data_dir);
-    let key = if key_path.exists() {
-        let raw = std::fs::read(&key_path)?;
+    let key = {
         #[cfg(windows)]
-        let plain = dpapi::unprotect(&raw)?;
-        #[cfg(not(windows))]
-        let plain = raw;
-        if plain.len() != 32 {
-            return Err(KeystoreError::InvalidEnvelope);
+        {
+            if key_path.exists() {
+                let raw = std::fs::read(&key_path)?;
+                let plain = dpapi::unprotect(&raw)?;
+                if plain.len() != 32 {
+                    return Err(KeystoreError::InvalidEnvelope);
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&plain);
+                out
+            } else {
+                let mut new_key = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut new_key);
+                let to_store = dpapi::protect(&new_key)?;
+                write_file_atomic(&key_path, &to_store)?;
+                new_key
+            }
         }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&plain);
-        out
-    } else {
-        let mut new_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut new_key);
-        #[cfg(windows)]
-        let to_store = dpapi::protect(&new_key)?;
         #[cfg(not(windows))]
-        let to_store = new_key.to_vec();
-        write_file_atomic(&key_path, &to_store)?;
-        new_key
+        {
+            if let Some(k) = unix_keyring::load_key(data_dir) {
+                k
+            } else if key_path.exists() {
+                let raw = std::fs::read(&key_path)?;
+                if raw.len() != 32 {
+                    return Err(KeystoreError::InvalidEnvelope);
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&raw);
+                // Migrate legacy file-stored KEK into OS keyring if now available.
+                if unix_keyring::store_key(data_dir, &out).is_ok() {
+                    let _ = std::fs::remove_file(&key_path);
+                }
+                out
+            } else {
+                let mut new_key = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut new_key);
+                if unix_keyring::store_key(data_dir, &new_key).is_err() {
+                    // Headless fallback (no Keychain / Secret Service daemon running):
+                    // store 0600 keyfile in 0700 data_dir.
+                    write_file_atomic(&key_path, &new_key)?;
+                }
+                new_key
+            }
+        }
     };
 
     let mut cache = key_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -367,6 +541,15 @@ mod tests {
         assert!(enc_s.starts_with(STRING_PREFIX));
         assert!(!enc_s.contains("deadbeef"));
         assert_eq!(unseal_string(&dir, &enc_s).expect("unseal_string"), "deadbeef");
+
+        // Corrupted DPAPI / keyfile on disk (after clearing cache) must return Err, never silent default
+        let key_file = master_key_path(&dir);
+        std::fs::write(&key_file, b"corrupted-key-material").expect("corrupt keyfile");
+        key_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dir);
+        assert!(unseal_bytes(&dir, &env).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

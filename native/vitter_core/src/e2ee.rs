@@ -205,6 +205,19 @@ pub fn decrypt_viber_file(
     decrypt_viber_payload(key, ciphertext, tag, FILE_CRYPTO_NONCE)
 }
 
+/// Legacy-only fallback for old Viber CDN attachments whose `enc_params` omitted a MAC tag
+/// (`tag == [0u8; 16]`). Callers MUST verify the decrypted output format (e.g. media magic bytes)
+/// and log every use; never call this for non-zero MAC failures or history backups.
+pub fn decrypt_viber_file_legacy_zero_tag(key: &[u8; 16], ciphertext: &[u8]) -> Vec<u8> {
+    let h = sha256(key);
+    let enc_key = hmac_sha256(&h, b"key");
+    let mut pt = ciphertext.to_vec();
+    let nonce = FILE_CRYPTO_NONCE.to_le_bytes();
+    let mut cipher = Salsa20::new(&enc_key.into(), &nonce.into());
+    cipher.apply_keystream(&mut pt);
+    pt
+}
+
 /// Encrypts a file for Viber CDN upload (`FILE_CRYPTO_NONCE`) and returns
 /// `(ciphertext, key, tag, enc_params_hex)` where `enc_params_hex` is the 34-byte
 /// `key[16] || tag[16] || flags(1u16_le)` hex representation.

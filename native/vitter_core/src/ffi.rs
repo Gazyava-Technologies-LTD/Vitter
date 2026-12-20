@@ -745,4 +745,20 @@ mod tests {
         let empty_str = serde_json::json!({"chat_id": "   "});
         assert_eq!(parse_req_str(&empty_str, "chat_id"), None);
     }
+
+    #[test]
+    fn ffi_poisoned_lock_recovers_instead_of_bricking() {
+        let lock = Arc::new(RwLock::new(42u32));
+        let lock_clone = Arc::clone(&lock);
+        let handle = std::thread::spawn(move || {
+            let mut w = lock_clone.write().unwrap();
+            *w = 99;
+            panic!("intentional poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(lock.is_poisoned());
+        // Recovery pattern used across ffi.rs & engine.rs continues working
+        let val = *lock.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(val, 99);
+    }
 }
