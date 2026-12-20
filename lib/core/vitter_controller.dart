@@ -73,8 +73,12 @@ class VitterController extends ChangeNotifier {
   final Map<String, String> _draftsByChat = {};
   final Map<String, ViberOnlineStatus> _onlineByPhone = {};
   final Map<String, DateTime> _chatMetaFetchedAt = {};
-  void Function(String chatId, String senderName, String preview)?
-      onIncomingNotification;
+  void Function(
+    String chatId,
+    String senderName,
+    String preview,
+    String avatarPath,
+  )? onIncomingNotification;
 
   ViberSessionPhase get phase => _phase;
   ViberQrState get qrState => _qrState;
@@ -723,9 +727,34 @@ class VitterController extends ChangeNotifier {
           final sender = ev['sender_name'] as String? ?? '';
           final preview = ev['preview'] as String? ?? '';
           if (_notificationsEnabled && cid.isNotEmpty) {
-            final chatMuted = _chats.any((c) => c.id == cid && c.isMuted);
-            if (!chatMuted) {
-              onIncomingNotification?.call(cid, sender, preview);
+            ViberChat? matchedChat;
+            for (final c in _chats) {
+              if (c.id == cid) {
+                matchedChat = c;
+                break;
+              }
+            }
+            if (matchedChat == null || !matchedChat.isMuted) {
+              var avatarPath = '';
+              if (matchedChat != null &&
+                  matchedChat.avatarPath.isNotEmpty &&
+                  File(matchedChat.avatarPath).existsSync()) {
+                avatarPath = matchedChat.avatarPath;
+              } else {
+                for (final contact in _contacts) {
+                  if (contact.avatarPath.isEmpty ||
+                      !File(contact.avatarPath).existsSync()) {
+                    continue;
+                  }
+                  if (cid == 'peer:${contact.phoneNumber}' ||
+                      cid == 'peer:${contact.memberId}' ||
+                      (sender.isNotEmpty && contact.name == sender)) {
+                    avatarPath = contact.avatarPath;
+                    break;
+                  }
+                }
+              }
+              onIncomingNotification?.call(cid, sender, preview, avatarPath);
             }
           }
           break;

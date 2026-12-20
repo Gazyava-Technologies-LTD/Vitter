@@ -65,6 +65,7 @@ class DesktopShell {
   static Future<void> showNotification({
     required String title,
     required String body,
+    String avatarPath = '',
     bool playSound = true,
   }) async {
     final cleanTitle = title.trim().isEmpty ? 'Vitter' : title.trim();
@@ -76,6 +77,7 @@ class DesktopShell {
         await _channel.invokeMethod<void>('showNotification', {
           'title': cleanTitle,
           'body': cleanBody,
+          'avatarPath': avatarPath,
           'sound': playSound,
         });
       } else if (Platform.isMacOS) {
@@ -93,9 +95,14 @@ class DesktopShell {
           runInShell: false,
         );
       } else if (Platform.isLinux) {
+        final args = <String>['--app-name=Vitter'];
+        if (avatarPath.isNotEmpty && File(avatarPath).existsSync()) {
+          args.addAll(['-i', avatarPath]);
+        }
+        args.addAll([cleanTitle, cleanBody]);
         await Process.run(
           'notify-send',
-          ['--app-name=Vitter', cleanTitle, cleanBody],
+          args,
           runInShell: false,
         );
       }

@@ -51,11 +51,13 @@ class _VitterAppState extends State<VitterApp> {
     _viberPlusIconId = _controller.viberPlusIconId;
     _localeOverride = _controller.localeOverride;
     _controller.addListener(_onControllerPrefsChanged);
-    _controller.onIncomingNotification = (chatId, sender, preview) {
+    _controller.onIncomingNotification =
+        (chatId, sender, preview, avatarPath) {
       unawaited(
         DesktopShell.showNotification(
           title: sender,
           body: preview,
+          avatarPath: avatarPath,
           playSound: _controller.notificationSound,
         ),
       );

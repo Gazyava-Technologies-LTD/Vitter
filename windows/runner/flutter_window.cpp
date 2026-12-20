@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <wincodec.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -157,6 +159,132 @@ HICON CreateVitterPlusIcon(int size, uint32_t bg_argb, uint32_t fg_argb) {
   return icon;
 }
 
+HICON CreateCircularAvatarIcon(const std::wstring& path, int size) {
+  if (path.empty() || size <= 0) return nullptr;
+
+  IWICImagingFactory* factory = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+  if (FAILED(hr) || !factory) return nullptr;
+
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICBitmapClipper* clipper = nullptr;
+  IWICBitmapScaler* scaler = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  HICON result = nullptr;
+
+  do {
+    hr = factory->CreateDecoderFromFilename(
+        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+        &decoder);
+    if (FAILED(hr) || !decoder) break;
+
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) break;
+
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) break;
+
+    UINT side = std::min(w, h);
+    WICRect crop{};
+    crop.X = static_cast<INT>((w - side) / 2);
+    crop.Y = static_cast<INT>((h - side) / 2);
+    crop.Width = static_cast<INT>(side);
+    crop.Height = static_cast<INT>(side);
+
+    hr = factory->CreateBitmapClipper(&clipper);
+    if (FAILED(hr) || !clipper) break;
+    if (FAILED(clipper->Initialize(frame, &crop))) break;
+
+    hr = factory->CreateBitmapScaler(&scaler);
+    if (FAILED(hr) || !scaler) break;
+    if (FAILED(scaler->Initialize(clipper, static_cast<UINT>(size),
+                                  static_cast<UINT>(size),
+                                  WICBitmapInterpolationModeFant))) {
+      break;
+    }
+
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr) || !converter) break;
+    if (FAILED(converter->Initialize(scaler, GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+      break;
+    }
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;  // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP color_bmp = CreateDIBSection(
+        hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr,
+        0);
+    ReleaseDC(nullptr, hdc);
+    if (!color_bmp || !bits) {
+      if (color_bmp) DeleteObject(color_bmp);
+      break;
+    }
+
+    const UINT stride = static_cast<UINT>(size) * 4;
+    const UINT buf_size = stride * static_cast<UINT>(size);
+    if (FAILED(converter->CopyPixels(nullptr, stride, buf_size,
+                                     static_cast<BYTE*>(bits)))) {
+      DeleteObject(color_bmp);
+      break;
+    }
+
+    // Apply anti-aliased circular mask
+    auto* pixels = static_cast<uint32_t*>(bits);
+    const float half = size * 0.5f;
+    const float radius = half - 1.0f;
+    for (int y = 0; y < size; ++y) {
+      const float dy = (y + 0.5f) - half;
+      for (int x = 0; x < size; ++x) {
+        const float dx = (x + 0.5f) - half;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        const float mask = std::clamp(radius - dist + 0.5f, 0.0f, 1.0f);
+        uint32_t px = pixels[y * size + x];
+        if (mask <= 0.001f) {
+          pixels[y * size + x] = 0;
+        } else {
+          uint32_t orig_a = (px >> 24) & 0xFF;
+          uint32_t new_a =
+              static_cast<uint32_t>(std::round(orig_a * mask));
+          pixels[y * size + x] = (px & 0x00FFFFFF) | (new_a << 24);
+        }
+      }
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    result = CreateIconIndirect(&ii);
+    DeleteObject(mask_bmp);
+    DeleteObject(color_bmp);
+  } while (false);
+
+  if (converter) converter->Release();
+  if (scaler) scaler->Release();
+  if (clipper) clipper->Release();
+  if (frame) frame->Release();
+  if (decoder) decoder->Release();
+  factory->Release();
+  return result;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -260,6 +388,7 @@ void FlutterWindow::SetupDesktopShell() {
                   std::get_if<flutter::EncodableMap>(call.arguments())) {
             std::string title = "Vitter";
             std::string body;
+            std::string avatar_path;
             bool sound = true;
             auto it_t = map->find(flutter::EncodableValue("title"));
             if (it_t != map->end()) {
@@ -273,13 +402,20 @@ void FlutterWindow::SetupDesktopShell() {
                 body = *s;
               }
             }
+            auto it_a = map->find(flutter::EncodableValue("avatarPath"));
+            if (it_a != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_a->second)) {
+                avatar_path = *s;
+              }
+            }
             auto it_s = map->find(flutter::EncodableValue("sound"));
             if (it_s != map->end()) {
               if (const auto* b = std::get_if<bool>(&it_s->second)) {
                 sound = *b;
               }
             }
-            ShowTrayNotification(Utf8ToWide(title), Utf8ToWide(body), sound);
+            ShowTrayNotification(Utf8ToWide(title), Utf8ToWide(body),
+                                 Utf8ToWide(avatar_path), sound);
           }
           result->Success();
         } else if (method == "quitApp") {
@@ -328,10 +464,27 @@ void FlutterWindow::ShowTrayContextMenu(HWND hwnd) {
 
 void FlutterWindow::ShowTrayNotification(const std::wstring& title,
                                          const std::wstring& body,
+                                         const std::wstring& avatar_path,
                                          bool play_sound) {
   if (!tray_icon_added_) return;
+
+  HICON balloon_icon = CreateCircularAvatarIcon(avatar_path, 64);
+  if (balloon_icon) {
+    if (custom_balloon_icon_) {
+      DestroyIcon(custom_balloon_icon_);
+    }
+    custom_balloon_icon_ = balloon_icon;
+  }
+
+  HICON chosen_icon =
+      balloon_icon ? balloon_icon
+                   : (custom_icon_big_ ? custom_icon_big_ : tray_icon_.hIcon);
+
   tray_icon_.uFlags = NIF_INFO;
-  tray_icon_.dwInfoFlags = NIIF_INFO | (play_sound ? 0 : NIIF_NOSOUND);
+  tray_icon_.dwInfoFlags =
+      (chosen_icon ? (NIIF_USER | NIIF_LARGE_ICON) : NIIF_NONE) |
+      (play_sound ? 0 : NIIF_NOSOUND);
+  tray_icon_.hBalloonIcon = chosen_icon;
   CopyTruncated(tray_icon_.szInfoTitle, _countof(tray_icon_.szInfoTitle),
                 title.empty() ? L"Vitter" : title);
   CopyTruncated(tray_icon_.szInfo, _countof(tray_icon_.szInfo), body);
@@ -375,6 +528,10 @@ void FlutterWindow::DestroyCustomIcons() {
   if (custom_icon_small_) {
     DestroyIcon(custom_icon_small_);
     custom_icon_small_ = nullptr;
+  }
+  if (custom_balloon_icon_) {
+    DestroyIcon(custom_balloon_icon_);
+    custom_balloon_icon_ = nullptr;
   }
 }
 

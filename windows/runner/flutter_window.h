@@ -32,6 +32,7 @@ class FlutterWindow : public Win32Window {
   void ShowTrayContextMenu(HWND hwnd);
   void ShowTrayNotification(const std::wstring& title,
                             const std::wstring& body,
+                            const std::wstring& avatar_path,
                             bool play_sound);
   void ApplyCustomAppIcon(uint32_t bg_argb, uint32_t fg_argb);
   void DestroyCustomIcons();
@@ -50,6 +51,7 @@ class FlutterWindow : public Win32Window {
   bool force_quit_ = false;
   HICON custom_icon_big_ = nullptr;
   HICON custom_icon_small_ = nullptr;
+  HICON custom_balloon_icon_ = nullptr;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
