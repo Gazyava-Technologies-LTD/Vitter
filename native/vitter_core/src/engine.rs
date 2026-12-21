@@ -239,12 +239,12 @@ struct SharedState {
     initial_backlog_done: bool,
     connected_at_ms: i64,
     last_sync_request_ts: u64,
-    last_e2ee_sync_ts: u64,
     sync_history_in_flight: bool,
     in_flight_downloads: HashSet<String>,
     pending_306: Vec<End2EndRecvSecureMsg>,
     failed_306_counts: HashMap<u64, u8>,
     pending_312: Vec<End2EndRecvSecureGroupMsg>,
+    failed_312_counts: HashMap<u64, u8>,
 }
 
 impl SharedState {
@@ -445,12 +445,12 @@ impl VitterEngine {
             initial_backlog_done: false,
             connected_at_ms: 0,
             last_sync_request_ts: 0,
-            last_e2ee_sync_ts: 0,
             sync_history_in_flight: false,
             in_flight_downloads: HashSet::new(),
             pending_306: Vec::new(),
             failed_306_counts: HashMap::new(),
             pending_312: Vec::new(),
+            failed_312_counts: HashMap::new(),
         }));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3819,7 +3819,8 @@ async fn handle_incoming_packet(
                         )
                         .await;
                 }
-                // Replay any pending OP 312 messages for this group now that we have its key!
+                // Replay any pending OP 312 messages for this group in ascending counter order!
+                replay_312.sort_by_key(|p| p.group_ratchet_counter);
                 for pmsg in replay_312 {
                     let dec = shared.lock().ok().and_then(|mut s| {
                         let res = s.e2ee.decrypt_group_312_with_thumb(
@@ -3833,6 +3834,7 @@ async fn handle_incoming_packet(
                             &pmsg.thumb_tag,
                         );
                         if res.is_ok() {
+                            s.failed_312_counts.remove(&pmsg.message_token);
                             let path = s.e2ee_path.clone();
                             s.e2ee.save(&path);
                         }
@@ -4077,7 +4079,7 @@ async fn handle_incoming_packet(
                             save_decrypted_peer_306(shared, sn, &msg, &pt, &thumb).await;
                         }
                         Some(Err(e)) => {
-                            let (fail_count, should_req_350) = if let Ok(mut s) = shared.lock() {
+                            let fail_count = if let Ok(mut s) = shared.lock() {
                                 if !s
                                     .pending_306
                                     .iter()
@@ -4090,16 +4092,9 @@ async fn handle_incoming_packet(
                                 }
                                 let cnt = s.failed_306_counts.entry(msg.message_token).or_insert(0);
                                 *cnt = cnt.saturating_add(1);
-                                let c = *cnt;
-                                let now = now_unix_secs();
-                                let req350 = is_own_echo
-                                    && now.saturating_sub(s.last_e2ee_sync_ts) >= 60;
-                                if req350 {
-                                    s.last_e2ee_sync_ts = now;
-                                }
-                                (c, req350)
+                                *cnt
                             } else {
-                                (1, false)
+                                1
                             };
                             trace_log(
                                 shared,
@@ -4108,21 +4103,10 @@ async fn handle_incoming_packet(
                                     msg.sender_cid, msg.message_token, msg.flags, msg.media_type
                                 ),
                             );
-                            if should_req_350 {
-                                let seq = sn.alloc_seq();
-                                let ok = sn
-                                    .send_packet(
-                                        OP_END2END_INITIATE_SECONDARY_SYNC,
-                                        seq,
-                                        0,
-                                        &encode_initiate_secondary_sync(seq),
-                                    )
-                                    .await
-                                    .is_ok();
-                                trace_log(shared, &format!("TX_350_FOR_306: seq={seq} ok={ok}"));
-                            }
-                            // After repeated failure (no OP 305 arrived in the same batch), send
-                            // Viber's E2EE decryption error ACK (`0x14111a688`) so the sender
+                            // Never auto-send OP 350 (End2EndInitiateSecondarySync): that triggers
+                            // an unwanted "Open QR scanner" push notification on the user's phone.
+                            // Instead, after repeated failure (no OP 305 arrived in the same batch),
+                            // send Viber's E2EE decryption error ACK (`0x14111a688`) so the sender
                             // re-establishes a session (`OP 305`) and resends the message.
                             if fail_count >= 2 {
                                 let err_code: u16 =
@@ -4165,10 +4149,10 @@ async fn handle_incoming_packet(
             None
         }
 
-        // End2EndRecvSecureGroupMsg (312 / 0x138) -> decrypt via group "ratc" chain key or request key via OP 350
+        // End2EndRecvSecureGroupMsg (312 / 0x138) -> decrypt via group "ratc" chain key
         OP_END2END_RECV_SECURE_GROUP_MSG => {
             if let Ok(msg) = End2EndRecvSecureGroupMsg::decode(body) {
-                let decrypted = shared.lock().ok().and_then(|mut s| {
+                let dec_res = shared.lock().ok().map(|mut s| {
                     let res = s.e2ee.decrypt_group_312_with_thumb(
                         msg.group_id,
                         msg.sender_cid,
@@ -4180,58 +4164,70 @@ async fn handle_incoming_packet(
                         &msg.thumb_tag,
                     );
                     if res.is_ok() {
+                        s.failed_312_counts.remove(&msg.message_token);
                         let path = s.e2ee_path.clone();
                         s.e2ee.save(&path);
                     }
-                    res.ok()
+                    res
                 });
 
-                if let Some((pt, thumb)) = decrypted {
-                    save_decrypted_group_312(shared, sn, &msg, &pt, &thumb).await;
-                } else {
-                    let should_req_350 = if let Ok(mut s) = shared.lock() {
-                        if !s.pending_312.iter().any(|p| p.message_token == msg.message_token) {
-                            if s.pending_312.len() >= 128 {
-                                s.pending_312.remove(0);
-                            }
-                            s.pending_312.push(msg.clone());
-                        }
-                        let now = now_unix_secs();
-                        if !s.e2ee.own_device_sessions.is_empty()
-                            && now.saturating_sub(s.last_e2ee_sync_ts) >= 60
-                        {
-                            s.last_e2ee_sync_ts = now;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    trace_log(
-                        shared,
-                        &format!(
-                            "DECODE 312 NO_GROUP_KEY: gid={} tok={} cnt={} cid={} req350={}",
-                            msg.group_id,
-                            msg.message_token,
-                            msg.group_ratchet_counter,
-                            msg.sender_cid,
-                            should_req_350
-                        ),
-                    );
-                    if should_req_350 {
-                        let seq = sn.alloc_seq();
-                        let ok = sn
-                            .send_packet(
-                                OP_END2END_INITIATE_SECONDARY_SYNC,
-                                seq,
-                                0,
-                                &encode_initiate_secondary_sync(seq),
-                            )
-                            .await
-                            .is_ok();
-                        trace_log(shared, &format!("TX_350_GROUP_KEYS: seq={seq} ok={ok}"));
+                match dec_res {
+                    Some(Ok((pt, thumb))) => {
+                        save_decrypted_group_312(shared, sn, &msg, &pt, &thumb).await;
                     }
+                    Some(Err(e)) => {
+                        let fail_count = if let Ok(mut s) = shared.lock() {
+                            if !s.pending_312.iter().any(|p| p.message_token == msg.message_token) {
+                                if s.pending_312.len() >= 128 {
+                                    s.pending_312.remove(0);
+                                }
+                                s.pending_312.push(msg.clone());
+                            }
+                            let cnt = s.failed_312_counts.entry(msg.message_token).or_insert(0);
+                            *cnt = cnt.saturating_add(1);
+                            *cnt
+                        } else {
+                            1
+                        };
+                        trace_log(
+                            shared,
+                            &format!(
+                                "DECODE 312 ERR: gid={} tok={} cnt={} cid={} fails={fail_count} err={e}",
+                                msg.group_id,
+                                msg.message_token,
+                                msg.group_ratchet_counter,
+                                msg.sender_cid,
+                            ),
+                        );
+                        // Never auto-send OP 350 here (it pushes "Open QR scanner" to the phone).
+                        // If a queued group message still fails on redelivery (e.g. its counter
+                        // is older than our persisted ratchet), send error ACK so SN stops the
+                        // 60-second redelivery loop and senders refresh group keys if needed.
+                        if fail_count >= 2 {
+                            let ack_seq = sn.alloc_seq();
+                            let ack_ok = sn
+                                .send_packet(
+                                    OP_MESSAGE_RECEIVED_ACK,
+                                    ack_seq,
+                                    0,
+                                    &encode_message_received_ack_with_detail(
+                                        msg.message_token,
+                                        6,
+                                        "invalidGroupKey",
+                                    ),
+                                )
+                                .await
+                                .is_ok();
+                            trace_log(
+                                shared,
+                                &format!(
+                                    "TX_76_ERR_312: tok={} ok={ack_ok}",
+                                    msg.message_token
+                                ),
+                            );
+                        }
+                    }
+                    None => {}
                 }
             }
             None
@@ -6399,12 +6395,12 @@ mod preview_tests {
             initial_backlog_done: false,
             connected_at_ms: now_ms,
             last_sync_request_ts: 0,
-            last_e2ee_sync_ts: 0,
             sync_history_in_flight: false,
             in_flight_downloads: HashSet::new(),
             pending_306: Vec::new(),
             failed_306_counts: HashMap::new(),
             pending_312: Vec::new(),
+            failed_312_counts: HashMap::new(),
         };
 
         // During initial backlog (before OP 134): suppressed even for a brand-new message

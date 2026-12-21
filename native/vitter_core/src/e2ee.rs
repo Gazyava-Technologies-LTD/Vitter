@@ -422,28 +422,51 @@ impl RatchetSession {
     }
 }
 
+/// Maximum number of skipped per-counter group keys retained for out-of-order / reverse-order
+/// offline `OP 312` backlogs (Viber SN often delivers queued group messages newest-first).
+pub const MAX_GROUP_SKIPPED_KEYS: usize = 512;
+
 /// Symmetric group ratchet key state (`Viber.exe` `0x1410bea70` / `0x1410beb20`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupKeyState {
     pub counter: u32,
     pub chain_key: [u8; 16],
+    #[serde(default)]
+    pub skipped_keys: HashMap<u32, [u8; 16]>,
 }
 
 impl GroupKeyState {
     /// Derives the 16-byte message key for `target_counter` using `HMAC-SHA256(SHA256(k), "ratc")[..16]`.
+    /// Caches intermediate keys in `skipped_keys` so reverse-order / out-of-order `OP 312` packets
+    /// arriving after a newer counter still decrypt cleanly.
     pub fn derive_key_for(&mut self, target_counter: u32) -> Option<[u8; 16]> {
         if target_counter < self.counter {
-            return None;
+            return self.skipped_keys.get(&target_counter).copied();
+        }
+        if target_counter == self.counter {
+            return Some(self.chain_key);
         }
         let steps = target_counter - self.counter;
         if steps > 50_000 {
             return None;
         }
         let mut key = self.chain_key;
-        for _ in 0..steps {
+        self.skipped_keys.insert(self.counter, key);
+        for offset in 1..=steps {
             let h = sha256(&key);
             let next = hmac_sha256(&h, b"ratc");
             key.copy_from_slice(&next[..16]);
+            let cur_counter = self.counter + offset;
+            if cur_counter < target_counter {
+                self.skipped_keys.insert(cur_counter, key);
+            }
+        }
+        while self.skipped_keys.len() > MAX_GROUP_SKIPPED_KEYS {
+            if let Some(&min_k) = self.skipped_keys.keys().min() {
+                self.skipped_keys.remove(&min_k);
+            } else {
+                break;
+            }
         }
         self.counter = target_counter;
         self.chain_key = key;
@@ -882,6 +905,7 @@ impl E2eeState {
             GroupKeyState {
                 counter: group_ratchet_count,
                 chain_key,
+                skipped_keys: HashMap::new(),
             },
         );
         Ok(())
@@ -1034,26 +1058,36 @@ mod tests {
             GroupKeyState {
                 counter: 100,
                 chain_key: initial_key,
+                skipped_keys: HashMap::new(),
             },
         );
 
-        // Derive the exact key at counter 103
+        // Encrypt messages 100..=105 in forward order, then deliver in REVERSE order (105..=100)
+        // matching Viber SN offline backlog delivery.
         let mut sender = GroupKeyState {
             counter: 100,
             chain_key: initial_key,
+            skipped_keys: HashMap::new(),
         };
-        let key_103 = sender.derive_key_for(103).expect("derive 103");
         let sender_cid = 0x1234_5678u32;
         let nonce_lo = 0x9ABC_DEF0u32;
         let nonce = ((sender_cid as u64) << 32) | (nonce_lo as u64);
-        let plain = b"hello secure group 312";
-        let (ct, tag) = encrypt_viber_payload(&key_103, plain, nonce);
+        let mut packets = Vec::new();
+        for ctr in 100..=105u32 {
+            let k = sender.derive_key_for(ctr).expect("derive sender key");
+            let plain = format!("group msg #{ctr}").into_bytes();
+            let (ct, tag) = encrypt_viber_payload(&k, &plain, nonce);
+            packets.push((ctr, plain, ct, tag));
+        }
 
-        let dec = st
-            .decrypt_group_312_payload(gid, sender_cid, nonce_lo, 103, &ct, &tag)
-            .expect("decrypt 312");
-        assert_eq!(dec, plain);
-        assert_eq!(st.group_keys[&gid].counter, 103);
+        // Deliver newest first: 105, 104, 103, 102, 101, 100
+        for (ctr, expected_plain, ct, tag) in packets.into_iter().rev() {
+            let dec = st
+                .decrypt_group_312_payload(gid, sender_cid, nonce_lo, ctr, &ct, &tag)
+                .unwrap_or_else(|e| panic!("decrypt reverse-order counter {ctr} failed: {e}"));
+            assert_eq!(dec, expected_plain);
+        }
+        assert_eq!(st.group_keys[&gid].counter, 105);
     }
 
     #[test]
