@@ -129,6 +129,62 @@ class ViberMessageContent extends StatelessWidget {
     return '';
   }
 
+  static bool isCustomStickerUrlText(String text) {
+    final lower = text.toLowerCase();
+    return lower.contains('custom-sticker-pack.cdn.viber.com/') ||
+        lower.contains('/custom-stickers/');
+  }
+
+  static String? _firstHttpUrl(Iterable<Object?> candidates) {
+    for (final raw in candidates) {
+      if (raw == null) continue;
+      final s = raw.toString().trim();
+      if (s.isEmpty) continue;
+      if (s.startsWith('http://') || s.startsWith('https://')) {
+        return s;
+      }
+      final extracted = extractFirstUrl(s);
+      if (extracted != null) return extracted;
+    }
+    return null;
+  }
+
+  /// Extracts the direct image URL when a message is a Viber custom sticker
+  /// (typically delivered as `mediaType == 8` with `custom_sticker_info` or
+  /// `ContentType: image/*` and a `custom-sticker-pack.cdn.viber.com` URL).
+  static String? extractCustomStickerUrl(ViberMessage msg) {
+    final info = parseMsgInfoRaw(msg.msgInfo);
+    final hasCustomStickerInfo = info != null &&
+        (info['custom_sticker_info'] != null ||
+            info['customStickerInfo'] != null);
+    final contentType = (info?['ContentType'] ?? info?['contentType'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final isDirectImageMedia =
+        msg.mediaType == 8 && contentType.startsWith('image/');
+
+    final candidate = _firstHttpUrl([
+      info?['ThumbnailURL'],
+      info?['thumbnailUrl'],
+      info?['thumbnail_url'],
+      info?['URL'],
+      info?['Url'],
+      info?['url'],
+      info?['Text'],
+      info?['text'],
+      msg.text,
+    ]);
+    if (candidate == null) return null;
+
+    if (hasCustomStickerInfo ||
+        isDirectImageMedia ||
+        isCustomStickerUrlText(candidate)) {
+      return candidate;
+    }
+    return null;
+  }
+
   static String? extractRichUrl(ViberMessage msg) {
     final info = parseMsgInfoRaw(msg.msgInfo);
     if (info != null) {
@@ -181,6 +237,7 @@ class ViberMessageContent extends StatelessWidget {
     final cs = theme.colorScheme;
     final tr = AppStrings.of(context);
     final info = parseMsgInfoRaw(message.msgInfo);
+    final customStickerUrl = extractCustomStickerUrl(message);
 
     final hasLocal = FileMediaCache.exists(message.mediaPath);
     final hasThumb = FileMediaCache.exists(message.thumbPath);
@@ -244,16 +301,22 @@ class ViberMessageContent extends StatelessWidget {
         break;
 
       case 4: // MEDIA_TYPE_STICKER
-        children.add(
-          _buildStickerCard(
-            theme,
-            cs,
-            tr,
-            info,
-            hasLocal: hasLocal,
-            hasThumb: hasThumb,
-          ),
-        );
+        if (!hasLocal && !hasThumb && customStickerUrl != null) {
+          children.add(
+            _buildCustomStickerCard(customStickerUrl, theme, cs, tr, info),
+          );
+        } else {
+          children.add(
+            _buildStickerCard(
+              theme,
+              cs,
+              tr,
+              info,
+              hasLocal: hasLocal,
+              hasThumb: hasThumb,
+            ),
+          );
+        }
         break;
 
       case 5: // MEDIA_TYPE_LOCATION (or Poll/Location inside MsgInfo)
@@ -272,24 +335,31 @@ class ViberMessageContent extends StatelessWidget {
 
       case 8: // MEDIA_TYPE_URL
       case 12: // MEDIA_TYPE_PA (Public Account / Business rich card)
-        final rich = _buildRichMediaCard(theme, cs, tr, info);
-        if (rich != null) {
-          children.add(rich);
+        if (customStickerUrl != null) {
+          children.add(
+            _buildCustomStickerCard(customStickerUrl, theme, cs, tr, info),
+          );
         } else {
-          final url = extractRichUrl(message);
-          if (url != null) {
-            children.add(_buildSimpleLinkChip(url, theme, cs, tr));
-          } else if (isSyntheticPlaceholder(message)) {
-            children.add(_buildCompactFallbackChip(
-              icon: Icons.link_rounded,
-              label: tr.linkLabel,
-              hint: controller.needsMetadataResync ? tr.syncToLoadDetails : null,
-              onTap: controller.needsMetadataResync
-                  ? controller.startHistorySync
-                  : null,
-              theme: theme,
-              cs: cs,
-            ));
+          final rich = _buildRichMediaCard(theme, cs, tr, info);
+          if (rich != null) {
+            children.add(rich);
+          } else {
+            final url = extractRichUrl(message);
+            if (url != null) {
+              children.add(_buildSimpleLinkChip(url, theme, cs, tr));
+            } else if (isSyntheticPlaceholder(message)) {
+              children.add(_buildCompactFallbackChip(
+                icon: Icons.link_rounded,
+                label: tr.linkLabel,
+                hint:
+                    controller.needsMetadataResync ? tr.syncToLoadDetails : null,
+                onTap: controller.needsMetadataResync
+                    ? controller.startHistorySync
+                    : null,
+                theme: theme,
+                cs: cs,
+              ));
+            }
           }
         }
         break;
@@ -331,7 +401,11 @@ class ViberMessageContent extends StatelessWidget {
         break;
 
       default:
-        if (hasLocal) {
+        if (customStickerUrl != null) {
+          children.add(
+            _buildCustomStickerCard(customStickerUrl, theme, cs, tr, info),
+          );
+        } else if (hasLocal) {
           children.add(
             _buildPhotoOrGifCard(
               theme,
@@ -347,17 +421,29 @@ class ViberMessageContent extends StatelessWidget {
         break;
     }
 
-    // Body text (suppress synthetic placeholders AND internal photo/video filenames or 32-char hex hashes)
-    final hasDedicatedCard = message.mediaType != 0;
+    // Body text (suppress synthetic placeholders, custom sticker URLs/filenames,
+    // and internal photo/video filenames or 32-char hex hashes)
+    final hasDedicatedCard = message.mediaType != 0 || customStickerUrl != null;
     final isMediaKind = const {1, 3, 6, 11, 14}.contains(message.mediaType);
     final trimmedText = message.text.trim();
     final isInternalMediaName = isMediaKind &&
         trimmedText.isNotEmpty &&
         (trimmedText == extractFileName(message) ||
             RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(trimmedText));
+    final isCustomStickerBody = customStickerUrl != null &&
+        trimmedText.isNotEmpty &&
+        (trimmedText == customStickerUrl ||
+            trimmedText == extractFileName(message) ||
+            ((trimmedText.startsWith('http://') ||
+                    trimmedText.startsWith('https://')) &&
+                !trimmedText.contains(RegExp(r'\s')) &&
+                isCustomStickerUrlText(trimmedText)) ||
+            RegExp(r'^[\w\-\.\s]+\.(png|webp|gif|jpe?g)$', caseSensitive: false)
+                .hasMatch(trimmedText));
     final showText = trimmedText.isNotEmpty &&
         !(hasDedicatedCard && isSyntheticPlaceholder(message)) &&
-        !isInternalMediaName;
+        !isInternalMediaName &&
+        !isCustomStickerBody;
 
     final viber = ViberColors.of(context);
     if (showText) {
@@ -1149,6 +1235,74 @@ class ViberMessageContent extends StatelessWidget {
     );
   }
 
+  Widget _buildCustomStickerCard(
+    String url,
+    ThemeData theme,
+    ColorScheme cs,
+    AppStrings tr,
+    Map<String, dynamic>? info,
+  ) {
+    final rawW = (info?['ThumbnailWidth'] ?? info?['Width'] ?? info?['width']);
+    final rawH =
+        (info?['ThumbnailHeight'] ?? info?['Height'] ?? info?['height']);
+    final srcW = rawW is num ? rawW.toDouble() : double.tryParse('$rawW') ?? 0;
+    final srcH = rawH is num ? rawH.toDouble() : double.tryParse('$rawH') ?? 0;
+    const maxDim = 176.0;
+    double w = 160.0;
+    double h = 160.0;
+    if (srcW > 0 && srcH > 0) {
+      final scale = maxDim / (srcW > srcH ? srcW : srcH);
+      w = (srcW * scale).clamp(72.0, maxDim);
+      h = (srcH * scale).clamp(72.0, maxDim);
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () => onOpenImage(url),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Image.network(
+              url,
+              width: w,
+              height: h,
+              fit: BoxFit.contain,
+              cacheWidth: 360,
+              loadingBuilder: (context, child, loadingProgress) {
+                if (loadingProgress == null) return child;
+                return Container(
+                  width: w,
+                  height: h,
+                  decoration: BoxDecoration(
+                    color: cs.surface.withValues(alpha: 0.25),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                );
+              },
+              errorBuilder: (_, _, _) => _buildCompactFallbackChip(
+                icon: Icons.sticky_note_2_outlined,
+                label: tr.stickerLabel,
+                hint: tr.openLinkLabel,
+                onTap: () => controller.openExternalUrl(url),
+                theme: theme,
+                cs: cs,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildStickerCard(
     ThemeData theme,
     ColorScheme cs,
@@ -1486,6 +1640,15 @@ class ViberMessageContent extends StatelessWidget {
       }
     }
 
+    final thumbUrl = (info['ThumbnailURL'] ??
+            info['thumbnailUrl'] ??
+            info['thumbnail_url'] ??
+            '')
+        .toString()
+        .trim();
+    final hasThumbUrl =
+        thumbUrl.startsWith('http://') || thumbUrl.startsWith('https://');
+
     if (title.isEmpty && desc.isEmpty && url.isEmpty && buttons.isEmpty) {
       return null;
     }
@@ -1502,6 +1665,27 @@ class ViberMessageContent extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (hasThumbUrl)
+            Image.network(
+              thumbUrl,
+              width: double.infinity,
+              height: 140,
+              fit: BoxFit.cover,
+              cacheWidth: 560,
+              frameBuilder: (_, child, frame, wasSync) {
+                if (wasSync || frame != null) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: child,
+                    ),
+                  );
+                }
+                return const SizedBox.shrink();
+              },
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
           if (title.isNotEmpty)
             Text(
               title,
@@ -1509,7 +1693,7 @@ class ViberMessageContent extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.titleSmall,
             ),
-          if (desc.isNotEmpty && desc != title) ...[
+          if (desc.isNotEmpty && desc != title && desc != url) ...[
             const SizedBox(height: 4),
             Text(
               desc,

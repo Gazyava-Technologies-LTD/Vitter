@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vitter/core/app_strings.dart';
 import 'package:vitter/core/viber_models.dart';
 import 'package:vitter/ui/theme.dart';
+import 'package:vitter/ui/widgets/viber_message_content.dart';
 
 void main() {
   group('ViberModels', () {
@@ -83,6 +84,49 @@ void main() {
       expect(ru.offlineLabel, 'не в сети');
       expect(en.onlineNowLabel, 'online');
       expect(en.offlineLabel, 'offline');
+    });
+  });
+
+  group('Custom Stickers & Rich URLs', () {
+    test('detects direct Viber custom sticker in mediaType 8', () {
+      const url =
+          'https://custom-sticker-pack.cdn.viber.com/custom-stickers/11ec2e62acaeff94800d597e56830fe1334dc548995a01c0v3/01.png';
+      const msg = ViberMessage(
+        id: '6315565786030257808',
+        mediaType: 8,
+        text: url,
+        msgInfo:
+            '{"ContentType":"image/png","custom_sticker_info":{"flags":1,"package_id":"11ec2e62acaeff94800d597e56830fe1334dc548995a01c0v3","sticker_id":1},"Text":"$url","ThumbnailHeight":490,"ThumbnailURL":"$url"}',
+      );
+
+      expect(ViberMessageContent.extractCustomStickerUrl(msg), url);
+      expect(ViberMessageContent.isCustomStickerUrlText(url), isTrue);
+    });
+
+    test('detects forwarded custom sticker when body is filename only', () {
+      const url =
+          'https://custom-sticker-pack.cdn.viber.com/custom-stickers/abc123/13.png';
+      const msg = ViberMessage(
+        id: '6215394834965998887',
+        mediaType: 8,
+        text: '13.png',
+        msgInfo:
+            '{"ContentType":"image/png","custom_sticker_info":{"flags":1,"package_id":"abc123","sticker_id":13},"Text":"$url","ThumbnailURL":"$url"}',
+      );
+
+      expect(ViberMessageContent.extractCustomStickerUrl(msg), url);
+    });
+
+    test('does not misclassify ordinary webpage link with thumbnail as sticker', () {
+      const msg = ViberMessage(
+        id: '1001',
+        mediaType: 8,
+        text: 'https://www.wildberries.by/catalog/12345/detail.aspx',
+        msgInfo:
+            '{"ContentType":"text/html","Title":"Product","URL":"https://www.wildberries.by/catalog/12345/detail.aspx","ThumbnailContentType":"image/jpeg","ThumbnailURL":"https://images.wbstatic.net/big/new/12345.jpg"}',
+      );
+
+      expect(ViberMessageContent.extractCustomStickerUrl(msg), isNull);
     });
   });
 }

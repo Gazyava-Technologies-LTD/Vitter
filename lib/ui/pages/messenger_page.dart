@@ -1927,10 +1927,17 @@ class _MessengerPageState extends State<MessengerPage> {
     final colonIdx = raw.indexOf(': ');
     if (colonIdx > 0 && colonIdx < 36) {
       final candidate = raw.substring(colonIdx + 2).trim();
-      if (candidate.startsWith('[') && candidate.endsWith(']')) {
+      if ((candidate.startsWith('[') && candidate.endsWith(']')) ||
+          ViberMessageContent.isCustomStickerUrlText(candidate)) {
         prefix = '${raw.substring(0, colonIdx)}: ';
         tail = candidate;
       }
+    }
+    if (ViberMessageContent.isCustomStickerUrlText(tail)) {
+      return (
+        Icons.sticky_note_2_outlined,
+        '$prefix${tr.stickerMessagePreview}',
+      );
     }
     return switch (tail) {
       '[Photo]' => (Icons.photo_outlined, '$prefix${tr.photoMessagePreview}'),
@@ -2504,6 +2511,8 @@ class _MessengerPageState extends State<MessengerPage> {
   }
 
   void _showImageLightbox(BuildContext context, String imagePath) {
+    final isNetwork =
+        imagePath.startsWith('http://') || imagePath.startsWith('https://');
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
@@ -2517,7 +2526,9 @@ class _MessengerPageState extends State<MessengerPage> {
               child: InteractiveViewer(
                 minScale: 0.5,
                 maxScale: 4.0,
-                child: Image.file(File(imagePath), fit: BoxFit.contain),
+                child: isNetwork
+                    ? Image.network(imagePath, fit: BoxFit.contain)
+                    : Image.file(File(imagePath), fit: BoxFit.contain),
               ),
             ),
             Padding(
