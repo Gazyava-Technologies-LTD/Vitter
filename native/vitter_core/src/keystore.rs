@@ -579,15 +579,22 @@ mod tests {
         assert!(!enc_s.contains("deadbeef"));
         assert_eq!(unseal_string(&dir, &enc_s).expect("unseal_string"), "deadbeef");
 
-        // Corrupted DPAPI / keyfile on disk (after clearing cache) must return Err, never silent default
-        let key_file = master_key_path(&dir);
-        std::fs::write(&key_file, b"corrupted-key-material").expect("corrupt keyfile");
-        key_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&dir);
-        assert!(unseal_bytes(&dir, &env).is_err());
+        // Unsealing with a different profile's master key must fail authentication
+        let other_dir = temp_dir("other_profile");
+        assert!(matches!(
+            unseal_bytes(&other_dir, &env),
+            Err(KeystoreError::AuthFailed)
+        ));
+
+        // Corrupted DPAPI / keyfile on disk (in a profile without an OS keyring entry) must return Err
+        let corrupt_dir = temp_dir("corrupt_keyfile");
+        std::fs::create_dir_all(&corrupt_dir).expect("mkdir corrupt_dir");
+        std::fs::write(master_key_path(&corrupt_dir), b"corrupted-key-material")
+            .expect("corrupt keyfile");
+        assert!(unseal_bytes(&corrupt_dir, &env).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
     }
 }

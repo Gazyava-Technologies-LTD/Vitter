@@ -22,7 +22,6 @@ constexpr const char* kSniWatcherBus = "org.kde.StatusNotifierWatcher";
 constexpr const char* kSniWatcherPath = "/StatusNotifierWatcher";
 constexpr const char* kSniWatcherIface = "org.kde.StatusNotifierWatcher";
 constexpr const char* kSniIface = "org.kde.StatusNotifierItem";
-constexpr const char* kDbusMenuIface = "com.canonical.dbusmenu";
 constexpr const char* kFdoNotifBus = "org.freedesktop.Notifications";
 constexpr const char* kFdoNotifPath = "/org/freedesktop/Notifications";
 constexpr const char* kFdoNotifIface = "org.freedesktop.Notifications";
