@@ -228,7 +228,7 @@ final class DesktopShellBridge: NSObject, NSWindowDelegate {
   }
 }
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, NSDraggingDestination {
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -242,7 +242,7 @@ class MainFlutterWindow: NSWindow {
     super.awakeFromNib()
   }
 
-  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+  func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     let pb = sender.draggingPasteboard
     if pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
       return .copy
@@ -250,7 +250,7 @@ class MainFlutterWindow: NSWindow {
     return []
   }
 
-  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+  func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     let pb = sender.draggingPasteboard
     guard let urls = pb.readObjects(
       forClasses: [NSURL.self],
