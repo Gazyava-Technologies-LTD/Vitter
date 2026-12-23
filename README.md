@@ -122,7 +122,7 @@ vitter_core · Rust / Tokio (native/vitter_core/src/)
 Viber Service Node (aloha46.viber.com:5242) & Media CDN
 ```
 
-[Flutter](lib/ui) renders chats, media lightboxes, profile panels and settings using `kequi`. The [Dart controller](lib/core/vitter_controller.dart) manages UI state, local preferences and notifications. The [Rust core](native/vitter_core/src) owns the SN transport, E2EE Double Ratchet and group chains, authenticated at-rest key storage (`keystore.rs`: AES-256-GCM `VIT1` envelopes with KEK sealed in Windows DPAPI, macOS Keychain or Linux Secret Service for `e2ee_state.json` and `account.device_key_hex`), local SQLite history (`vitter.db`, unencrypted messages table) and CDN media encryption.
+[Flutter](lib/ui) renders chats, media lightboxes, profile panels and settings using `kequi`. The [Dart controller](lib/core/vitter_controller.dart) manages UI state, local preferences and notifications. The [Rust core](native/vitter_core/src) owns the SN transport, E2EE Double Ratchet and group chains, authenticated at-rest encryption (`keystore.rs`: AES-256-GCM `VIT1` envelopes with KEK sealed in Windows DPAPI, macOS Keychain or Linux Secret Service for `e2ee_state.json`, `account` secrets and local SQLite message/chat history in `vitter.db`) and CDN media encryption.
 
 ## Development
 

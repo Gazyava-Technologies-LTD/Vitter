@@ -60,11 +60,11 @@
   ./packaging/build_macos_dmg.sh
   ```
 
-Релизные артефакты для автообновления (`lib/core/update_service.dart`) публикуются в GitHub Releases репозитория `Gazyava-Technologies-LTD/Vitter` вместе с файлом `SHA256SUMS` (`<64-hex-sha256>  <filename>`).
+Релизные артефакты для автообновления (`lib/core/update_service.dart`) собираются и публикуются workflow `.github/workflows/release.yml` в GitHub Releases репозитория `Gazyava-Technologies-LTD/Vitter` вместе с `SHA256SUMS` и подписью `SHA256SUMS.sig` (при наличии секрета `VITTER_RELEASE_SIGNING_KEY`). Автоматические проверки Rust, Flutter и кроссплатформенных сборок выполняются в `.github/workflows/ci.yml`.
 
 ## Рабочие файлы приложения
 
-Данные аккаунта, база сообщений `vitter.db` (с зашифрованным `account.device_key_hex`), зашифрованный `e2ee_state.json`, настройки `ui_prefs.json`, черновики `drafts.json` и кэш медиафайлов хранятся в пользовательском каталоге `ApplicationSupport/vitter` (через `path_provider`), отдельно от репозитория. Мастер-ключ защищён Win32 DPAPI (`vitter.key.dpapi`) на Windows, macOS Keychain на macOS и Freedesktop Secret Service на Linux.
+Данные аккаунта, база сообщений `vitter.db` (с AES-256-GCM шифрованием переписки, метаданных и секретов аккаунта через `keystore.rs`), зашифрованный `e2ee_state.json`, настройки `ui_prefs.json`, черновики `drafts.json` и кэш медиафайлов хранятся в пользовательском каталоге `ApplicationSupport/vitter` (через `path_provider`), отдельно от репозитория. Мастер-ключ защищён Win32 DPAPI (`vitter.key.dpapi`) на Windows, macOS Keychain на macOS и Freedesktop Secret Service на Linux.
 
 ## Проверки качества
 

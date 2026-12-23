@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+      - name: Build Windows release & portable zip
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path native/vitter_core/Cargo.toml
+          flutter pub get
+          flutter build windows --release --no-tree-shake-icons
+          Copy-Item native/target/release/vitter_core.dll build/windows/x64/runner/Release/vitter_core.dll -Force
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/Vitter-${{ steps.meta.outputs.version }}-windows-x64-portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  build-linux:
+    name: Package Linux amd64 (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev dpkg-dev
+      - name: Build .deb package
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          flutter pub get
+          chmod +x packaging/build_linux_deb.sh
+          ./packaging/build_linux_deb.sh "$VER"
+          mkdir -p dist
+          cp build/vitter_*.deb dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  build-macos:
+    name: Package macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build .dmg image
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          flutter pub get
+          chmod +x packaging/build_macos_dmg.sh
+          ./packaging/build_macos_dmg.sh "$VER"
+          mkdir -p dist
+          cp build/Vitter-*.dmg dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+
+  publish:
+    name: Sign checksums & publish GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and optional Ed25519 signature
+        env:
+          SIGNING_KEY_B64: ${{ secrets.VITTER_RELEASE_SIGNING_KEY }}
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if [ -n "${SIGNING_KEY_B64}" ]; then
+            python3 -m pip install --quiet cryptography
+            python3 -c 'import base64, os; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(os.environ["SIGNING_KEY_B64"].strip())); data = open("SHA256SUMS", "rb").read(); open("SHA256SUMS.sig", "w", encoding="utf-8").write(base64.b64encode(key.sign(data)).decode("ascii") + "\n"); print("Signed SHA256SUMS -> SHA256SUMS.sig")'
+          else
+            echo "::warning::VITTER_RELEASE_SIGNING_KEY secret is not configured; skipping SHA256SUMS.sig"
+          fi
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

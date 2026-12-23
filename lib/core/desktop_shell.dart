@@ -45,15 +45,18 @@ class DesktopShell {
     }
   }
 
+  static bool get _hasNativeChannel =>
+      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+
   static Future<void> setMinimizeToTray(bool enabled) async {
-    if (!Platform.isWindows) return;
+    if (!_hasNativeChannel) return;
     try {
       await _channel.invokeMethod<void>('setMinimizeToTray', enabled);
     } catch (_) {}
   }
 
   static Future<void> setAppIconColor(int bgArgb, int fgArgb) async {
-    if (!Platform.isWindows) return;
+    if (!_hasNativeChannel) return;
     try {
       await _channel.invokeMethod<void>('setAppIconColor', {
         'bg': bgArgb,
@@ -72,15 +75,22 @@ class DesktopShell {
     final cleanBody = body.trim();
     if (cleanBody.isEmpty) return;
 
-    try {
-      if (Platform.isWindows) {
+    if (_hasNativeChannel) {
+      try {
         await _channel.invokeMethod<void>('showNotification', {
           'title': cleanTitle,
           'body': cleanBody,
           'avatarPath': avatarPath,
           'sound': playSound,
         });
-      } else if (Platform.isMacOS) {
+        return;
+      } catch (_) {
+        if (Platform.isWindows) return;
+      }
+    }
+
+    try {
+      if (Platform.isMacOS) {
         await Process.run(
           'osascript',
           [
@@ -110,7 +120,7 @@ class DesktopShell {
   }
 
   static Future<void> quitApp() async {
-    if (Platform.isWindows) {
+    if (_hasNativeChannel) {
       try {
         await _channel.invokeMethod<void>('quitApp');
         return;

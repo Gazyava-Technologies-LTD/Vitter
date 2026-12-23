@@ -309,7 +309,173 @@ impl Storage {
             "UPDATE chats SET last_message_time = last_message_time / 1000 WHERE last_message_time >= 10000000000000",
             [],
         );
+        storage.migrate_encrypt_history_v1()?;
         Ok(storage)
+    }
+
+    fn seal_field(&self, plain: &str) -> Result<String, StorageError> {
+        if plain.is_empty() || plain.starts_with(keystore::STRING_PREFIX) {
+            return Ok(plain.to_string());
+        }
+        Ok(keystore::seal_string(&self.data_dir, plain)?)
+    }
+
+    fn unseal_field(&self, stored: &str) -> Result<String, StorageError> {
+        if stored.is_empty() {
+            return Ok(String::new());
+        }
+        if stored.starts_with(keystore::STRING_PREFIX) {
+            return Ok(keystore::unseal_string(&self.data_dir, stored)?);
+        }
+        Ok(stored.to_string())
+    }
+
+    fn unseal_message(&self, mut m: MessageRecord) -> Result<MessageRecord, StorageError> {
+        m.body = self.unseal_field(&m.body)?;
+        m.msg_info = self.unseal_field(&m.msg_info)?;
+        m.enc_params_hex = self.unseal_field(&m.enc_params_hex)?;
+        m.reactions = self.unseal_field(&m.reactions)?;
+        m.edit_history = self.unseal_field(&m.edit_history)?;
+        Ok(m)
+    }
+
+    fn is_synthetic_placeholder_body(s: &str) -> bool {
+        matches!(
+            s,
+            "[Photo]"
+                | "[Video]"
+                | "[Voice message]"
+                | "[File]"
+                | "[Sticker]"
+                | "[Location]"
+                | "[GIF]"
+                | "[Formatted message]"
+                | "[URL]"
+                | "[Contact]"
+                | "[Secret media]"
+                | "[Business message]"
+                | "[Viber Pay]"
+                | "[Video note]"
+                | "[Attachment]"
+                | "[Media]"
+        )
+    }
+
+    /// One-time atomic migration that encrypts all legacy plaintext message/chat/account
+    /// history columns in `vitter.db` with the per-profile OS-backed master key (`keystore.rs`)
+    /// and runs `VACUUM` to scrub old plaintext SQLite pages from disk.
+    fn migrate_encrypt_history_v1(&self) -> Result<(), StorageError> {
+        if self.get_meta("history_encryption_v1").as_deref() == Some("1") {
+            return Ok(());
+        }
+        let mut migrated = 0usize;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), StorageError> {
+            // 1. Encrypt sensitive message columns
+            let msg_rows: Vec<(i64, String, String, String, String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT token, body, msg_info, enc_params_hex, reactions, edit_history FROM messages",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                let mut rows = Vec::new();
+                for row in mapped {
+                    rows.push(row?);
+                }
+                rows
+            };
+            for (token, body, msg_info, enc_params, reactions, edit_hist) in msg_rows {
+                let needs = [&body, &msg_info, &enc_params, &reactions, &edit_hist]
+                    .iter()
+                    .any(|s| !s.is_empty() && !s.starts_with(keystore::STRING_PREFIX));
+                if needs {
+                    self.conn.execute(
+                        "UPDATE messages SET body = ?2, msg_info = ?3, enc_params_hex = ?4, reactions = ?5, edit_history = ?6 WHERE token = ?1",
+                        params![
+                            token,
+                            self.seal_field(&body)?,
+                            self.seal_field(&msg_info)?,
+                            self.seal_field(&enc_params)?,
+                            self.seal_field(&reactions)?,
+                            self.seal_field(&edit_hist)?,
+                        ],
+                    )?;
+                    migrated += 1;
+                }
+            }
+
+            // 2. Encrypt chat last-message previews
+            let chat_rows: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare("SELECT id, last_message_text FROM chats")?;
+                let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut rows = Vec::new();
+                for row in mapped {
+                    rows.push(row?);
+                }
+                rows
+            };
+            for (chat_id, last_text) in chat_rows {
+                if !last_text.is_empty() && !last_text.starts_with(keystore::STRING_PREFIX) {
+                    self.conn.execute(
+                        "UPDATE chats SET last_message_text = ?2 WHERE id = ?1",
+                        params![chat_id, self.seal_field(&last_text)?],
+                    )?;
+                    migrated += 1;
+                }
+            }
+
+            // 3. Encrypt sensitive account columns
+            let acct_row: Option<(String, String, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT udid_hex, device_key_hex, phone_number, display_name FROM account WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((udid, dev_key, phone, disp)) = acct_row {
+                let needs = [&udid, &dev_key, &phone, &disp]
+                    .iter()
+                    .any(|s| !s.is_empty() && !s.starts_with(keystore::STRING_PREFIX));
+                if needs {
+                    self.conn.execute(
+                        "UPDATE account SET udid_hex = ?1, device_key_hex = ?2, phone_number = ?3, display_name = ?4 WHERE id = 1",
+                        params![
+                            self.seal_field(&udid)?,
+                            self.seal_field(&dev_key)?,
+                            self.seal_field(&phone)?,
+                            self.seal_field(&disp)?,
+                        ],
+                    )?;
+                    migrated += 1;
+                }
+            }
+
+            self.set_meta("history_encryption_v1", "1")?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                if migrated > 0 {
+                    // Scrub freed plaintext pages from the SQLite file after one-time migration.
+                    let _ = self.conn.execute_batch("VACUUM;");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     fn run_one_time_data_fixes(&self) -> Result<(), StorageError> {
@@ -493,29 +659,42 @@ impl Storage {
         let Some(mut acc) = row else {
             return Ok(None);
         };
-        if !acc.device_key_hex.is_empty() {
-            if acc.device_key_hex.starts_with(keystore::STRING_PREFIX) {
-                acc.device_key_hex =
-                    keystore::unseal_string(&self.data_dir, &acc.device_key_hex)?;
-            } else {
-                // Transparent one-time migration of legacy plaintext device_key_hex to encrypted at rest.
-                if let Ok(sealed) = keystore::seal_string(&self.data_dir, &acc.device_key_hex) {
-                    let _ = self.conn.execute(
-                        "UPDATE account SET device_key_hex = ?1 WHERE id = 1",
-                        params![sealed],
-                    );
+        let mut needs_migrate = false;
+        for field in [
+            &mut acc.udid_hex,
+            &mut acc.device_key_hex,
+            &mut acc.phone_number,
+            &mut acc.display_name,
+        ] {
+            if !field.is_empty() {
+                if field.starts_with(keystore::STRING_PREFIX) {
+                    *field = keystore::unseal_string(&self.data_dir, field)?;
+                } else {
+                    needs_migrate = true;
                 }
+            }
+        }
+        if needs_migrate {
+            if let (Ok(u), Ok(k), Ok(p), Ok(d)) = (
+                self.seal_field(&acc.udid_hex),
+                self.seal_field(&acc.device_key_hex),
+                self.seal_field(&acc.phone_number),
+                self.seal_field(&acc.display_name),
+            ) {
+                let _ = self.conn.execute(
+                    "UPDATE account SET udid_hex = ?1, device_key_hex = ?2, phone_number = ?3, display_name = ?4 WHERE id = 1",
+                    params![u, k, p, d],
+                );
             }
         }
         Ok(Some(acc))
     }
 
     pub fn save_account(&self, acc: &AccountState) -> Result<(), StorageError> {
-        let stored_key = if acc.device_key_hex.is_empty() {
-            String::new()
-        } else {
-            keystore::seal_string(&self.data_dir, &acc.device_key_hex)?
-        };
+        let stored_udid = self.seal_field(&acc.udid_hex)?;
+        let stored_key = self.seal_field(&acc.device_key_hex)?;
+        let stored_phone = self.seal_field(&acc.phone_number)?;
+        let stored_name = self.seal_field(&acc.display_name)?;
         self.conn.execute(
             r#"
             INSERT INTO account (id, udid_hex, device_key_hex, phone_number, member_id, encrypted_member_id, display_name, activated, avatar_download_id, avatar_local_path)
@@ -532,12 +711,12 @@ impl Storage {
                 avatar_local_path = CASE WHEN excluded.avatar_local_path != '' THEN excluded.avatar_local_path ELSE account.avatar_local_path END
             "#,
             params![
-                acc.udid_hex,
+                stored_udid,
                 stored_key,
-                acc.phone_number,
+                stored_phone,
                 acc.member_id,
                 acc.encrypted_member_id,
-                acc.display_name,
+                stored_name,
                 if acc.activated { 1 } else { 0 },
                 acc.avatar_download_id,
                 acc.avatar_local_path,
@@ -889,6 +1068,7 @@ impl Storage {
             resolved_name
         };
 
+        let sealed_last_msg = self.seal_field(&chat.last_message_text)?;
         self.conn.execute(
             r#"
             INSERT INTO chats (
@@ -920,7 +1100,7 @@ impl Storage {
                 final_name,
                 chat.avatar_download_id,
                 chat.avatar_local_path,
-                chat.last_message_text,
+                sealed_last_msg,
                 chat.last_message_sender,
                 chat.last_message_time,
                 chat.unread_count,
@@ -983,6 +1163,8 @@ impl Storage {
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
+                .map(|raw| self.unseal_field(&raw))
+                .transpose()?
         } else {
             None
         };
@@ -1004,6 +1186,14 @@ impl Storage {
             self.resolve_display_name(&m.sender_id, &m.sender_name)
         };
         let resolved_sender_is_good = !is_low_quality_name(&resolved_sender);
+        let clear_placeholder_body = existing_body_opt
+            .as_deref()
+            .map(Self::is_synthetic_placeholder_body)
+            .unwrap_or(false)
+            && m.body.is_empty();
+        let sealed_body = self.seal_field(&m.body)?;
+        let sealed_enc_params = self.seal_field(&m.enc_params_hex)?;
+        let sealed_msg_info = self.seal_field(&m.msg_info)?;
         self.conn.execute(
             r#"
             INSERT INTO messages (
@@ -1014,12 +1204,7 @@ impl Storage {
             ON CONFLICT(token) DO UPDATE SET
                 body = CASE
                     WHEN excluded.body != '' THEN excluded.body
-                    WHEN messages.body IN (
-                        '[Photo]', '[Video]', '[Voice message]', '[File]', '[Sticker]',
-                        '[Location]', '[GIF]', '[Formatted message]', '[URL]', '[Contact]',
-                        '[Secret media]', '[Business message]', '[Viber Pay]', '[Video note]',
-                        '[Attachment]', '[Media]'
-                    ) THEN ''
+                    WHEN ?21 != 0 THEN ''
                     ELSE messages.body
                 END,
                 sender_name = CASE
@@ -1047,7 +1232,7 @@ impl Storage {
                 m.chat_id,
                 m.sender_id,
                 resolved_sender,
-                m.body,
+                sealed_body,
                 m.media_type as i64,
                 m.download_id,
                 m.bucket,
@@ -1056,12 +1241,13 @@ impl Storage {
                 if m.is_outgoing { 1 } else { 0 },
                 m.status as i64,
                 m.thumb_path,
-                m.enc_params_hex,
-                m.msg_info,
+                sealed_enc_params,
+                sealed_msg_info,
                 m.lat as i64,
                 m.lon as i64,
                 m.duration as i64,
                 if resolved_sender_is_good || m.is_outgoing { 1 } else { 0 },
+                if clear_placeholder_body { 1 } else { 0 },
             ],
         )?;
 
@@ -1071,6 +1257,7 @@ impl Storage {
         } else {
             media_preview_label(m.media_type).to_string()
         };
+        let sealed_preview = self.seal_field(&preview)?;
         let unread_delta = if was_inserted && increment_unread && !m.is_outgoing {
             1
         } else {
@@ -1087,7 +1274,7 @@ impl Storage {
             "#,
             params![
                 m.chat_id,
-                preview,
+                sealed_preview,
                 resolved_sender,
                 m.timestamp,
                 unread_delta,
@@ -1242,7 +1429,8 @@ impl Storage {
     }
 
     pub fn get_message_media_meta(&self, download_id: &str) -> Option<(u8, String)> {
-        self.conn
+        let (mt, raw_enc) = self
+            .conn
             .query_row(
                 "SELECT media_type, enc_params_hex FROM messages WHERE download_id = ?1 LIMIT 1",
                 params![download_id],
@@ -1250,11 +1438,14 @@ impl Storage {
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        let enc = self.unseal_field(&raw_enc).ok()?;
+        Some((mt, enc))
     }
 
     pub fn get_message_media_meta_ex(&self, download_id: &str) -> Option<(u8, String, u8)> {
-        self.conn
+        let (mt, raw_enc, chat_type) = self
+            .conn
             .query_row(
                 "SELECT m.media_type, m.enc_params_hex, COALESCE(c.chat_type, 0) FROM messages m LEFT JOIN chats c ON c.id = m.chat_id WHERE m.download_id = ?1 LIMIT 1",
                 params![download_id],
@@ -1268,7 +1459,9 @@ impl Storage {
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        let enc = self.unseal_field(&raw_enc).ok()?;
+        Some((mt, enc, chat_type))
     }
 
     pub fn update_resolved_download_id(
@@ -1383,6 +1576,7 @@ impl Storage {
         let mut out = Vec::new();
         for row in rows {
             let mut chat = row?;
+            chat.last_message_text = self.unseal_field(&chat.last_message_text)?;
             if !chat.is_group && chat.chat_type != 4 && is_low_quality_name(&chat.name) {
                 let resolved = self.resolve_display_name(&chat.peer_number, &chat.name);
                 if !is_low_quality_name(&resolved) {
@@ -1471,12 +1665,12 @@ impl Storage {
         if let Some(before) = before_timestamp {
             let rows = stmt.query_map(params![chat_id, before, limit], Self::map_message_row)?;
             for row in rows {
-                out.push(row?);
+                out.push(self.unseal_message(row?)?);
             }
         } else {
             let rows = stmt.query_map(params![chat_id, limit], Self::map_message_row)?;
             for row in rows {
-                out.push(row?);
+                out.push(self.unseal_message(row?)?);
             }
         }
         // Return chronological order (oldest -> newest) for chat view
@@ -1499,9 +1693,38 @@ impl Storage {
         kind: &str,
         limit: i64,
     ) -> Result<Vec<MessageRecord>, StorageError> {
+        let cap = limit.clamp(1, 200) as usize;
+        if kind == "links" {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
+                       m.body, m.media_type, m.download_id, m.bucket, m.local_path,
+                       m.timestamp, m.is_outgoing, m.status, m.thumb_path, m.enc_params_hex,
+                       m.msg_info, m.lat, m.lon, m.duration,
+                       m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
+                FROM messages m
+                WHERE m.chat_id = ?1 AND (m.media_type = 8 OR m.body != '')
+                ORDER BY m.timestamp DESC, m.token DESC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![chat_id], Self::map_message_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let msg = self.unseal_message(row?)?;
+                if msg.media_type == 8
+                    || msg.body.contains("http://")
+                    || msg.body.contains("https://")
+                {
+                    out.push(msg);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let filter_sql = match kind {
             "files" => "m.media_type = 10",
-            "links" => "(m.media_type = 8 OR m.body LIKE '%http://%' OR m.body LIKE '%https://%')",
             _ => "m.media_type IN (1, 3, 6, 11, 14)",
         };
         let sql = format!(
@@ -1518,26 +1741,26 @@ impl Storage {
             "#
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![chat_id, limit.clamp(1, 200)], Self::map_message_row)?;
+        let rows = stmt.query_map(params![chat_id, cap as i64], Self::map_message_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            out.push(self.unseal_message(row?)?);
         }
         Ok(out)
     }
 
-    /// Searches messages within a single chat (case-insensitive substring match on body/msg_info).
+    /// Searches messages within a single chat (Unicode case-insensitive substring match on decrypted body/msg_info).
     pub fn search_messages(
         &self,
         chat_id: &str,
         query: &str,
         limit: i64,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        let q = query.trim();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let like = format!("%{q}%");
+        let cap = limit.clamp(1, 200) as usize;
         let mut stmt = self.conn.prepare(
             r#"
             SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
@@ -1546,31 +1769,36 @@ impl Storage {
                    m.msg_info, m.lat, m.lon, m.duration,
                    m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
             FROM messages m
-            WHERE m.chat_id = ?1 AND (m.body LIKE ?2 OR m.msg_info LIKE ?2)
+            WHERE m.chat_id = ?1 AND (m.body != '' OR m.msg_info != '')
             ORDER BY m.timestamp DESC, m.token DESC
-            LIMIT ?3
             "#,
         )?;
-        let rows = stmt.query_map(params![chat_id, like, limit.clamp(1, 200)], Self::map_message_row)?;
+        let rows = stmt.query_map(params![chat_id], Self::map_message_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let msg = self.unseal_message(row?)?;
+            if msg.body.to_lowercase().contains(&q) || msg.msg_info.to_lowercase().contains(&q) {
+                out.push(msg);
+                if out.len() >= cap {
+                    break;
+                }
+            }
         }
         out.reverse();
         Ok(out)
     }
 
-    /// Searches messages across ALL chats.
+    /// Searches messages across ALL chats (Unicode case-insensitive match on decrypted body/msg_info).
     pub fn search_all_messages(
         &self,
         query: &str,
         limit: i64,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        let q = query.trim();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let like = format!("%{q}%");
+        let cap = limit.clamp(1, 200) as usize;
         let mut stmt = self.conn.prepare(
             r#"
             SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
@@ -1579,21 +1807,27 @@ impl Storage {
                    m.msg_info, m.lat, m.lon, m.duration,
                    m.is_edited, m.is_pinned, m.reactions, m.note_checked, m.is_deleted_remotely, m.edit_history
             FROM messages m
-            WHERE m.body LIKE ?1 OR m.msg_info LIKE ?1
+            WHERE m.body != '' OR m.msg_info != ''
             ORDER BY m.timestamp DESC, m.token DESC
-            LIMIT ?2
             "#,
         )?;
-        let rows = stmt.query_map(params![like, limit.clamp(1, 200)], Self::map_message_row)?;
+        let rows = stmt.query_map([], Self::map_message_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let msg = self.unseal_message(row?)?;
+            if msg.body.to_lowercase().contains(&q) || msg.msg_info.to_lowercase().contains(&q) {
+                out.push(msg);
+                if out.len() >= cap {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
 
     pub fn get_message_by_token(&self, token: u64) -> Option<MessageRecord> {
-        self.conn
+        let row = self
+            .conn
             .query_row(
                 r#"
                 SELECT m.token, m.seq, m.chat_id, m.sender_id, m.sender_name,
@@ -1610,7 +1844,8 @@ impl Storage {
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        self.unseal_message(row).ok()
     }
 
     pub fn find_chat_id_by_message_token(&self, token: u64) -> Option<String> {
@@ -1673,15 +1908,17 @@ impl Storage {
                 },
             )
             .optional()?;
-        if let Some((body, mt, sender, ts)) = latest {
+        if let Some((raw_body, mt, sender, ts)) = latest {
+            let body = self.unseal_field(&raw_body)?;
             let preview = if !body.is_empty() {
                 body
             } else {
                 media_preview_label(mt).to_string()
             };
+            let sealed_preview = self.seal_field(&preview)?;
             self.conn.execute(
                 "UPDATE chats SET last_message_text = ?2, last_message_sender = ?3, last_message_time = ?4 WHERE id = ?1",
-                params![chat_id, preview, sender, ts],
+                params![chat_id, sealed_preview, sender, ts],
             )?;
         } else {
             self.conn.execute(
@@ -1693,7 +1930,7 @@ impl Storage {
     }
 
     fn append_edit_history_entry(&self, token: u64, previous_body: &str) -> Result<(), StorageError> {
-        let cur_hist: String = self
+        let raw_hist: String = self
             .conn
             .query_row(
                 "SELECT edit_history FROM messages WHERE token = ?1",
@@ -1702,6 +1939,7 @@ impl Storage {
             )
             .optional()?
             .unwrap_or_default();
+        let cur_hist = self.unseal_field(&raw_hist)?;
         let mut entries: Vec<serde_json::Value> =
             serde_json::from_str(&cur_hist).unwrap_or_default();
         let edited_at = std::time::SystemTime::now()
@@ -1723,9 +1961,10 @@ impl Storage {
                 entries.drain(0..drop_n);
             }
             let next_json = serde_json::to_string(&entries).unwrap_or_default();
+            let sealed_hist = self.seal_field(&next_json)?;
             self.conn.execute(
                 "UPDATE messages SET is_edited = 1, edit_history = ?2 WHERE token = ?1",
-                params![token as i64, next_json],
+                params![token as i64, sealed_hist],
             )?;
         }
         Ok(())
@@ -1741,9 +1980,10 @@ impl Storage {
                     }
                 }
             }
+            let sealed_body = self.seal_field(new_body)?;
             self.conn.execute(
                 "UPDATE messages SET body = ?2, is_edited = 1 WHERE token = ?1",
-                params![token as i64, new_body],
+                params![token as i64, sealed_body],
             )?;
             let _ = self.refresh_chat_last_message(cid);
         }
@@ -1800,9 +2040,10 @@ impl Storage {
         } else {
             serde_json::to_string(&map).unwrap_or_default()
         };
+        let sealed_reactions = self.seal_field(&json)?;
         self.conn.execute(
             "UPDATE messages SET reactions = ?2 WHERE token = ?1",
-            params![token as i64, json],
+            params![token as i64, sealed_reactions],
         )?;
         Ok(Some(msg.chat_id))
     }
@@ -1833,9 +2074,10 @@ impl Storage {
         } else {
             serde_json::to_string(&map).unwrap_or_default()
         };
+        let sealed_reactions = self.seal_field(&json)?;
         self.conn.execute(
             "UPDATE messages SET reactions = ?2 WHERE token = ?1",
-            params![token as i64, json],
+            params![token as i64, sealed_reactions],
         )?;
         Ok(Some(msg.chat_id))
     }
@@ -1930,9 +2172,10 @@ impl Storage {
             }
         }
         let updated = serde_json::to_string(&v).unwrap_or(msg.msg_info);
+        let sealed_info = self.seal_field(&updated)?;
         self.conn.execute(
             "UPDATE messages SET msg_info = ?2 WHERE token = ?1",
-            params![token as i64, updated],
+            params![token as i64, sealed_info],
         )?;
         Ok(Some(msg.chat_id))
     }
@@ -2984,6 +3227,133 @@ mod tests {
             .query_row("SELECT device_key_hex FROM account WHERE id = 1", [], |r| r.get(0))
             .unwrap();
         assert!(migrated_raw.starts_with(keystore::STRING_PREFIX));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_encryption_migration_and_search_work_transparently() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_test_enc_hist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("vitter.db");
+        let db = Storage::open(&db_path).unwrap();
+
+        db.upsert_chat(&ChatRecord {
+            id: "peer:+375291110000".into(),
+            peer_number: "+375291110000".into(),
+            name: "Алиса".into(),
+            last_message_text: "Секретное превью".into(),
+            last_message_time: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+
+        db.upsert_message_with_options(
+            &MessageRecord {
+                token: 42001,
+                chat_id: "peer:+375291110000".into(),
+                sender_id: "+375291110000".into(),
+                sender_name: "Алиса".into(),
+                body: "Встречаемся в Минске https://example.org/map".into(),
+                media_type: 0,
+                download_id: "dl_enc_test".into(),
+                enc_params_hex: "deadbeef".into(),
+                msg_info: r#"{"Title":"Карта"}"#.into(),
+                timestamp: 2000,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        db.toggle_message_reaction(42001, "👍", "me").unwrap();
+        db.edit_message(42001, "Встречаемся в Гродно https://example.org/map2")
+            .unwrap();
+
+        // Raw SQLite values must all be encrypted (enc:v1:...) with zero plaintext leaks.
+        let (raw_body, raw_info, raw_enc, raw_react, raw_hist): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = db
+            .conn
+            .query_row(
+                "SELECT body, msg_info, enc_params_hex, reactions, edit_history FROM messages WHERE token = 42001",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        for raw in [&raw_body, &raw_info, &raw_enc, &raw_react, &raw_hist] {
+            assert!(raw.starts_with(keystore::STRING_PREFIX));
+        }
+        assert!(!raw_body.contains("Гродно"));
+        assert!(!raw_info.contains("Карта"));
+        assert!(!raw_hist.contains("Минске"));
+
+        let raw_preview: String = db
+            .conn
+            .query_row(
+                "SELECT last_message_text FROM chats WHERE id = 'peer:+375291110000'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_preview.starts_with(keystore::STRING_PREFIX));
+        assert!(!raw_preview.contains("Гродно"));
+
+        // Decrypted read, Unicode case-insensitive search, link listing, and media meta work seamlessly.
+        let found_chat = db.search_messages("peer:+375291110000", "гродно", 10).unwrap();
+        assert_eq!(found_chat.len(), 1);
+        assert_eq!(found_chat[0].token, 42001);
+
+        let found_all = db.search_all_messages("карта", 10).unwrap();
+        assert_eq!(found_all.len(), 1);
+
+        let links = db.list_chat_media("peer:+375291110000", "links", 10).unwrap();
+        assert_eq!(links.len(), 1);
+
+        let meta = db.get_message_media_meta("dl_enc_test").unwrap();
+        assert_eq!(meta.1, "deadbeef");
+
+        // Simulate legacy unencrypted DB before migration flag and reopen -> auto-migrates in place.
+        db.conn
+            .execute_batch(
+                r#"
+                DELETE FROM meta WHERE key = 'history_encryption_v1';
+                INSERT INTO messages (token, chat_id, sender_id, sender_name, body, msg_info, timestamp)
+                VALUES (42002, 'peer:+375291110000', '+375291110000', 'Алиса', 'Legacy plain text', '{"k":"v"}', 3000);
+                "#,
+            )
+            .unwrap();
+        drop(db);
+
+        let reopened = Storage::open(&db_path).unwrap();
+        let migrated_raw_body: String = reopened
+            .conn
+            .query_row("SELECT body FROM messages WHERE token = 42002", [], |r| r.get(0))
+            .unwrap();
+        assert!(migrated_raw_body.starts_with(keystore::STRING_PREFIX));
+        assert!(!migrated_raw_body.contains("Legacy"));
+        assert_eq!(
+            reopened.get_message_by_token(42002).unwrap().body,
+            "Legacy plain text"
+        );
+
+        // Tampered ciphertext must return an error instead of leaking gibberish.
+        reopened
+            .conn
+            .execute(
+                "UPDATE messages SET body = 'enc:v1:AAAA' WHERE token = 42002",
+                [],
+            )
+            .unwrap();
+        assert!(reopened.list_messages("peer:+375291110000", 10, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
