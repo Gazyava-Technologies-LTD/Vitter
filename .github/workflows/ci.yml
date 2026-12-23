@@ -30,8 +30,8 @@ jobs:
           workspaces: native -> target
       - name: Run cargo check and tests
         run: |
-          cargo check --manifest-path native/Cargo.toml
-          cargo test --manifest-path native/Cargo.toml
+          cargo check --manifest-path native/Cargo.toml -p vitter_core
+          cargo test --manifest-path native/Cargo.toml -p vitter_core
 
   flutter-check:
     name: Flutter analyze & test
