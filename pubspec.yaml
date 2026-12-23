@@ -27,5 +27,9 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^6.0.0
 
+dependency_overrides:
+  # 2.12.2+ requires Xcode 26 (Swift 6.2 `isolation: #isolation`), breaking Xcode 16.4 builds.
+  video_player_avfoundation: 2.12.1
+
 flutter:
   uses-material-design: true
