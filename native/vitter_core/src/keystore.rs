@@ -302,18 +302,11 @@ mod unix_keyring {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn load_key(data_dir: &Path) -> Option<[u8; 32]> {
-        let acct = account_id_for_dir(data_dir);
-        let out = Command::new("secret-tool")
-            .args(["lookup", "service", SERVICE, "account", &acct])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+    fn parse_hex_key_output(out: &std::process::Output) -> Option<[u8; 32]> {
         if !out.status.success() {
             return None;
         }
-        let hex_s = String::from_utf8(out.stdout).ok()?;
+        let hex_s = String::from_utf8(out.stdout.clone()).ok()?;
         let bytes = hex::decode(hex_s.trim()).ok()?;
         if bytes.len() != 32 {
             return None;
@@ -324,11 +317,39 @@ mod unix_keyring {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn load_key(data_dir: &Path) -> Option<[u8; 32]> {
+        let acct = account_id_for_dir(data_dir);
+        // 1. Freedesktop Secret Service (GNOME Keyring & KDE KWallet Secret Service API)
+        if let Ok(out) = Command::new("secret-tool")
+            .args(["lookup", "service", SERVICE, "account", &acct])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if let Some(key) = parse_hex_key_output(&out) {
+                return Some(key);
+            }
+        }
+        // 2. Native KDE Plasma KWallet CLI fallback when secret-tool is not installed
+        if let Ok(out) = Command::new("kwallet-query")
+            .args(["-r", &acct, "-f", "Vitter", "kdewallet"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if let Some(key) = parse_hex_key_output(&out) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn store_key(data_dir: &Path, key: &[u8; 32]) -> Result<(), KeystoreError> {
         let acct = account_id_for_dir(data_dir);
         let hex_key = hex::encode(key);
-        // secret-tool reads the secret from stdin, never argv.
-        let mut child = Command::new("secret-tool")
+        // 1. Try secret-tool (reads secret from stdin, never argv)
+        if let Ok(mut child) = Command::new("secret-tool")
             .args([
                 "store",
                 "--label=Vitter Master Key",
@@ -341,20 +362,36 @@ mod unix_keyring {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| KeystoreError::OsProtect(format!("secret-tool spawn failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(hex_key.as_bytes())
-                .map_err(KeystoreError::Io)?;
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(hex_key.as_bytes());
+            }
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
         }
-        let status = child.wait().map_err(KeystoreError::Io)?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(KeystoreError::OsProtect(
-                "secret-tool store failed (no Secret Service daemon)".into(),
-            ))
+        // 2. Native KDE Plasma KWallet CLI fallback (reads secret from stdin)
+        if let Ok(mut child) = Command::new("kwallet-query")
+            .args(["-w", &acct, "-f", "Vitter", "kdewallet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(hex_key.as_bytes());
+            }
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
         }
+        Err(KeystoreError::OsProtect(
+            "neither secret-tool nor kwallet-query succeeded".into(),
+        ))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
