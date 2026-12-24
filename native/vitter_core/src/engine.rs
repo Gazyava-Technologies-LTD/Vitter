@@ -2468,6 +2468,7 @@ async fn handle_command(
                     let seq = sn.alloc_seq();
                     let _ = sn.send_packet(OP_GET_GROUP_INFO, seq, 0, &encode_get_group_info(active_udid, gid, seq)).await;
                 }
+                trigger_business_app_enrichment(shared, sn, active_udid).await;
             }
             false
         }
@@ -3073,7 +3074,10 @@ async fn handle_incoming_packet(
                     let is_outgoing = same_phone_str(&msg.origin_phone_number, &my_phone)
                         || (!my_mid.is_empty()
                             && (msg.origin_phone_number == my_mid || msg.peer_emid == my_mid));
-                    if !is_outgoing && !msg.client_name.is_empty() {
+                    if !is_outgoing
+                        && !msg.client_name.is_empty()
+                        && !crate::storage::is_business_peer_id(&msg.origin_phone_number)
+                    {
                         let _ = s.storage.upsert_contact(&ContactRecord {
                             id: msg.origin_phone_number.clone(),
                             phone_number: msg.origin_phone_number.clone(),
@@ -3113,11 +3117,11 @@ async fn handle_incoming_packet(
                         chat_type: 0,
                         ..Default::default()
                     });
-                    let preview = if !msg.text.is_empty() {
-                        msg.text.clone()
-                    } else {
-                        crate::storage::media_preview_label(msg.media_type).to_string()
-                    };
+                    let preview = crate::storage::message_preview_text(
+                        msg.media_type,
+                        &msg.text,
+                        &msg.msg_info,
+                    );
                     let was_inserted = s
                         .storage
                         .upsert_message(&MessageRecord {
@@ -3234,11 +3238,11 @@ async fn handle_incoming_packet(
                             ..Default::default()
                         });
                     }
-                    let preview = if !msg.text.is_empty() {
-                        msg.text.clone()
-                    } else {
-                        crate::storage::media_preview_label(msg.media_type).to_string()
-                    };
+                    let preview = crate::storage::message_preview_text(
+                        msg.media_type,
+                        &msg.text,
+                        &msg.msg_info,
+                    );
                     let notif_sender = if !group_title.is_empty() {
                         format!("{group_title} · {sender_name}")
                     } else {
@@ -4810,6 +4814,7 @@ async fn handle_incoming_packet(
                     enc_hs
                 ),
             );
+            trigger_business_app_enrichment(shared, sn, active_udid).await;
             None
         }
 
@@ -5018,6 +5023,41 @@ async fn handle_incoming_packet(
                     let _ = s.storage.commit_transaction();
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
+            }
+            None
+        }
+
+        // GetAppDetailsReply (399) — official brand names for `External:<app_id>` business chats
+        OP_GET_APP_DETAILS_REPLY => {
+            if let Ok(rep) = GetAppDetailsReplyMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 399: status={} seq={} apps={}",
+                        rep.status,
+                        rep.seq,
+                        rep.apps.len()
+                    ),
+                );
+                if let Ok(mut s) = shared.lock() {
+                    let mut updated = false;
+                    let _ = s.storage.begin_transaction();
+                    for app in &rep.apps {
+                        if !app.name.trim().is_empty() {
+                            if let Ok(true) =
+                                s.storage.apply_business_app_metadata(app.app_id, &app.name, "")
+                            {
+                                updated = true;
+                            }
+                        }
+                    }
+                    let _ = s.storage.commit_transaction();
+                    if updated {
+                        s.push_event(CoreEvent::ChatsUpdated);
+                    }
+                }
+            } else {
+                trace_log(shared, "DECODE 399: err");
             }
             None
         }
@@ -5553,11 +5593,11 @@ async fn handle_incoming_packet(
                         chat_type: 2,
                         ..Default::default()
                     });
-                    let preview = if !msg.text.is_empty() {
-                        msg.text.clone()
-                    } else {
-                        crate::storage::media_preview_label(msg.media_type).to_string()
-                    };
+                    let preview = crate::storage::message_preview_text(
+                        msg.media_type,
+                        &msg.text,
+                        &msg.msg_info,
+                    );
                     let was_inserted = s
                         .storage
                         .upsert_message(&MessageRecord {
@@ -5958,7 +5998,10 @@ async fn save_decrypted_peer_306(
         let chat_id = s
             .storage
             .resolve_peer_chat_id(&msg.origin_phone_number, &msg.peer_emid);
-        if !is_outgoing && !msg.client_name.is_empty() {
+        if !is_outgoing
+            && !msg.client_name.is_empty()
+            && !crate::storage::is_business_peer_id(&msg.origin_phone_number)
+        {
             let _ = s.storage.upsert_contact(&ContactRecord {
                 id: msg.origin_phone_number.clone(),
                 phone_number: msg.origin_phone_number.clone(),
@@ -5998,11 +6041,11 @@ async fn save_decrypted_peer_306(
             chat_type: 0,
             ..Default::default()
         });
-        let preview = if !inner.text.is_empty() {
-            inner.text.clone()
-        } else {
-            crate::storage::media_preview_label(msg.media_type).to_string()
-        };
+        let preview = crate::storage::message_preview_text(
+            msg.media_type,
+            &inner.text,
+            &inner.msg_info,
+        );
         let was_inserted = s
             .storage
             .upsert_message(&MessageRecord {
@@ -6108,11 +6151,11 @@ async fn save_decrypted_group_312(
                 thumb_path = tp.to_string_lossy().into_owned();
             }
         }
-        let preview = if !inner.text.is_empty() {
-            inner.text.clone()
-        } else {
-            crate::storage::media_preview_label(msg.media_type).to_string()
-        };
+        let preview = crate::storage::message_preview_text(
+            msg.media_type,
+            &inner.text,
+            &inner.msg_info,
+        );
         let was_inserted = s
             .storage
             .upsert_message(&MessageRecord {
@@ -6318,6 +6361,91 @@ fn build_viber_image_preview(raw_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         best_thumb.clear();
     }
     Some((orig_w, orig_h, best_thumb))
+}
+
+/// Resolves brand names and logos for `peer:External:<app_id>` business chats:
+/// 1. Sends `OP_GET_APP_DETAILS (398)` on SN for unresolved names (covers newest services).
+/// 2. In the background, downloads `content.cdn.viber.com/apps/apps.json` and official brand
+///    icons (`content.cdn.viber.com/apps/icons/360x280/<id>/icon.png`).
+async fn trigger_business_app_enrichment(
+    shared: &Arc<Mutex<SharedState>>,
+    sn: &mut SnConnection,
+    active_udid: &[u8; 20],
+) {
+    let (unresolved, media_dir) = {
+        let Ok(s) = shared.lock() else {
+            return;
+        };
+        (s.storage.list_unresolved_external_chats(), s.media_dir.clone())
+    };
+    if unresolved.is_empty() {
+        return;
+    }
+
+    // 1. Query Viber SN via OP 398 (CGetAppDetailsMsg) for chats still named `External:<id>`
+    let need_name_ids: Vec<u32> = unresolved
+        .iter()
+        .filter(|(_, _, needs_name, _)| *needs_name)
+        .map(|(_, app_id, _, _)| *app_id)
+        .collect();
+    for chunk in need_name_ids.chunks(50) {
+        let seq = sn.alloc_seq();
+        let body = encode_get_app_details(active_udid, chunk, seq);
+        let ok = sn.send_packet(OP_GET_APP_DETAILS, seq, 0, &body).await.is_ok();
+        trace_log(
+            shared,
+            &format!("TX 398 (GetAppDetails): count={} seq={} ok={ok}", chunk.len(), seq),
+        );
+    }
+
+    // 2. Background HTTP fetch: apps.json catalog + official 360x280 brand icons
+    let shared_bg = Arc::clone(shared);
+    tokio::spawn(async move {
+        let Ok(api) = WebApiClient::new() else {
+            return;
+        };
+        let need_any_name = unresolved.iter().any(|(_, _, n, _)| *n);
+        let catalog = if need_any_name {
+            api.fetch_viber_apps_catalog().await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let _ = std::fs::create_dir_all(&media_dir);
+        let mut any_changed = false;
+        for (_, app_id, needs_name, needs_icon) in unresolved {
+            let brand = if needs_name {
+                catalog.get(&app_id).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut icon_path_str = String::new();
+            if needs_icon {
+                let dest = media_dir.join(format!("biz_icon_{app_id}.png"));
+                if dest.exists() {
+                    icon_path_str = dest.to_string_lossy().into_owned();
+                } else if let Ok(bytes) = api.download_business_app_icon(app_id).await {
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        icon_path_str = dest.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            if !brand.is_empty() || !icon_path_str.is_empty() {
+                if let Ok(s) = shared_bg.lock() {
+                    if let Ok(true) =
+                        s.storage
+                            .apply_business_app_metadata(app_id, &brand, &icon_path_str)
+                    {
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+        if any_changed {
+            if let Ok(mut s) = shared_bg.lock() {
+                s.push_event(CoreEvent::ChatsUpdated);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

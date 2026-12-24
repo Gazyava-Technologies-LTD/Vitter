@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_strings.dart';
@@ -85,6 +86,7 @@ class ViberMessageContent extends StatelessWidget {
   }
 
   static final Map<String, Map<String, dynamic>?> _msgInfoCache = {};
+  static final Map<String, List<Map<String, dynamic>>?> _formattedArrayCache = {};
 
   static Map<String, dynamic>? parseMsgInfoRaw(String raw) {
     if (raw.trim().isEmpty) return null;
@@ -101,6 +103,177 @@ class ViberMessageContent extends StatelessWidget {
     }
     _msgInfoCache[raw] = parsed;
     return parsed;
+  }
+
+  /// Parses Viber `MEDIA_TYPE_FORMATTED_MESSAGE` (`mediaType == 7`) JSON arrays
+  /// such as `[{"Type":"txt","Text":"..."}, {"Type":"img",...}, {"Type":"btn",...}, {"Type":"carousel",...}]`.
+  static List<Map<String, dynamic>>? parseFormattedBlocks(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith('[')) return null;
+    if (_formattedArrayCache.containsKey(trimmed)) {
+      return _formattedArrayCache[trimmed];
+    }
+    List<Map<String, dynamic>>? out;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is List) {
+        final items = <Map<String, dynamic>>[];
+        for (final el in decoded) {
+          if (el is Map) {
+            final map = Map<String, dynamic>.from(el);
+            final type = (map['Type'] ?? map['type'] ?? '').toString().trim();
+            if (type.isNotEmpty) {
+              items.add(map);
+            }
+          }
+        }
+        if (items.isNotEmpty) {
+          out = items;
+        }
+      }
+    } catch (_) {
+      out = null;
+    }
+    if (_formattedArrayCache.length > 512) {
+      _formattedArrayCache.clear();
+    }
+    _formattedArrayCache[trimmed] = out;
+    return out;
+  }
+
+  /// Extracts a clean human-readable preview line from a formatted JSON array (if any).
+  static String? extractFormattedPreviewText(String raw) {
+    final blocks = parseFormattedBlocks(raw);
+    if (blocks == null) return null;
+    for (final b in blocks) {
+      final type = (b['Type'] ?? b['type'] ?? '').toString().toLowerCase();
+      if (type == 'txt') {
+        final t = (b['Text'] ?? b['text'] ?? '').toString().trim();
+        if (t.isNotEmpty && !t.startsWith('#')) {
+          return t
+              .replaceAll(RegExp(r'[\r\n\t]+'), ' ')
+              .replaceAll(RegExp(r'[*~`]+'), '')
+              .replaceAll(RegExp(r'\s{2,}'), ' ')
+              .trim();
+        }
+      }
+    }
+    return null;
+  }
+
+  static final RegExp _urlAndCodePattern = RegExp(
+    r'```([\s\S]+?)```|(https?://[^\s<>"]+|(?:www\.)[^\s<>"]+)',
+  );
+
+  static final RegExp _inlineFormatPattern = RegExp(
+    r'(\*[^\s\n*](?:[^\n*]*?[^\s\n*])?\*|(?<![\p{L}\p{N}_])_[^\s\n_](?:[^\n_]*?[^\s\n_])?_(?![\p{L}\p{N}_])|~[^\s\n~](?:[^\n~]*?[^\s\n~])?~)',
+    unicode: true,
+  );
+
+  /// Parses Viber inline formatting (`*bold*`, `_italic_`, `~strike~`, ```` ```mono``` ````)
+  /// and auto-links `http(s)://` / `www.` URLs while never mangling `_`/`*` inside URLs.
+  static List<InlineSpan> buildFormattedSpans(
+    String text, {
+    required TextStyle baseStyle,
+    required Color linkColor,
+    required Color codeBgColor,
+    ValueChanged<String>? onOpenUrl,
+    List<GestureRecognizer>? ownedRecognizers,
+  }) {
+    final spans = <InlineSpan>[];
+    int cursor = 0;
+
+    void addStyledPlain(String segment) {
+      if (segment.isEmpty) return;
+      int segPos = 0;
+      for (final m in _inlineFormatPattern.allMatches(segment)) {
+        if (m.start > segPos) {
+          spans.add(
+            TextSpan(text: segment.substring(segPos, m.start), style: baseStyle),
+          );
+        }
+        final token = m.group(0)!;
+        final marker = token[0];
+        final inner = token.substring(1, token.length - 1);
+        final TextStyle styled = switch (marker) {
+          '*' => baseStyle.copyWith(fontWeight: FontWeight.w700),
+          '_' => baseStyle.copyWith(fontStyle: FontStyle.italic),
+          '~' => baseStyle.copyWith(
+              decoration: TextDecoration.combine([
+                if (baseStyle.decoration != null) baseStyle.decoration!,
+                TextDecoration.lineThrough,
+              ]),
+            ),
+          _ => baseStyle,
+        };
+        spans.add(TextSpan(text: inner, style: styled));
+        segPos = m.end;
+      }
+      if (segPos < segment.length) {
+        spans.add(TextSpan(text: segment.substring(segPos), style: baseStyle));
+      }
+    }
+
+    for (final m in _urlAndCodePattern.allMatches(text)) {
+      if (m.start > cursor) {
+        addStyledPlain(text.substring(cursor, m.start));
+      }
+      final codeGroup = m.group(1);
+      final urlGroup = m.group(2);
+      if (codeGroup != null) {
+        spans.add(
+          TextSpan(
+            text: codeGroup,
+            style: baseStyle.copyWith(
+              fontFamily: 'Consolas',
+              fontFamilyFallback: const ['monospace'],
+              backgroundColor: codeBgColor,
+            ),
+          ),
+        );
+      } else if (urlGroup != null) {
+        // Trim trailing sentence punctuation (`.`, `,`, `;`, `)`, `!`) from link target
+        var cleanUrl = urlGroup;
+        var trailing = '';
+        while (cleanUrl.isNotEmpty &&
+            '.,;:!?)]»'.contains(cleanUrl[cleanUrl.length - 1])) {
+          trailing = cleanUrl[cleanUrl.length - 1] + trailing;
+          cleanUrl = cleanUrl.substring(0, cleanUrl.length - 1);
+        }
+        if (cleanUrl.isNotEmpty) {
+          final launchTarget = cleanUrl.startsWith('http://') ||
+                  cleanUrl.startsWith('https://')
+              ? cleanUrl
+              : 'https://$cleanUrl';
+          TapGestureRecognizer? recognizer;
+          if (onOpenUrl != null) {
+            recognizer = TapGestureRecognizer()
+              ..onTap = () => onOpenUrl(launchTarget);
+            ownedRecognizers?.add(recognizer);
+          }
+          spans.add(
+            TextSpan(
+              text: cleanUrl,
+              style: baseStyle.copyWith(
+                color: linkColor,
+                decoration: TextDecoration.underline,
+                decorationColor: linkColor,
+              ),
+              recognizer: recognizer,
+            ),
+          );
+        }
+        if (trailing.isNotEmpty) {
+          spans.add(TextSpan(text: trailing, style: baseStyle));
+        }
+      }
+      cursor = m.end;
+    }
+
+    if (cursor < text.length) {
+      addStyledPlain(text.substring(cursor));
+    }
+    return spans;
   }
 
   static String extractFileName(ViberMessage msg) {
@@ -236,8 +409,12 @@ class ViberMessageContent extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final tr = AppStrings.of(context);
+    final viber = ViberColors.of(context);
     final info = parseMsgInfoRaw(message.msgInfo);
+    final formattedBlocks = parseFormattedBlocks(message.msgInfo) ??
+        parseFormattedBlocks(message.text);
     final customStickerUrl = extractCustomStickerUrl(message);
+    var renderedFormattedBlocks = false;
 
     final hasLocal = FileMediaCache.exists(message.mediaPath);
     final hasThumb = FileMediaCache.exists(message.thumbPath);
@@ -323,10 +500,22 @@ class ViberMessageContent extends StatelessWidget {
         children.add(_buildLocationOrEventCard(theme, cs, tr, info));
         break;
 
-      case 7: // MEDIA_TYPE_FORMATTED_MESSAGE (Polls / Formatted / Rich)
+      case 7: // MEDIA_TYPE_FORMATTED_MESSAGE (Polls / Formatted / Business Rich Blocks)
         final poll = _extractPoll(info);
         if (poll != null) {
           children.add(_buildPollCard(poll.$1, poll.$2, theme, cs, tr));
+        } else if (formattedBlocks != null) {
+          final widgets = _buildFormattedBlocks(
+            formattedBlocks,
+            theme,
+            cs,
+            viber,
+            tr,
+          );
+          if (widgets.isNotEmpty) {
+            children.addAll(widgets);
+            renderedFormattedBlocks = true;
+          }
         } else if (info != null) {
           final rich = _buildRichMediaCard(theme, cs, tr, info);
           if (rich != null) children.add(rich);
@@ -440,29 +629,40 @@ class ViberMessageContent extends StatelessWidget {
                 isCustomStickerUrlText(trimmedText)) ||
             RegExp(r'^[\w\-\.\s]+\.(png|webp|gif|jpe?g)$', caseSensitive: false)
                 .hasMatch(trimmedText));
+    final isRawFormattedJson =
+        trimmedText.startsWith('[') && parseFormattedBlocks(trimmedText) != null;
     final showText = trimmedText.isNotEmpty &&
+        !renderedFormattedBlocks &&
+        !isRawFormattedJson &&
         !(hasDedicatedCard && isSyntheticPlaceholder(message)) &&
         !isInternalMediaName &&
         !isCustomStickerBody;
 
-    final viber = ViberColors.of(context);
     if (showText) {
       final isTaskNote = isMyNotes ||
           message.msgInfo.contains('checkedToken') ||
           message.noteChecked;
-      final textWidget = Text(
-        message.text,
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: message.isOutgoing ? viber.outgoingText : viber.incomingText,
-          fontSize: 14,
-          height: 1.35,
-          decoration:
-              isTaskNote && message.noteChecked ? TextDecoration.lineThrough : null,
-          decorationColor:
-              message.isOutgoing ? viber.outgoingMuted : viber.incomingMuted,
+      final baseStyle = (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
+        color: message.isOutgoing ? viber.outgoingText : viber.incomingText,
+        fontSize: 14,
+        height: 1.35,
+        decoration:
+            isTaskNote && message.noteChecked ? TextDecoration.lineThrough : null,
+        decorationColor:
+            message.isOutgoing ? viber.outgoingMuted : viber.incomingMuted,
+      );
+      final linkColor = message.isOutgoing
+          ? viber.outgoingText.withValues(alpha: 0.95)
+          : cs.primary;
+      children.add(
+        _ViberRichText(
+          text: message.text,
+          baseStyle: baseStyle,
+          linkColor: linkColor,
+          codeBgColor: cs.surface.withValues(alpha: 0.35),
+          onOpenUrl: controller.openExternalUrl,
         ),
       );
-      children.add(textWidget);
       if (message.mediaType == 0) {
         final inlineUrl = extractFirstUrl(message.text);
         if (inlineUrl != null) {
@@ -1980,6 +2180,282 @@ class ViberMessageContent extends StatelessWidget {
     );
   }
 
+  static String? _extractActionUrl(Object? actionRaw) {
+    if (actionRaw is String) {
+      final s = actionRaw.trim();
+      if (s.startsWith('http://') || s.startsWith('https://')) return s;
+      if (s.startsWith('{')) {
+        try {
+          return _extractActionUrl(jsonDecode(s));
+        } catch (_) {
+          return null;
+        }
+      }
+      return null;
+    }
+    if (actionRaw is Map) {
+      final params = actionRaw['parameters'] ?? actionRaw['Parameters'];
+      if (params is Map) {
+        final u = (params['url'] ?? params['URL'] ?? params['Url'] ?? '')
+            .toString()
+            .trim();
+        if (u.startsWith('http://') || u.startsWith('https://')) return u;
+      }
+      final u = (actionRaw['url'] ?? actionRaw['URL'] ?? actionRaw['ActionBody'] ?? '')
+          .toString()
+          .trim();
+      if (u.startsWith('http://') || u.startsWith('https://')) return u;
+    }
+    return null;
+  }
+
+  List<Widget> _buildFormattedBlocks(
+    List<Map<String, dynamic>> blocks,
+    ThemeData theme,
+    ColorScheme cs,
+    ViberColors viber,
+    AppStrings tr,
+  ) {
+    final out = <Widget>[];
+    final baseStyle = (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
+      color: message.isOutgoing ? viber.outgoingText : viber.incomingText,
+      fontSize: 14,
+      height: 1.35,
+    );
+    final linkColor = message.isOutgoing
+        ? viber.outgoingText.withValues(alpha: 0.95)
+        : cs.primary;
+    final codeBg = cs.surface.withValues(alpha: 0.35);
+
+    for (final block in blocks) {
+      final type = (block['Type'] ?? block['type'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      switch (type) {
+        case 'txt':
+          final txt = (block['Text'] ?? block['text'] ?? '').toString().trim();
+          if (txt.isEmpty || txt.startsWith('#')) continue;
+          if (out.isNotEmpty) out.add(const SizedBox(height: 8));
+          out.add(
+            _ViberRichText(
+              text: txt,
+              baseStyle: baseStyle,
+              linkColor: linkColor,
+              codeBgColor: codeBg,
+              onOpenUrl: controller.openExternalUrl,
+            ),
+          );
+          break;
+
+        case 'img':
+          final imgUrl = (block['ImageUrl'] ??
+                  block['imageUrl'] ??
+                  block['GifUrl'] ??
+                  block['gifUrl'] ??
+                  '')
+              .toString()
+              .trim();
+          if (!imgUrl.startsWith('http://') && !imgUrl.startsWith('https://')) {
+            continue;
+          }
+          final actionUrl = _extractActionUrl(block['Action'] ?? block['action']);
+          final dw = double.tryParse(
+                  (block['DisplayWidth'] ?? block['width'] ?? '').toString()) ??
+              0;
+          final dh = double.tryParse(
+                  (block['DisplayHeight'] ?? block['height'] ?? '').toString()) ??
+              0;
+          double w = 280;
+          double h = 180;
+          if (dw > 0 && dh > 0) {
+            final ratio = dw / dh;
+            w = 280;
+            h = (w / ratio).clamp(110.0, 280.0);
+          }
+          if (out.isNotEmpty) out.add(const SizedBox(height: 8));
+          out.add(
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                onTap: () {
+                  if (actionUrl != null) {
+                    controller.openExternalUrl(actionUrl);
+                  } else {
+                    onOpenImage(imgUrl);
+                  }
+                },
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.network(
+                    imgUrl,
+                    width: w,
+                    height: h,
+                    fit: BoxFit.cover,
+                    cacheWidth: 560,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+            ),
+          );
+          break;
+
+        case 'btn':
+          final caption = (block['Caption'] ??
+                  block['caption'] ??
+                  block['Text'] ??
+                  block['text'] ??
+                  block['name'] ??
+                  '')
+              .toString()
+              .trim();
+          final actionUrl = _extractActionUrl(
+            block['Action'] ?? block['action'] ?? block['url'],
+          );
+          if (caption.isEmpty || caption.startsWith('#')) continue;
+          if (out.isNotEmpty) out.add(const SizedBox(height: 8));
+          out.add(
+            SizedBox(
+              width: 280,
+              child: OutlinedButton.icon(
+                onPressed: actionUrl != null
+                    ? () => controller.openExternalUrl(actionUrl)
+                    : null,
+                icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                label: Text(
+                  caption,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+              ),
+            ),
+          );
+          break;
+
+        case 'carousel':
+          final rawItems = block['items'] ?? block['Items'];
+          if (rawItems is! List || rawItems.isEmpty) continue;
+          final cards = <Widget>[];
+          for (final item in rawItems) {
+            if (item is! Map) continue;
+            final cardImg = (item['imageUrl'] ?? item['ImageUrl'] ?? '')
+                .toString()
+                .trim();
+            final cardText =
+                (item['text'] ?? item['Text'] ?? '').toString().trim();
+            final primaryBtn = item['primaryButton'] ?? item['PrimaryButton'];
+            String btnName = '';
+            String? btnUrl;
+            if (primaryBtn is Map) {
+              btnName =
+                  (primaryBtn['name'] ?? primaryBtn['Caption'] ?? '').toString().trim();
+              btnUrl = _extractActionUrl(primaryBtn['url'] ?? primaryBtn['Action']);
+            }
+            final hasRealImg =
+                cardImg.startsWith('http://') || cardImg.startsWith('https://');
+            final hasRealText = cardText.isNotEmpty && !cardText.startsWith('#');
+            final hasRealBtn = btnName.isNotEmpty && !btnName.startsWith('#');
+            if (!hasRealImg && !hasRealText && !hasRealBtn) continue;
+
+            cards.add(
+              Container(
+                width: 196,
+                margin: const EdgeInsets.only(right: 8),
+                decoration: BoxDecoration(
+                  color: cs.surface.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.35),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (hasRealImg)
+                      GestureDetector(
+                        onTap: () {
+                          if (btnUrl != null) {
+                            controller.openExternalUrl(btnUrl);
+                          } else {
+                            onOpenImage(cardImg);
+                          }
+                        },
+                        child: Image.network(
+                          cardImg,
+                          width: 196,
+                          height: 124,
+                          fit: BoxFit.cover,
+                          cacheWidth: 400,
+                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                        ),
+                      ),
+                    if (hasRealText)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+                        child: _ViberRichText(
+                          text: cardText,
+                          baseStyle: baseStyle.copyWith(fontSize: 13),
+                          linkColor: linkColor,
+                          codeBgColor: codeBg,
+                          onOpenUrl: controller.openExternalUrl,
+                        ),
+                      ),
+                    if (hasRealBtn)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+                        child: OutlinedButton(
+                          onPressed: btnUrl != null
+                              ? () => controller.openExternalUrl(btnUrl!)
+                              : null,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(double.infinity, 32),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          child: Text(
+                            btnName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelMedium,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          }
+          if (cards.isNotEmpty) {
+            if (out.isNotEmpty) out.add(const SizedBox(height: 8));
+            out.add(
+              SizedBox(
+                width: 340,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: cards,
+                  ),
+                ),
+              ),
+            );
+          }
+          break;
+
+        default:
+          // Ignore service blocks (`cmd`, `info`, tracking metadata)
+          break;
+      }
+    }
+    return out;
+  }
+
   Widget _buildWalletCard(
     ThemeData theme,
     ColorScheme cs,
@@ -2006,5 +2482,55 @@ class ViberMessageContent extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class _ViberRichText extends StatefulWidget {
+  const _ViberRichText({
+    required this.text,
+    required this.baseStyle,
+    required this.linkColor,
+    required this.codeBgColor,
+    required this.onOpenUrl,
+  });
+
+  final String text;
+  final TextStyle baseStyle;
+  final Color linkColor;
+  final Color codeBgColor;
+  final ValueChanged<String> onOpenUrl;
+
+  @override
+  State<_ViberRichText> createState() => _ViberRichTextState();
+}
+
+class _ViberRichTextState extends State<_ViberRichText> {
+  final List<GestureRecognizer> _recognizers = [];
+
+  void _disposeRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _disposeRecognizers();
+    final spans = ViberMessageContent.buildFormattedSpans(
+      widget.text,
+      baseStyle: widget.baseStyle,
+      linkColor: widget.linkColor,
+      codeBgColor: widget.codeBgColor,
+      onOpenUrl: widget.onOpenUrl,
+      ownedRecognizers: _recognizers,
+    );
+    return Text.rich(TextSpan(children: spans));
   }
 }

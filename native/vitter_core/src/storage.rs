@@ -310,6 +310,7 @@ impl Storage {
             [],
         );
         storage.migrate_encrypt_history_v1()?;
+        let _ = storage.fix_formatted_previews_v1();
         Ok(storage)
     }
 
@@ -532,7 +533,172 @@ impl Storage {
             );
             let _ = self.set_meta("unpin_my_notes_v1", "1");
         }
+        // 5. Detach personal contacts that were accidentally merged with `External:*` business IDs
+        // by the old empty-`phone_digits` SQL match, and clear stolen personal names/0-03 avatars on
+        // `peer:External:*` business chats so real brand names and logos are re-fetched cleanly.
+        if self.get_meta("fix_corrupted_business_contacts_v1").as_deref() != Some("1") {
+            let mut corrupted_contacts: Vec<(String, String, String)> = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT id, phone_number, member_id FROM contacts WHERE phone_number LIKE 'External:%' OR phone_number LIKE 'pa:%' OR phone_number LIKE 'bm:%'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if is_viber_mid(&row.0) {
+                            corrupted_contacts.push(row);
+                        }
+                    }
+                }
+            }
+            for (cid, _biz_peer, cur_mid) in corrupted_contacts {
+                let restored_mid = if is_viber_mid(&cur_mid) {
+                    cur_mid
+                } else {
+                    cid.clone()
+                };
+                let _ = self.conn.execute(
+                    "UPDATE contacts SET phone_number = '', member_id = ?2 WHERE id = ?1",
+                    params![cid, restored_mid],
+                );
+            }
+            // Reset business chats (`External:*`) that inherited a personal user's name/0-03 avatar
+            let _ = self.conn.execute(
+                r#"
+                UPDATE chats
+                SET name = peer_number,
+                    avatar_download_id = '',
+                    avatar_local_path = ''
+                WHERE (id LIKE 'peer:External:%' OR peer_number LIKE 'External:%')
+                  AND (
+                      avatar_download_id LIKE '0-03-%'
+                      OR avatar_local_path LIKE '%0-03-%'
+                  )
+                "#,
+                [],
+            );
+            let _ = self.set_meta("fix_corrupted_business_contacts_v1", "1");
+        }
         Ok(())
+    }
+
+    /// Recomputes clean previews for chats whose last message is a formatted message (`media_type = 7`)
+    /// or raw JSON template (`[{"Type":...`).
+    fn fix_formatted_previews_v1(&self) -> Result<(), StorageError> {
+        if self.get_meta("fix_formatted_previews_v1").as_deref() == Some("1") {
+            return Ok(());
+        }
+        let chat_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT chat_id FROM messages WHERE media_type = 7",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            rows
+        };
+        for cid in chat_ids {
+            let _ = self.refresh_chat_last_message(&cid);
+        }
+        let _ = self.set_meta("fix_formatted_previews_v1", "1");
+        Ok(())
+    }
+
+    /// Lists `peer:External:<app_id>` business chats that still need a human brand name or local logo.
+    pub fn list_unresolved_external_chats(&self) -> Vec<(String, u32, bool, bool)> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, peer_number, name, avatar_local_path FROM chats WHERE peer_number LIKE 'External:%' OR id LIKE 'peer:External:%'",
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (cid, peer, name, av_path) in rows.flatten() {
+                let raw_id = peer
+                    .strip_prefix("External:")
+                    .or_else(|| cid.strip_prefix("peer:External:"))
+                    .unwrap_or("");
+                let Ok(app_id) = raw_id.trim().parse::<u32>() else {
+                    continue;
+                };
+                let needs_name = is_low_quality_name(&name);
+                let needs_icon = av_path.trim().is_empty()
+                    || !std::path::Path::new(av_path.trim()).exists();
+                if needs_name || needs_icon {
+                    out.push((cid, app_id, needs_name, needs_icon));
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies resolved business brand name and/or local icon path to `peer:External:<app_id>`.
+    pub fn apply_business_app_metadata(
+        &self,
+        app_id: u32,
+        brand_name: &str,
+        icon_local_path: &str,
+    ) -> Result<bool, StorageError> {
+        let peer = format!("External:{app_id}");
+        let cid = format!("peer:{peer}");
+        let clean_name = brand_name.trim();
+        let clean_icon = icon_local_path.trim();
+        if clean_name.is_empty() && clean_icon.is_empty() {
+            return Ok(false);
+        }
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT name, avatar_local_path FROM chats WHERE id = ?1 OR peer_number = ?2 LIMIT 1",
+                params![cid, peer],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_name, cur_icon)) = existing else {
+            return Ok(false);
+        };
+        let next_name = if !clean_name.is_empty() && is_low_quality_name(&cur_name) {
+            clean_name.to_string()
+        } else {
+            cur_name.clone()
+        };
+        let next_icon = if !clean_icon.is_empty()
+            && (cur_icon.trim().is_empty() || !std::path::Path::new(cur_icon.trim()).exists())
+        {
+            clean_icon.to_string()
+        } else {
+            cur_icon.clone()
+        };
+        if next_name == cur_name && next_icon == cur_icon {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE chats SET name = ?2, avatar_local_path = ?3, chat_type = 3 WHERE id = ?1 OR peer_number = ?4",
+            params![cid, next_name, next_icon, peer],
+        )?;
+        if !clean_name.is_empty() {
+            let _ = self.conn.execute(
+                "UPDATE messages SET sender_name = ?2 WHERE chat_id = ?1 AND is_outgoing = 0 AND (sender_name = '' OR sender_name LIKE 'External:%')",
+                params![cid, next_name],
+            );
+            let _ = self.conn.execute(
+                "UPDATE chats SET last_message_sender = ?2 WHERE id = ?1 AND (last_message_sender = '' OR last_message_sender LIKE 'External:%')",
+                params![cid, next_name],
+            );
+        }
+        Ok(true)
     }
 
     pub fn get_chat_type(&self, chat_id: &str) -> Option<u8> {
@@ -820,8 +986,11 @@ impl Storage {
             return Ok(());
         }
 
+        let incoming_is_business = is_business_peer_id(phone) || is_business_peer_id(raw_id);
         // Look up any existing contact row by id, member_id, or normalized phone number so we
         // merge into the canonical row instead of creating cross-duplicate rows.
+        // Guard `LTRIM(...) = ?3` with `?3 != ''` so non-phone IDs like `External:13433`
+        // (whose `phone_digits` is empty) NEVER match unrelated contacts with empty phone_number!
         let existing: Option<(String, String, String, String, String)> = self
             .conn
             .query_row(
@@ -829,7 +998,8 @@ impl Storage {
                 SELECT id, phone_number, member_id, name, avatar_download_id
                 FROM contacts
                 WHERE id = ?1
-                   OR (?2 != '' AND (phone_number = ?2 OR id = ?2 OR LTRIM(phone_number, '+') = ?3 OR LTRIM(id, '+') = ?3))
+                   OR (?2 != '' AND (phone_number = ?2 OR id = ?2))
+                   OR (?3 != '' AND (LTRIM(phone_number, '+') = ?3 OR LTRIM(id, '+') = ?3))
                    OR (?4 != '' AND (member_id = ?4 OR id = ?4))
                 ORDER BY
                     CASE WHEN name != '' THEN 0 ELSE 1 END,
@@ -837,9 +1007,21 @@ impl Storage {
                 LIMIT 1
                 "#,
                 params![fallback_key, phone, phone_digits, mid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
             )
-            .optional()?;
+            .optional()?
+            .filter(|(ex_id, ex_phone, _, _, _)| {
+                let ex_is_business = is_business_peer_id(ex_id) || is_business_peer_id(ex_phone);
+                incoming_is_business == ex_is_business
+            });
 
         if let Some((ex_id, ex_phone, ex_mid, ex_name, ex_avatar)) = existing {
             let merged_phone = if !phone.is_empty() {
@@ -1252,11 +1434,7 @@ impl Storage {
         )?;
 
         // Keep chat's last_message_text / last_message_time fresh automatically!
-        let preview = if !m.body.is_empty() {
-            m.body.clone()
-        } else {
-            media_preview_label(m.media_type).to_string()
-        };
+        let preview = message_preview_text(m.media_type, &m.body, &m.msg_info);
         let sealed_preview = self.seal_field(&preview)?;
         let unread_delta = if was_inserted && increment_unread && !m.is_outgoing {
             1
@@ -1896,25 +2074,23 @@ impl Storage {
         let latest = self
             .conn
             .query_row(
-                "SELECT body, media_type, sender_name, timestamp FROM messages WHERE chat_id = ?1 ORDER BY timestamp DESC, token DESC LIMIT 1",
+                "SELECT body, msg_info, media_type, sender_name, timestamp FROM messages WHERE chat_id = ?1 ORDER BY timestamp DESC, token DESC LIMIT 1",
                 params![chat_id],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)? as u8,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u8,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((raw_body, mt, sender, ts)) = latest {
+        if let Some((raw_body, raw_info, mt, sender, ts)) = latest {
             let body = self.unseal_field(&raw_body)?;
-            let preview = if !body.is_empty() {
-                body
-            } else {
-                media_preview_label(mt).to_string()
-            };
+            let msg_info = self.unseal_field(&raw_info)?;
+            let preview = message_preview_text(mt, &body, &msg_info);
             let sealed_preview = self.seal_field(&preview)?;
             self.conn.execute(
                 "UPDATE chats SET last_message_text = ?2, last_message_sender = ?3, last_message_time = ?4 WHERE id = ?1",
@@ -2810,6 +2986,9 @@ pub fn is_low_quality_name(s: &str) -> bool {
     }
     if t.starts_with("Group #")
         || t.starts_with("Community #")
+        || t.starts_with("External:")
+        || t.starts_with("pa:")
+        || t.starts_with("bm:")
         || t.starts_with("peer:")
         || t.starts_with("group:")
     {
@@ -2875,6 +3054,105 @@ pub fn is_business_peer_id(peer: &str) -> bool {
     }
     // Remaining alphanumeric / space / dot / hyphen identifiers are business/service senders
     p.chars().any(|c| c.is_alphabetic())
+}
+
+/// Extracts clean, single-line human-readable preview text for a message,
+/// decoding Viber formatted-message JSON arrays (`media_type == 7`) and stripping
+/// inline formatting markers (`*`, `_`, `~`, ```` ``` ````).
+pub fn message_preview_text(media_type: u8, body: &str, msg_info: &str) -> String {
+    let trimmed_body = body.trim();
+    let trimmed_info = msg_info.trim();
+    let looks_like_fmt_json = |s: &str| {
+        s.starts_with('[') && (s.contains("\"Type\"") || s.contains("\"type\""))
+    };
+
+    if media_type == 7 || looks_like_fmt_json(trimmed_body) || looks_like_fmt_json(trimmed_info) {
+        for candidate in [trimmed_info, trimmed_body] {
+            if candidate.starts_with('[') {
+                if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(candidate) {
+                    for item in &items {
+                        let t = item
+                            .get("Type")
+                            .or_else(|| item.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if t.eq_ignore_ascii_case("txt") {
+                            let txt = item
+                                .get("Text")
+                                .or_else(|| item.get("text"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !txt.is_empty() && !txt.starts_with('#') {
+                                return clean_preview_line(txt);
+                            }
+                        }
+                    }
+                    // Fallback: carousel item text or button caption
+                    for item in &items {
+                        let t = item
+                            .get("Type")
+                            .or_else(|| item.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if t.eq_ignore_ascii_case("carousel") {
+                            if let Some(arr) = item.get("items").and_then(|v| v.as_array()) {
+                                for card in arr {
+                                    if let Some(ct) = card.get("text").and_then(|v| v.as_str()) {
+                                        let ct = ct.trim();
+                                        if !ct.is_empty() && !ct.starts_with('#') {
+                                            return clean_preview_line(ct);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if t.eq_ignore_ascii_case("btn") {
+                            if let Some(cap) = item
+                                .get("Caption")
+                                .or_else(|| item.get("Text"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let cap = cap.trim();
+                                if !cap.is_empty() && !cap.starts_with('#') {
+                                    return clean_preview_line(cap);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !trimmed_body.is_empty() && !looks_like_fmt_json(trimmed_body) {
+        return clean_preview_line(trimmed_body);
+    }
+    media_preview_label(media_type).to_string()
+}
+
+fn clean_preview_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(160));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            '*' | '~' | '`' => continue,
+            _ => ch,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+        if out.len() >= 180 {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Official Viber `MediaType` enum (`0..14`) verified in `Viber.exe` 29.9.2 (`0x140285080`).
@@ -3286,7 +3564,15 @@ mod tests {
             .query_row(
                 "SELECT body, msg_info, enc_params_hex, reactions, edit_history FROM messages WHERE token = 42001",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
             )
             .unwrap();
         for raw in [&raw_body, &raw_info, &raw_enc, &raw_react, &raw_hist] {
@@ -3354,6 +3640,109 @@ mod tests {
             )
             .unwrap();
         assert!(reopened.list_messages("peer:+375291110000", 10, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn business_external_ids_never_collide_with_personal_contacts_and_repair_corrupted_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitter_test_biz_isolation_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("vitter.db");
+        let db = Storage::open(&db_path).unwrap();
+
+        // 1. Insert a personal group contact with empty phone_number (MID-only, like Yana)
+        db.upsert_contact(&ContactRecord {
+            id: "0kHygw8jAGGXkyQA9u5LLvIiZqA=".into(),
+            phone_number: String::new(),
+            member_id: "0kHygw8jAGGXkyQA9u5LLvIiZqA=".into(),
+            name: "Yana".into(),
+            avatar_download_id: "0-03-05-aaa".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 2. Upserting a business contact (`External:13433`) MUST NOT merge into Yana!
+        db.upsert_contact(&ContactRecord {
+            id: "External:13433".into(),
+            phone_number: "External:13433".into(),
+            member_id: String::new(),
+            name: "GREEN".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let contacts = db.list_contacts().unwrap();
+        let yana = contacts
+            .iter()
+            .find(|c| c.id == "0kHygw8jAGGXkyQA9u5LLvIiZqA=")
+            .expect("Yana preserved");
+        assert!(yana.phone_number.is_empty(), "Yana must not inherit External:13433");
+        assert_eq!(yana.name, "Yana");
+        let green = contacts
+            .iter()
+            .find(|c| c.id == "External:13433")
+            .expect("GREEN stored separately");
+        assert_eq!(green.name, "GREEN");
+
+        // 3. Formatted message preview extracts clean text from msg_info and skips `#txt` template
+        let preview = message_preview_text(
+            7,
+            r##"[{"Type":"txt","Text":"#txt","Size":1}]"##,
+            r#"[{"Type":"txt","Text":"*Скидки в ГИППО!*\n_Только сегодня_","Size":1}]"#,
+        );
+        assert_eq!(preview, "Скидки в ГИППО! _Только сегодня_");
+
+        // 4. Simulate pre-fix corrupted DB (Yana bound to External:4733 + 0-03 avatar on business chat)
+        db.conn
+            .execute_batch(
+                r#"
+                DELETE FROM meta WHERE key = 'fix_corrupted_business_contacts_v1';
+                INSERT INTO contacts (id, phone_number, member_id, name, avatar_download_id)
+                VALUES ('/8eKXfzFswNuzTG7lApJHkHVb+M=', 'External:4733', '/8eKXfzFswNuzTG7lApJHkHVb+M=', 'Luba', '0-03-05-bbb');
+                INSERT INTO chats (id, is_group, group_id, peer_number, name, avatar_download_id, avatar_local_path, chat_type)
+                VALUES ('peer:External:4733', 0, 0, 'External:4733', 'Luba', '0-03-05-bbb', '/tmp/0-03-05-bbb.jpg', 3);
+                "#,
+            )
+            .unwrap();
+        drop(db);
+
+        let reopened = Storage::open(&db_path).unwrap();
+        let luba = reopened
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "/8eKXfzFswNuzTG7lApJHkHVb+M=")
+            .expect("Luba kept as personal contact");
+        assert!(luba.phone_number.is_empty());
+        assert_eq!(luba.name, "Luba");
+
+        let gippo_chat = reopened
+            .list_chats()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "peer:External:4733")
+            .expect("External:4733 chat kept");
+        assert_eq!(gippo_chat.name, "External:4733");
+        assert!(gippo_chat.avatar_local_path.is_empty());
+        assert!(gippo_chat.avatar_download_id.is_empty());
+
+        // 5. Applying resolved business metadata updates name cleanly
+        assert!(reopened
+            .apply_business_app_metadata(4733, "ГИППО", "")
+            .unwrap());
+        let gippo_after = reopened
+            .list_chats()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "peer:External:4733")
+            .unwrap();
+        assert_eq!(gippo_after.name, "ГИППО");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

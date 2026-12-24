@@ -185,5 +185,60 @@ void main() {
         findsNothing,
       );
     });
+
+    testWidgets('formats Viber inline bold, italic, strike, monospace and links', (tester) async {
+      const msg = ViberMessage(
+        id: '106',
+        mediaType: 0,
+        text: '*GREEN* _акция_ ~старая~ ```code``` https://example.org/a_b_c',
+      );
+      await tester.pumpWidget(_wrapMessage(msg, controller));
+
+      final rich = tester.widget<Text>(find.byType(Text).first);
+      final spans = (rich.textSpan! as TextSpan).children!.cast<TextSpan>();
+      expect(
+        spans.any((s) => s.text == 'GREEN' && s.style?.fontWeight == FontWeight.w700),
+        isTrue,
+      );
+      expect(
+        spans.any((s) => s.text == 'акция' && s.style?.fontStyle == FontStyle.italic),
+        isTrue,
+      );
+      expect(
+        spans.any((s) =>
+            s.text == 'старая' &&
+            (s.style?.decoration?.contains(TextDecoration.lineThrough) ?? false)),
+        isTrue,
+      );
+      expect(
+        spans.any((s) => s.text == 'code' && s.style?.fontFamily == 'Consolas'),
+        isTrue,
+      );
+      // Underscores inside URL must stay untouched as a single clickable link
+      expect(
+        spans.any((s) => s.text == 'https://example.org/a_b_c' && s.recognizer != null),
+        isTrue,
+      );
+    });
+
+    testWidgets('renders mediaType 7 formatted business blocks and hides raw template body',
+        (tester) async {
+      const msg = ViberMessage(
+        id: '107',
+        mediaType: 7,
+        text: '[{"Type":"txt","Text":"#txt","Size":1}]',
+        msgInfo:
+            '[{"Type":"txt","Text":"*Скидки в GREEN!*\\n_Только сегодня_","Size":1},{"Type":"btn","Caption":"ПОДРОБНЕЕ","Action":{"name":"openurl","parameters":{"url":"https://green-market.by"}}},{"Type":"cmd","Commands":[]}]',
+      );
+      await tester.pumpWidget(_wrapMessage(msg, controller));
+
+      expect(find.text('ПОДРОБНЕЕ'), findsOneWidget);
+      expect(find.textContaining('#txt'), findsNothing);
+      final texts = tester.widgetList<Text>(find.byType(Text));
+      final renderedRich = texts.any((t) =>
+          t.textSpan != null &&
+          t.textSpan!.toPlainText().contains('Скидки в GREEN!'));
+      expect(renderedRich, isTrue);
+    });
   });
 }

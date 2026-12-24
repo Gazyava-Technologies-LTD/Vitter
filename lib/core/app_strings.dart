@@ -346,6 +346,8 @@ class AppStrings {
   String get locationMessagePreview => isRu ? 'Геопозиция' : 'Location';
   String get contactMessagePreview => isRu ? 'Контакт' : 'Contact';
   String get linkMessagePreview => isRu ? 'Ссылка' : 'Link';
+  String get businessMessagePreview =>
+      isRu ? 'Бизнес-сообщение' : 'Business message';
   String get noUnreadChats =>
       isRu ? 'Нет непрочитанных чатов' : 'No unread chats';
   String get noArchivedChats =>

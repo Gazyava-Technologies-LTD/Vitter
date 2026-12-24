@@ -1939,7 +1939,20 @@ class _MessengerPageState extends State<MessengerPage> {
         '$prefix${tr.stickerMessagePreview}',
       );
     }
+    if (tail.startsWith('[')) {
+      final extracted = ViberMessageContent.extractFormattedPreviewText(tail);
+      if (extracted != null && extracted.isNotEmpty) {
+        return (null, '$prefix$extracted');
+      }
+      if (tail.contains('"Type"') || tail.contains('"type"')) {
+        return (Icons.article_outlined, '$prefix${tr.businessMessagePreview}');
+      }
+    }
     return switch (tail) {
+      '[Formatted message]' => (
+          Icons.article_outlined,
+          '$prefix${tr.businessMessagePreview}',
+        ),
       '[Photo]' => (Icons.photo_outlined, '$prefix${tr.photoMessagePreview}'),
       '[Video]' => (
           Icons.play_circle_outline_rounded,

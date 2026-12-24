@@ -161,6 +161,7 @@ pub const OP_GET_PERSONAL_PROFILE_REPLY: u16 = 372;
 pub const OP_QUERY_DEST_OPERATION_SUPPORT_REPLY: u16 = 374;
 pub const OP_SYNC_PEER_TRUST_TIMESTAMP_RECV: u16 = 382;
 pub const OP_GET_SECONDARY_DEVICE_DETAILS_REPLY: u16 = 384;
+pub const OP_GET_APP_DETAILS: u16 = 398;
 pub const OP_GET_APP_DETAILS_REPLY: u16 = 399;
 pub const OP_ADDRESS_BOOK_FOR_SECONDARY_V2: u16 = 410;
 pub const OP_GET_USERS_DETAILS_V2: u16 = 412;
@@ -2456,6 +2457,112 @@ impl GetUsersDetailsV2ReplyMsg {
     }
 }
 
+pub fn encode_get_app_details(udid: &[u8; 20], app_ids: &[u32], seq: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_raw(udid);
+    w.write_u16(app_ids.len().min(u16::MAX as usize) as u16);
+    for &id in app_ids.iter().take(u16::MAX as usize) {
+        w.write_u32(id);
+    }
+    w.write_u32(seq);
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+pub struct AppDetailEntry {
+    pub app_id: u32,
+    pub app_type: u8,
+    pub name: String,
+    pub client_data: String,
+    pub platform_data: String,
+    pub status: u32,
+    pub replyable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetAppDetailsReplyMsg {
+    pub apps: Vec<AppDetailEntry>,
+    pub status: u32,
+    pub seq: u32,
+}
+
+impl GetAppDetailsReplyMsg {
+    /// Decodes `CGetAppDetailsReplyMsg` (opcode 399, `0x1411cce40` + `0x1412a0320` + `0x1412a00f0`).
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(body);
+        let _udid = r.read_fixed::<20>()?;
+        let count = r.read_u16_or_default() as usize;
+        let mut apps = Vec::with_capacity(count.min(512));
+        for _ in 0..count.min(512) {
+            if r.is_eof() {
+                break;
+            }
+            // CGetAppDetails elements in SimpleRTTI may be length-prefixed (`ExtArray`) or inline.
+            // Detect whether next u16 looks like a plausible sub-record byte length.
+            let sub_slice_opt = {
+                let rem = r.remaining();
+                let pos = r.position();
+                if rem >= 6 {
+                    let peek_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                    if peek_len >= 12 && peek_len + 2 <= rem {
+                        // Validate: if length-prefixed, the 4-byte AppID inside is typically 1..5_000_000
+                        let inner_id = u32::from_le_bytes([
+                            body[pos + 2],
+                            body[pos + 3],
+                            body[pos + 4],
+                            body[pos + 5],
+                        ]);
+                        if inner_id > 0 && inner_id < 10_000_000 {
+                            Some(peek_len)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let entry = if let Some(elem_len) = sub_slice_opt {
+                let _ = r.read_u16()?;
+                let elem_bytes = r.read_exact(elem_len)?;
+                Self::decode_entry(&mut Reader::new(elem_bytes))
+            } else {
+                Self::decode_entry(&mut r)
+            };
+            if entry.app_id > 0 {
+                apps.push(entry);
+            }
+        }
+        let status = r.read_u32_or_default();
+        let seq = r.read_u32_or_default();
+        Ok(Self { apps, status, seq })
+    }
+
+    fn decode_entry(er: &mut Reader<'_>) -> AppDetailEntry {
+        let app_id = er.read_u32_or_default();
+        let app_type = er.read_u8_or_default();
+        let name = er.read_string_or_default();
+        let client_data = er.read_string_or_default();
+        let _dummy = er.read_u8_or_default();
+        let platform_data = er.read_string_or_default();
+        let _dummy2 = er.read_string_or_default();
+        let status = er.read_u32_or_default();
+        let replyable = er.read_u8_or_default() != 0;
+        let _dummy3 = er.read_u8_or_default();
+        AppDetailEntry {
+            app_id,
+            app_type,
+            name,
+            client_data,
+            platform_data,
+            status,
+            replyable,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PublicGroupUpdateItem {
     pub group_id: u64,
@@ -4248,5 +4355,30 @@ mod tests {
         assert_eq!(lo.entries[1].last_online_ms, 1_797_785_000_000);
         assert!(!lo.entries[2].is_online);
         assert_eq!(lo.entries[2].last_online_ms, 0);
+
+        // 11. OP 398/399 CGetAppDetailsMsg encoder & CGetAppDetailsReplyMsg decoder
+        let req398 = encode_get_app_details(&udid, &[13433, 4733], 77);
+        assert_eq!(req398.len(), 20 + 2 + 8 + 4);
+        let mut w399 = Writer::new();
+        w399.write_raw(&udid);
+        w399.write_u16(1);
+        w399.write_u32(13433);
+        w399.write_u8(1);
+        w399.write_string("GREEN");
+        w399.write_string("");
+        w399.write_u8(0);
+        w399.write_string("");
+        w399.write_string("");
+        w399.write_u32(0);
+        w399.write_u8(1);
+        w399.write_u8(0);
+        w399.write_u32(0);
+        w399.write_u32(77);
+        let rep399 = GetAppDetailsReplyMsg::decode(&w399.into_bytes()).unwrap();
+        assert_eq!(rep399.seq, 77);
+        assert_eq!(rep399.apps.len(), 1);
+        assert_eq!(rep399.apps[0].app_id, 13433);
+        assert_eq!(rep399.apps[0].name, "GREEN");
+        assert!(rep399.apps[0].replyable);
     }
 }

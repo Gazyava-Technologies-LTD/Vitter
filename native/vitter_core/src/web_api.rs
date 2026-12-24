@@ -563,6 +563,78 @@ impl WebApiClient {
             Some((title, desc, image))
         }
     }
+
+    /// Downloads Viber's official business/service catalog (`content.cdn.viber.com/apps/apps.json`)
+    /// mapping `External:<viber_id>` service IDs to human brand names (e.g. `13433 -> "GREEN"`, `4733 -> "ГИППО"`).
+    pub async fn fetch_viber_apps_catalog(
+        &self,
+    ) -> Result<std::collections::HashMap<u32, String>, WebApiError> {
+        let resp = self
+            .http
+            .get("https://content.cdn.viber.com/apps/apps.json")
+            .header("User-Agent", "Viber")
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(WebApiError::Xml(format!(
+                "apps.json HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let raw = resp.text().await?;
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| WebApiError::Xml(format!("apps.json parse: {e}")))?;
+        let mut map = std::collections::HashMap::new();
+        if let Some(arr) = val.get("third_parties_info").and_then(|v| v.as_array()) {
+            for entry in arr {
+                let id_opt = entry
+                    .get("viber_id")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        entry
+                            .get("viber_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    });
+                let name = entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if let (Some(id), false) = (id_opt, name.is_empty()) {
+                    if id <= u32::MAX as u64 {
+                        map.insert(id as u32, name.to_string());
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Downloads the official brand icon for a Viber `External:<app_id>` business chat.
+    pub async fn download_business_app_icon(&self, app_id: u32) -> Result<Vec<u8>, WebApiError> {
+        let url = format!("https://content.cdn.viber.com/apps/icons/360x280/{app_id}/icon.png");
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", "Viber")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(WebApiError::Xml(format!(
+                "business icon HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.is_empty() {
+            return Err(WebApiError::Xml("empty business icon".into()));
+        }
+        Ok(bytes.to_vec())
+    }
 }
 
 fn extract_html_tag(html: &str, tag: &str) -> Option<String> {
