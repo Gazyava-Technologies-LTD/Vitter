@@ -2488,49 +2488,19 @@ pub struct GetAppDetailsReplyMsg {
 
 impl GetAppDetailsReplyMsg {
     /// Decodes `CGetAppDetailsReplyMsg` (opcode 399, `0x1411cce40` + `0x1412a0320` + `0x1412a00f0`).
+    /// Wire layout per element verified against live SN response:
+    /// `AppID(u32), type(u16), Name(String), ClientData(String), dummy(u8),
+    ///  PlatformData(String), dummy2(String), Status(u32), Replyable(u8), dummy3(u8)`.
     pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(body);
         let _udid = r.read_fixed::<20>()?;
         let count = r.read_u16_or_default() as usize;
         let mut apps = Vec::with_capacity(count.min(512));
         for _ in 0..count.min(512) {
-            if r.is_eof() {
+            if r.remaining() < 6 {
                 break;
             }
-            // CGetAppDetails elements in SimpleRTTI may be length-prefixed (`ExtArray`) or inline.
-            // Detect whether next u16 looks like a plausible sub-record byte length.
-            let sub_slice_opt = {
-                let rem = r.remaining();
-                let pos = r.position();
-                if rem >= 6 {
-                    let peek_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
-                    if peek_len >= 12 && peek_len + 2 <= rem {
-                        // Validate: if length-prefixed, the 4-byte AppID inside is typically 1..5_000_000
-                        let inner_id = u32::from_le_bytes([
-                            body[pos + 2],
-                            body[pos + 3],
-                            body[pos + 4],
-                            body[pos + 5],
-                        ]);
-                        if inner_id > 0 && inner_id < 10_000_000 {
-                            Some(peek_len)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            let entry = if let Some(elem_len) = sub_slice_opt {
-                let _ = r.read_u16()?;
-                let elem_bytes = r.read_exact(elem_len)?;
-                Self::decode_entry(&mut Reader::new(elem_bytes))
-            } else {
-                Self::decode_entry(&mut r)
-            };
+            let entry = Self::decode_entry(&mut r);
             if entry.app_id > 0 {
                 apps.push(entry);
             }
@@ -2542,7 +2512,7 @@ impl GetAppDetailsReplyMsg {
 
     fn decode_entry(er: &mut Reader<'_>) -> AppDetailEntry {
         let app_id = er.read_u32_or_default();
-        let app_type = er.read_u8_or_default();
+        let app_type = er.read_u16_or_default() as u8;
         let name = er.read_string_or_default();
         let client_data = er.read_string_or_default();
         let _dummy = er.read_u8_or_default();
@@ -4356,29 +4326,36 @@ mod tests {
         assert!(!lo.entries[2].is_online);
         assert_eq!(lo.entries[2].last_online_ms, 0);
 
-        // 11. OP 398/399 CGetAppDetailsMsg encoder & CGetAppDetailsReplyMsg decoder
-        let req398 = encode_get_app_details(&udid, &[13433, 4733], 77);
-        assert_eq!(req398.len(), 20 + 2 + 8 + 4);
+        // 11. OP 398/399 CGetAppDetailsMsg encoder & CGetAppDetailsReplyMsg decoder (multi-item)
+        let req398 = encode_get_app_details(&udid, &[13433, 12845, 4733], 77);
+        assert_eq!(req398.len(), 20 + 2 + 12 + 4);
         let mut w399 = Writer::new();
         w399.write_raw(&udid);
-        w399.write_u16(1);
-        w399.write_u32(13433);
-        w399.write_u8(1);
-        w399.write_string("GREEN");
-        w399.write_string("");
-        w399.write_u8(0);
-        w399.write_string("");
-        w399.write_string("");
-        w399.write_u32(0);
-        w399.write_u8(1);
-        w399.write_u8(0);
+        w399.write_u16(2);
+        for (aid, name, cdata) in [
+            (13433u32, "GREEN", r#"{"biz_desc":"GREEN"}"#),
+            (12845u32, "evroopt.by", r#"{"parent_id":"1252"}"#),
+        ] {
+            w399.write_u32(aid);
+            w399.write_u16(2);
+            w399.write_string(name);
+            w399.write_string(cdata);
+            w399.write_u8(0);
+            w399.write_string("");
+            w399.write_string("");
+            w399.write_u32(1);
+            w399.write_u8(1);
+            w399.write_u8(0);
+        }
         w399.write_u32(0);
         w399.write_u32(77);
         let rep399 = GetAppDetailsReplyMsg::decode(&w399.into_bytes()).unwrap();
         assert_eq!(rep399.seq, 77);
-        assert_eq!(rep399.apps.len(), 1);
+        assert_eq!(rep399.apps.len(), 2);
         assert_eq!(rep399.apps[0].app_id, 13433);
         assert_eq!(rep399.apps[0].name, "GREEN");
         assert!(rep399.apps[0].replyable);
+        assert_eq!(rep399.apps[1].app_id, 12845);
+        assert_eq!(rep399.apps[1].name, "evroopt.by");
     }
 }

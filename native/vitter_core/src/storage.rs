@@ -583,6 +583,20 @@ impl Storage {
             );
             let _ = self.set_meta("fix_corrupted_business_contacts_v1", "1");
         }
+        // 6. Clean any garbled business chat names caused by the old 1-byte OP 399 `app_type` offset
+        // (names containing NUL bytes or JSON fragments like `"biz_desc"`).
+        if self.get_meta("fix_garbled_external_names_v1").as_deref() != Some("1") {
+            let _ = self.conn.execute(
+                r#"
+                UPDATE chats
+                SET name = peer_number
+                WHERE (id LIKE 'peer:External:%' OR peer_number LIKE 'External:%')
+                  AND (instr(name, char(0)) > 0 OR name LIKE '%biz_desc%' OR length(name) > 120)
+                "#,
+                [],
+            );
+            let _ = self.set_meta("fix_garbled_external_names_v1", "1");
+        }
         Ok(())
     }
 
@@ -653,7 +667,15 @@ impl Storage {
     ) -> Result<bool, StorageError> {
         let peer = format!("External:{app_id}");
         let cid = format!("peer:{peer}");
-        let clean_name = brand_name.trim();
+        let raw_clean_name = brand_name.trim();
+        let clean_name = if raw_clean_name.contains('\0')
+            || raw_clean_name.contains("biz_desc")
+            || raw_clean_name.chars().count() > 120
+        {
+            ""
+        } else {
+            raw_clean_name
+        };
         let clean_icon = icon_local_path.trim();
         if clean_name.is_empty() && clean_icon.is_empty() {
             return Ok(false);
@@ -2975,7 +2997,7 @@ pub fn normalize_phone_digits(s: &str) -> String {
 /// True if `s` is empty, generic (`Unknown`, `You`, `Group #...`), a phone number, or a Viber MID/EMID.
 pub fn is_low_quality_name(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() {
+    if t.is_empty() || t.contains('\0') || t.contains("biz_desc") {
         return true;
     }
     if t.eq_ignore_ascii_case("unknown")
