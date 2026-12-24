@@ -872,7 +872,14 @@ pub async fn perform_sn_handshake_full(
         1,
         &challenge.challenge,
     );
-    let resp_body = encode_login_response(udid, sys_type, &mac, e2ee_id_pub, e2ee_spk_pair);
+    let resp_body = encode_login_response_with_pg_token(
+        udid,
+        sys_type,
+        &mac,
+        e2ee_id_pub,
+        e2ee_spk_pair,
+        last_pg_token,
+    );
     let seq2 = conn.alloc_seq();
     conn.send_packet(OP_LOGIN_RESPONSE, seq2, 0, &resp_body).await?;
     conn.channel.derive_session_keys(&challenge.challenge);
@@ -2057,7 +2064,7 @@ async fn handle_command(
             false
         }
         Command::ToggleReaction { token, emoji } => {
-            let mut reaction_ctx: Option<(String, bool)> = None;
+            let mut reaction_ctx: Option<(String, String, bool)> = None;
             if let Ok(mut s) = shared.lock() {
                 let actor = if s.status.display_name.is_empty() {
                     "You".to_string()
@@ -2065,9 +2072,12 @@ async fn handle_command(
                     s.status.display_name.clone()
                 };
                 if let Ok(Some(cid)) = s.storage.toggle_message_reaction(token, &emoji, &actor) {
-                    let added = s
-                        .storage
-                        .get_message_by_token(token)
+                    let stored_msg = s.storage.get_message_by_token(token);
+                    let sender_id = stored_msg
+                        .as_ref()
+                        .map(|m| m.sender_id.clone())
+                        .unwrap_or_default();
+                    let added = stored_msg
                         .and_then(|m| {
                             serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(
                                 &m.reactions,
@@ -2076,11 +2086,11 @@ async fn handle_command(
                         })
                         .and_then(|map| map.get(&emoji).map(|v| v.iter().any(|x| x == &actor)))
                         .unwrap_or(true);
-                    reaction_ctx = Some((cid.clone(), added));
+                    reaction_ctx = Some((cid.clone(), sender_id, added));
                     s.push_event(CoreEvent::MessagesUpdated { chat_id: cid });
                 }
             }
-            if let (Some((cid, added)), Some(sn)) = (reaction_ctx, conn.as_mut()) {
+            if let (Some((cid, sender_id, added)), Some(sn)) = (reaction_ctx, conn.as_mut()) {
                 let gid = if cid.starts_with("group:") {
                     cid.trim_start_matches("group:").parse::<u64>().unwrap_or(0)
                 } else {
@@ -2089,6 +2099,7 @@ async fn handle_command(
                 let seq = sn.alloc_seq();
                 let body = encode_like_group_message(
                     active_udid,
+                    &sender_id,
                     gid,
                     token,
                     seq,
@@ -3047,6 +3058,18 @@ async fn handle_incoming_packet(
         // 1:1 Message Received (75)
         OP_MESSAGE_RECEIVED => {
             if let Ok(msg) = MessageReceivedMsg::decode(body) {
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 75: tok={} mt={} flags=0x{:x} text_len={} info_len={} svc={}",
+                        msg.message_token,
+                        msg.media_type,
+                        msg.flags,
+                        msg.text.len(),
+                        msg.msg_info.len(),
+                        !msg.service_name.is_empty()
+                    ),
+                );
                 let ack_seq = sn.alloc_seq();
                 let _ = sn
                     .send_packet(
@@ -3155,6 +3178,8 @@ async fn handle_incoming_packet(
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 75: err len={}", body.len()));
             }
             None
         }
@@ -3281,6 +3306,8 @@ async fn handle_incoming_packet(
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 101: err len={}", body.len()));
             }
             None
         }
@@ -3305,6 +3332,8 @@ async fn handle_incoming_packet(
                     }
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 85: err len={}", body.len()));
             }
             None
         }
@@ -3341,6 +3370,8 @@ async fn handle_incoming_packet(
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 166: err len={}", body.len()));
             }
             None
         }
@@ -3375,6 +3406,8 @@ async fn handle_incoming_packet(
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 362: err len={}", body.len()));
             }
             None
         }
@@ -4837,17 +4870,12 @@ async fn handle_incoming_packet(
                     for g in &upd.groups {
                         let chat_id = format!("group:{}", g.group_id);
                         gids.push(g.group_id);
-                        let gname = if !g.group_name.is_empty() {
-                            g.group_name.clone()
-                        } else {
-                            format!("Community #{}", g.group_id)
-                        };
                         let _ = s.storage.upsert_chat(&ChatRecord {
                             id: chat_id,
                             is_group: true,
                             group_id: g.group_id,
-                            name: gname,
-                            avatar_download_id: g.icon_or_uri.clone(),
+                            name: format!("Community #{}", g.group_id),
+                            last_message_text: g.last_msg_text.clone(),
                             last_message_time: g.timestamp_ms,
                             chat_type: 2,
                             ..Default::default()
@@ -4948,8 +4976,9 @@ async fn handle_incoming_packet(
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 227: gid={} has_name={} watchers={}",
+                        "DECODE 227: gid={} status={} has_name={} watchers={}",
                         info.group_id,
+                        info.status,
                         !info.group_name.is_empty(),
                         info.watchers_count
                     ),
@@ -4970,6 +4999,8 @@ async fn handle_incoming_packet(
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 227: err len={}", body.len()));
             }
             None
         }
@@ -5459,6 +5490,8 @@ async fn handle_incoming_packet(
                         ack_del.len()
                     ),
                 );
+            } else {
+                trace_log(shared, &format!("DECODE 137: err len={}", body.len()));
             }
             None
         }
@@ -5503,6 +5536,8 @@ async fn handle_incoming_packet(
                         s.set_state(&st, conn_ok, &err);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 161: err len={}", body.len()));
             }
             None
         }
@@ -5523,10 +5558,12 @@ async fn handle_incoming_packet(
                 trace_log(
                     shared,
                     &format!(
-                        "DECODE 213: gid={} tok={} -> TX 214 ok={ack_ok}",
-                        act.group_id, act.action_token
+                        "DECODE 213: gid={} msg_tok={} act_tok={} act={} -> TX 214 ok={ack_ok}",
+                        act.group_id, act.message_token, act.action_token, act.client_action
                     ),
                 );
+            } else {
+                trace_log(shared, &format!("DECODE 213: err len={}", body.len()));
             }
             None
         }
@@ -5636,6 +5673,8 @@ async fn handle_incoming_packet(
                     s.push_event(CoreEvent::MessagesUpdated { chat_id });
                     s.push_event(CoreEvent::ChatsUpdated);
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 222: err len={}", body.len()));
             }
             None
         }
@@ -5644,14 +5683,22 @@ async fn handle_incoming_packet(
         OP_PG_CHANGE_RECEIVED => {
             if let Ok(ch) = PgChangeReceivedMsg::decode(body) {
                 let ack_seq = sn.alloc_seq();
-                let _ = sn
+                let ack_ok = sn
                     .send_packet(
                         OP_GROUP_CHANGED_ACK,
                         ack_seq,
                         0,
                         &encode_group_changed_ack(ch.group_id, ch.token, 0),
                     )
-                    .await;
+                    .await
+                    .is_ok();
+                trace_log(
+                    shared,
+                    &format!(
+                        "DECODE 223: gid={} tok={} rev={} type={} watchers={} -> TX 115 ok={ack_ok}",
+                        ch.group_id, ch.token, ch.revision, ch.msg_type, ch.num_watchers
+                    ),
+                );
                 if let Ok(mut s) = shared.lock() {
                     if ch.token > 0 {
                         s.advance_pg_token(ch.token);
@@ -5663,12 +5710,15 @@ async fn handle_incoming_packet(
                             group_id: ch.group_id,
                             name: ch.group_name,
                             avatar_download_id: ch.icon_download_id,
+                            member_count: ch.num_watchers as i64,
                             chat_type: 2,
                             ..Default::default()
                         });
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 223: err len={}", body.len()));
             }
             None
         }
@@ -5775,6 +5825,8 @@ async fn handle_incoming_packet(
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 423: err len={}", body.len()));
             }
             None
         }
@@ -5788,7 +5840,7 @@ async fn handle_incoming_packet(
                         OP_SECRET_CHAT_RECEIVED_EVENT_ACK,
                         ack_seq,
                         0,
-                        &encode_secret_chat_received_event_ack(ev.token, ev.flags),
+                        &encode_secret_chat_received_event_ack(ev.token, ev.flags as u16),
                     )
                     .await
                     .is_ok();
@@ -5853,6 +5905,8 @@ async fn handle_incoming_packet(
                         s.push_event(CoreEvent::ChatsUpdated);
                     }
                 }
+            } else {
+                trace_log(shared, &format!("DECODE 827: err len={}", body.len()));
             }
             None
         }
